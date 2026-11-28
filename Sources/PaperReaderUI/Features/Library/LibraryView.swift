@@ -277,6 +277,7 @@ public struct LibraryView: View {
 
     #if os(macOS)
         private static let macLeftSidebarWidth: CGFloat = 244
+        private static let macLeftSidebarToolbarOffset: CGFloat = 168
 
         private var macOSNavigationSurface: some View {
             let leftVisible = columns != .detailOnly
@@ -465,19 +466,19 @@ public struct LibraryView: View {
         .toolbar(removing: .title)
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                Button(action: toggleNavigationSidebar) {
-                    Label(
-                        "导航侧栏",
-                        systemImage: navigationSidebarVisible ? "rectangle.lefthalf.inset.filled" : "sidebar.left"
-                    )
-                    .labelStyle(ReaderSymbolLabelStyle(iconOnly: true))
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                }
-                .readerIconButtonStyle(.automatic)
-                .keyboardShortcut("s", modifiers: [.command, .control])
-                .help(navigationSidebarVisible ? "收起导航侧栏（⌃⌘S）" : "打开导航侧栏（⌃⌘S）")
-                .accessibilityLabel(navigationSidebarVisible ? "收起导航侧栏" : "打开导航侧栏")
-                .foregroundStyle(navigationSidebarVisible ? ReaderTheme.accent : ReaderTheme.muted)
+                #if os(macOS)
+                    ZStack(alignment: .leading) {
+                        Color.clear
+                            .frame(width: Self.macLeftSidebarToolbarOffset + 36, height: 28)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                        navigationSidebarToggleButton
+                            .padding(.leading, navigationSidebarVisible ? Self.macLeftSidebarToolbarOffset : 0)
+                            .animation(ReaderMotion.sidebar(reduceMotion), value: navigationSidebarVisible)
+                    }
+                #else
+                    navigationSidebarToggleButton
+                #endif
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -549,6 +550,22 @@ public struct LibraryView: View {
         }
         .modifier(
             WorkspaceArrival(destination: page.location(origin: model.readerOrigin), background: ReaderTheme.canvas))
+    }
+
+    private var navigationSidebarToggleButton: some View {
+        Button(action: toggleNavigationSidebar) {
+            Label(
+                "导航侧栏",
+                systemImage: navigationSidebarVisible ? "rectangle.lefthalf.inset.filled" : "sidebar.left"
+            )
+            .labelStyle(ReaderSymbolLabelStyle(iconOnly: true))
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+        }
+        .readerIconButtonStyle(.automatic)
+        .keyboardShortcut("s", modifiers: [.command, .control])
+        .help(navigationSidebarVisible ? "收起导航侧栏（⌃⌘S）" : "打开导航侧栏（⌃⌘S）")
+        .accessibilityLabel(navigationSidebarVisible ? "收起导航侧栏" : "打开导航侧栏")
+        .foregroundStyle(navigationSidebarVisible ? ReaderTheme.accent : ReaderTheme.muted)
     }
 
     private var navigationSidebarVisible: Bool {
