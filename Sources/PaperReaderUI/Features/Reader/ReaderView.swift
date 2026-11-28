@@ -4,6 +4,7 @@ import SwiftUI
 struct ReaderView: View {
     @Bindable var model: ReaderModel
     let sidebarOpen: Bool
+    var initialWidth: CGFloat = 900
     let explainSelection: () -> Void
     let openSettings: ((@MainActor () -> Void)?) -> Void
     @Environment(\.requestPaperDeletion) private var requestPaperDeletion
@@ -13,9 +14,21 @@ struct ReaderView: View {
     @State private var penEnabled = false
     @State private var peekingAtOriginal = false
     @State private var mountedSourcePaperID: UUID?
-    @State private var viewport = ReaderViewportClass(width: 900)
+    @State private var viewport: ReaderViewportClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("PDFBilingualDisplayLayout") private var pdfLayout = PDFBilingualLayoutPreference.paragraph
+
+    init(
+        model: ReaderModel, sidebarOpen: Bool, initialWidth: CGFloat = 900,
+        explainSelection: @escaping () -> Void, openSettings: @escaping ((@MainActor () -> Void)?) -> Void
+    ) {
+        self.model = model
+        self.sidebarOpen = sidebarOpen
+        self.initialWidth = initialWidth
+        self.explainSelection = explainSelection
+        self.openSettings = openSettings
+        _viewport = State(initialValue: ReaderViewportClass(width: initialWidth))
+    }
 
     var body: some View {
         content

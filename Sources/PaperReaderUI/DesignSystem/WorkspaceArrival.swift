@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// The current page is the only mounted surface. Its offset follows the same spring in either
-/// direction, including when a new destination interrupts an unfinished navigation.
+/// The current page is the only mounted surface. Its offset follows the same critically damped
+/// spring in either direction, including when a new destination interrupts an unfinished navigation.
 struct WorkspaceArrival: ViewModifier {
     let destination: CGPoint
     let background: Color
@@ -21,7 +21,11 @@ struct WorkspaceArrival: ViewModifier {
                 transaction.animation = nil
                 transaction.disablesAnimations = true
             }
-            .modifier(ArrivalSurface(location: location, destination: location, paper: background, moves: !skipArrival))
+            .modifier(
+                ArrivalSurface(
+                    location: location, destination: location, paper: background,
+                    usesClearBackground: background == .clear, moves: !skipArrival)
+            )
             .animation(ReaderMotion.navigation(skipArrival), value: location)
             .background(background)
             .clipped()
@@ -31,6 +35,7 @@ struct WorkspaceArrival: ViewModifier {
         var location: CGPoint
         let destination: CGPoint
         let paper: Color
+        let usesClearBackground: Bool
         let moves: Bool
 
         nonisolated var animatableData: CGPoint.AnimatableData {
@@ -41,8 +46,11 @@ struct WorkspaceArrival: ViewModifier {
         func body(content: Content) -> some View {
             let x = moves ? destination.x - location.x : 0
             let y = moves ? destination.y - location.y : 0
-            let wash = min(0.18, Double(abs(x) + abs(y)) / 150)
+            let travel = Double(abs(x) + abs(y))
+            let wash = usesClearBackground ? 0 : min(0.42, travel / 40)
+            let contentOpacity = usesClearBackground ? max(0.65, 1 - travel / 24) : 1
             content
+                .opacity(contentOpacity)
                 .overlay {
                     paper.opacity(wash).allowsHitTesting(false).accessibilityHidden(true)
                 }

@@ -202,4 +202,76 @@
         #expect(monitor?.actions?.dismiss() == false)
         await model.flushReadingPosition()
     }
+
+    @Test @MainActor func returningFromReaderKeepsBookshelfCoverFramesStableOnWideWindow() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try ReaderModel(root: root, credentials: WorkflowCredentials())
+        await model.load()
+        let file = root.appendingPathComponent("return-stability.pdf")
+        try DemoPaper.write(to: file)
+        let paperID = try #require(await model.importURLs([file]).first)
+        model.select(nil)
+
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 1_500, height: 760),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: LibraryView(model: model))
+        defer { window.contentView = nil }
+        let host = try #require(window.contentView)
+
+        func waitForCover() async throws -> PaperDragSourceView {
+            let deadline = ContinuousClock.now + .seconds(3)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                if let cover = descendants(of: host).compactMap({ $0 as? PaperDragSourceView }).first(where: {
+                    $0.paperID == paperID && $0.frame.width > 10
+                }) {
+                    return cover
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            } while ContinuousClock.now < deadline
+            throw CancellationError()
+        }
+
+        let baselineCover = try await waitForCover()
+        // Allow initial NavigationSplitView geometry measurement to settle on the 1500pt window.
+        let settleDeadline = ContinuousClock.now + .seconds(2)
+        var baselineWidth = baselineCover.frame.width
+        var stablePasses = 0
+        while stablePasses < 4, ContinuousClock.now < settleDeadline {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(15))
+            host.layoutSubtreeIfNeeded()
+            let current = baselineCover.frame.width
+            if abs(current - baselineWidth) <= 0.5 {
+                stablePasses += 1
+            } else {
+                baselineWidth = current
+                stablePasses = 0
+            }
+        }
+
+        // Enter the reader and wait for PDFView to mount.
+        model.select(paperID)
+        let enterDeadline = ContinuousClock.now + .seconds(3)
+        while !descendants(of: host).contains(where: { $0 is PDFView }), ContinuousClock.now < enterDeadline {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(descendants(of: host).contains { $0 is PDFView })
+
+        // Return to the bookshelf and verify the very first laid-out cover width already matches
+        // the settled width instead of flashing a 960pt fallback layout before resizing.
+        model.returnFromReader()
+        let firstReturnedCover = try await waitForCover()
+        let firstReturnedWidth = firstReturnedCover.frame.width
+        try await Task.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+        let settledWidth = firstReturnedCover.frame.width
+
+        #expect(abs(firstReturnedWidth - baselineWidth) <= 1.0)
+        #expect(abs(settledWidth - firstReturnedWidth) <= 1.0)
+        await model.flushReadingPosition()
+    }
 #endif

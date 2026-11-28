@@ -269,7 +269,7 @@ public struct LibraryView: View {
                 }
             }
             .modifier(
-                WorkspaceArrival(destination: CGPoint(x: isReading ? 9 : 0, y: 0), background: sidebarBackground)
+                WorkspaceArrival(destination: CGPoint(x: isReading ? 8 : 0, y: 0), background: sidebarBackground)
             )
             .onGeometryChange(for: CGFloat.self) {
                 $0.size.width
@@ -324,12 +324,17 @@ public struct LibraryView: View {
         let sidebarVisible = assistantTab != nil
         let reservesSidebar = inline && sidebarVisible
         let isShelf = workspacePage == .shelf
+        let padsTrailing = !isShelf && reservesSidebar
         return ZStack(alignment: .trailing) {
-            workspaceContent(trailingInset: isShelf && reservesSidebar ? sidebarWidth : 0)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.trailing, !isShelf && reservesSidebar ? sidebarWidth : 0)
-                // Give PDFKit, WebKit and non-shelf pages their final width once; bookshelf animates its single reflow via trailingInset.
-                .transaction(value: reservesSidebar) { $0.animation = nil }
+            workspaceContent(
+                trailingInset: isShelf && reservesSidebar ? sidebarWidth : 0,
+                detailWidth: detailMetrics.width,
+                reservedSidebarWidth: reservesSidebar ? sidebarWidth : 0
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.trailing, padsTrailing ? sidebarWidth : 0)
+            // Give PDFKit, WebKit and non-shelf pages their final width once; bookshelf animates its single reflow via trailingInset.
+            .transaction(value: padsTrailing) { $0.animation = nil }
             if !inline && sidebarVisible {
                 Color.black.opacity(0.14)
                     .ignoresSafeArea()
@@ -455,7 +460,9 @@ public struct LibraryView: View {
         }
     }
 
-    private func workspaceContent(trailingInset: CGFloat) -> some View {
+    private func workspaceContent(
+        trailingInset: CGFloat, detailWidth: CGFloat, reservedSidebarWidth: CGFloat
+    ) -> some View {
         let page = workspacePage
         return ZStack {
             if let failure = model.loadFailure {
@@ -474,6 +481,7 @@ public struct LibraryView: View {
                 case .reader:
                     ReaderView(
                         model: model, sidebarOpen: readerSidebarOpen,
+                        initialWidth: max(1, detailWidth - reservedSidebarWidth),
                         explainSelection: {
                             paperQuestion = "请结合全文解释选中内容。"
                             assistantTab = .paper
@@ -487,6 +495,7 @@ public struct LibraryView: View {
                     LibraryWorkspaceView(
                         model: model, collection: $collection, selectedShelfID: $selectedShelfID,
                         onlineSearch: onlineSearch, findRequest: findRequest,
+                        initialWidth: detailWidth,
                         trailingInset: trailingInset,
                         navigationSidebarVisible: navigationSidebarVisible,
                         expectedLeftSidebarWidth: { leftSidebarWidth.width },
@@ -535,9 +544,9 @@ public struct LibraryView: View {
             case .notebooks: CGPoint(x: 0, y: 18)
             case .reader:
                 switch origin {
-                case .library: CGPoint(x: 26, y: 0)
-                case .calendar: CGPoint(x: 26, y: 9)
-                case .notebooks: CGPoint(x: 26, y: 18)
+                case .library: CGPoint(x: 18, y: 0)
+                case .calendar: CGPoint(x: 18, y: 9)
+                case .notebooks: CGPoint(x: 18, y: 18)
                 }
             }
         }

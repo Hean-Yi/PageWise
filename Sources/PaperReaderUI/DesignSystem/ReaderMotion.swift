@@ -10,7 +10,7 @@ enum ReaderMotion {
     }
 
     static func navigation(_ reduceMotion: Bool) -> Animation? {
-        reduceMotion ? nil : .smooth(duration: 0.28)
+        reduceMotion ? nil : .smooth(duration: 0.30, extraBounce: 0)
     }
 
     static func sidebar(_ reduceMotion: Bool) -> Animation? {

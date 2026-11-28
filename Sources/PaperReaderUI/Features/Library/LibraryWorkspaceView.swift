@@ -36,6 +36,7 @@ struct LibraryWorkspaceView: View {
     @Binding var selectedShelfID: UUID?
     @Bindable var onlineSearch: OnlinePaperSearch
     let findRequest: Int
+    var initialWidth: CGFloat = 0
     var trailingInset: CGFloat = 0
     var navigationSidebarVisible = true
     var expectedLeftSidebarWidth: () -> CGFloat = { 244 }
@@ -44,7 +45,7 @@ struct LibraryWorkspaceView: View {
     var body: some View {
         ShelfWorkspaceContent(
             model: model, collection: $collection, selectedShelfID: $selectedShelfID, onlineSearch: onlineSearch,
-            findRequest: findRequest, trailingInset: trailingInset,
+            findRequest: findRequest, initialWidth: initialWidth, trailingInset: trailingInset,
             navigationSidebarVisible: navigationSidebarVisible,
             expectedLeftSidebarWidth: expectedLeftSidebarWidth,
             openSample: openSample,
@@ -82,6 +83,7 @@ private struct ShelfWorkspaceContent: View {
     @Binding var selectedShelfID: UUID?
     @Bindable var onlineSearch: OnlinePaperSearch
     let findRequest: Int
+    let initialWidth: CGFloat
     let trailingInset: CGFloat
     let navigationSidebarVisible: Bool
     let expectedLeftSidebarWidth: () -> CGFloat
@@ -93,10 +95,31 @@ private struct ShelfWorkspaceContent: View {
     @State private var searchReveal: ShelfSearchReveal?
     @State private var dismissSearchRequest = 0
     @State private var shelfWidth: CGFloat?
+    @State private var initialWidthMeasured = false
     @State private var lockedWidth: CGFloat?
     @State private var lockRevision = 0
     @State private var sidebarTransitionToken = 0
     @State private var measuredWidth = ShelfWidthBox()
+
+    init(
+        model: ReaderModel, collection: Binding<LibraryCollection>, selectedShelfID: Binding<UUID?>,
+        onlineSearch: OnlinePaperSearch, findRequest: Int, initialWidth: CGFloat, trailingInset: CGFloat,
+        navigationSidebarVisible: Bool, expectedLeftSidebarWidth: @escaping () -> CGFloat,
+        openSample: @escaping () -> Void, listing: ShelfListing
+    ) {
+        self.model = model
+        _collection = collection
+        _selectedShelfID = selectedShelfID
+        self.onlineSearch = onlineSearch
+        self.findRequest = findRequest
+        self.initialWidth = initialWidth
+        self.trailingInset = trailingInset
+        self.navigationSidebarVisible = navigationSidebarVisible
+        self.expectedLeftSidebarWidth = expectedLeftSidebarWidth
+        self.openSample = openSample
+        self.listing = listing
+        _shelfWidth = State(initialValue: initialWidth > 0 ? initialWidth : nil)
+    }
     private enum ScrollTarget: Hashable {
         case header
         case paper(UUID)
@@ -177,12 +200,12 @@ private struct ShelfWorkspaceContent: View {
     }
 
     private var workspace: some View {
-        let effectiveWidth = max(1, (shelfWidth ?? 960) - trailingInset)
+        let effectiveWidth = max(1, (shelfWidth ?? (initialWidth > 0 ? initialWidth : 960)) - trailingInset)
         let metrics = ShelfGridMetrics.compute(width: effectiveWidth)
         let compact = metrics.compact
         let inset = metrics.inset
         let count = metrics.columns
-        let ready = shelfWidth != nil
+        let ready = initialWidthMeasured && shelfWidth != nil
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 header(compact: compact).padding(.bottom, compact ? 20 : 28).id(ScrollTarget.header)
@@ -243,6 +266,17 @@ private struct ShelfWorkspaceContent: View {
         } action: { width in
             guard width > 0 else { return }
             measuredWidth.width = width
+            if !initialWidthMeasured {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    if shelfWidth == nil || abs((shelfWidth ?? 0) - width) > 0.5 {
+                        shelfWidth = width
+                    }
+                    initialWidthMeasured = true
+                }
+                return
+            }
             if let locked = lockedWidth {
                 if abs(width - locked) < 2 {
                     if let origin = measuredWidth.lastToggleOrigin {
