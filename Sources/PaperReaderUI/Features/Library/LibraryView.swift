@@ -530,9 +530,18 @@ public struct LibraryView: View {
                         model: model, expandedHistory: $expandedNotebooks, bookmark: notebookScroll,
                         expandedAnnotations: $expandedNotebookAnnotations)
                 case .reader:
+                    #if os(macOS)
+                        let headerLeading: CGFloat = navigationSidebarVisible ? 0 : 104
+                        let headerTrailing: CGFloat = 40
+                    #else
+                        let headerLeading: CGFloat = 0
+                        let headerTrailing: CGFloat = 0
+                    #endif
                     ReaderView(
                         model: model, sidebarOpen: readerSidebarOpen,
                         initialWidth: max(1, detailWidth - reservedLeadingWidth - reservedSidebarWidth),
+                        headerLeadingInset: headerLeading,
+                        headerTrailingInset: headerTrailing,
                         explainSelection: {
                             paperQuestion = "请结合全文解释选中内容。"
                             assistantTab = .paper

@@ -49,7 +49,15 @@ struct WorkspaceAssistantSidebar: View {
                     .readerIconButtonStyle(.plain).foregroundStyle(ReaderTheme.muted)
                     .help("收起助读侧栏（⌥⌘I）").accessibilityLabel("收起助读侧栏")
                 }
-            }.padding(.horizontal, 14).frame(height: 56)
+            }
+            .padding(.leading, 14)
+            #if os(macOS)
+                .padding(.trailing, showsCloseButton ? 14 : 52)
+                .frame(height: 52)
+            #else
+                .padding(.trailing, 14)
+                .frame(height: 56)
+            #endif
             Divider()
             let index = AssistantTab.allCases.firstIndex(of: tab) ?? 0
             tabContent.modifier(
@@ -68,6 +76,9 @@ struct WorkspaceAssistantSidebar: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("助读侧栏")
+        #if os(macOS)
+            .ignoresSafeArea(.container, edges: .top)
+        #endif
     }
 
     private var tabBar: some View {

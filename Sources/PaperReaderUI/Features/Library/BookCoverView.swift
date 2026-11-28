@@ -5,6 +5,7 @@ import SwiftUI
 struct BookCoverView: View {
     let paper: Paper
     var progress: ReadingProgress? = nil
+    var width: CGFloat? = nil
     /// Rasterizing the canonical plate lets bookshelf reflow scale on the GPU without re-running CoreText layout.
     var rasterize = false
 
@@ -12,19 +13,31 @@ struct BookCoverView: View {
     private static let canonicalHeight: CGFloat = 220 / 0.70
 
     var body: some View {
-        GeometryReader { geometry in
-            let scale = geometry.size.width / Self.canonicalWidth
+        if let width {
+            coverContent(width: width, height: width / 0.70)
+        } else {
+            GeometryReader { geometry in
+                coverContent(width: geometry.size.width, height: geometry.size.height)
+            }
+            .aspectRatio(0.70, contentMode: .fit)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func coverContent(width: CGFloat, height: CGFloat) -> some View {
+        let scale = width / Self.canonicalWidth
+        return
             plateView
-                .scaleEffect(scale, anchor: .topLeading)
-                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
-                .clipShape(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 2, bottomLeadingRadius: 2, bottomTrailingRadius: 5, topTrailingRadius: 5)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 3).strokeBorder(.black.opacity(0.09), lineWidth: 0.5)
-                }
-        }.aspectRatio(0.70, contentMode: .fit).accessibilityHidden(true)
+            .scaleEffect(scale, anchor: .topLeading)
+            .frame(width: width, height: height, alignment: .topLeading)
+            .clipShape(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 2, bottomLeadingRadius: 2, bottomTrailingRadius: 5, topTrailingRadius: 5)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 3).strokeBorder(.black.opacity(0.09), lineWidth: 0.5)
+            }
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder private var plateView: some View {
@@ -136,6 +149,7 @@ struct BookshelfItem: View {
     @Environment(\.requestPaperDeletion) private var requestPaperDeletion
     @Bindable var model: ReaderModel
     let paper: Paper
+    var coverWidth: CGFloat? = nil
     let recordFrame: (CGRect?) -> Void
     var searchLocated = false
     let previewed: Bool
@@ -170,13 +184,15 @@ struct BookshelfItem: View {
     }
 
     private func placedCover(_ progress: ReadingProgress) -> some View {
-        BookCoverView(paper: paper, progress: progress, rasterize: true)
+        BookCoverView(paper: paper, progress: progress, width: coverWidth, rasterize: true)
             .background {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(ReaderTheme.surface)
-                    .shadow(
-                        color: .black.opacity(highlighted ? 0.16 : 0.09), radius: highlighted ? 10 : 4,
-                        y: highlighted ? 8 : 3)
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 2, bottomLeadingRadius: 2, bottomTrailingRadius: 5, topTrailingRadius: 5
+                )
+                .fill(CoverPalette.forDigest(paper.digest).paper)
+                .shadow(
+                    color: .black.opacity(highlighted ? 0.16 : 0.09), radius: highlighted ? 10 : 4,
+                    y: highlighted ? 8 : 3)
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 6)

@@ -381,6 +381,7 @@ private struct ShelfWorkspaceContent: View {
             height: CGFloat(to / columns - from / columns) * (width / 0.70 + 45 + rowSpacing))
         return BookshelfItem(
             model: model, paper: paper,
+            coverWidth: width,
             recordFrame: { locations.frames[paper.id] = $0 },
             searchLocated: searchReveal?.paperID == paper.id,
             previewed: preview?.target.paperID == paper.id && preview?.flight.awaitingLift == false,
