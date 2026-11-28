@@ -256,6 +256,8 @@ private struct ShelfWorkspaceContent: View {
                 }
             }.padding(.leading, inset).padding(.trailing, inset + trailingInset)
                 .padding(.top, compact ? 22 : 30).padding(.bottom, 44)
+                .frame(width: lockedWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .animation(ReaderMotion.disclosure(reduceMotion), value: onlineSearch.isExpanded)
                 .animation(ready ? ReaderMotion.sidebar(reduceMotion) : nil, value: compact)
                 .animation(ready ? ReaderMotion.sidebar(reduceMotion) : nil, value: trailingInset)

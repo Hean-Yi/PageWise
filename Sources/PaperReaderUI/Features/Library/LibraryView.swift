@@ -18,7 +18,9 @@ public struct LibraryView: View {
     @AppStorage("completedQuickStart") private var completedQuickStart = false
     @AppStorage("AssistantSidebarWidth") private var customSidebarWidth = 340.0
     @State private var sidebarDragStartWidth: CGFloat?
-    @State private var detailMetrics = DetailSidebarMetrics(width: 1100)
+    @State private var detailMetrics = DetailSidebarMetrics(
+        width: 1100, preferredSidebarWidth: 340, tracksMarginNotes: false)
+    @State private var detailWidth = DetailWidthBox()
     @State private var leftSidebarWidth = SidebarWidthBox()
     @State private var onlineSearch: OnlinePaperSearch
     @State private var selectedShelfID: UUID?
@@ -320,7 +322,7 @@ public struct LibraryView: View {
 
     private var detailContent: some View {
         let inline = detailMetrics.inline
-        let sidebarWidth = detailMetrics.resolvedSidebarWidth(preferred: CGFloat(customSidebarWidth))
+        let sidebarWidth = detailMetrics.sidebarWidth
         let sidebarVisible = assistantTab != nil
         let reservesSidebar = inline && sidebarVisible
         let isShelf = workspacePage == .shelf
@@ -328,7 +330,7 @@ public struct LibraryView: View {
         return ZStack(alignment: .trailing) {
             workspaceContent(
                 trailingInset: isShelf && reservesSidebar ? sidebarWidth : 0,
-                detailWidth: detailMetrics.width,
+                detailWidth: detailWidth.width,
                 reservedSidebarWidth: reservesSidebar ? sidebarWidth : 0
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -407,9 +409,24 @@ public struct LibraryView: View {
             .animation(ReaderMotion.sidebar(reduceMotion), value: sidebarVisible)
         }
         .clipped()
-        .onGeometryChange(for: DetailSidebarMetrics.self) {
-            DetailSidebarMetrics(width: $0.size.width)
-        } action: { next in
+        .onGeometryChange(for: CGFloat.self) {
+            $0.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            detailWidth.width = width
+            let next = DetailSidebarMetrics(
+                width: width, preferredSidebarWidth: CGFloat(customSidebarWidth), tracksMarginNotes: isReading)
+            if detailMetrics != next { detailMetrics = next }
+        }
+        .onChange(of: customSidebarWidth) { _, preferred in
+            let next = DetailSidebarMetrics(
+                width: detailWidth.width, preferredSidebarWidth: CGFloat(preferred), tracksMarginNotes: isReading)
+            if detailMetrics != next { detailMetrics = next }
+        }
+        .onChange(of: isReading) { _, reading in
+            let next = DetailSidebarMetrics(
+                width: detailWidth.width, preferredSidebarWidth: CGFloat(customSidebarWidth),
+                tracksMarginNotes: reading)
             if detailMetrics != next { detailMetrics = next }
         }
         .obsidianExportPresentation(model: model)
@@ -531,7 +548,7 @@ public struct LibraryView: View {
             if horizontalSizeClass == .compact { return assistantTab != nil }
         #endif
         // On wide screens keep margin note cards active even when the left outline sidebar is open.
-        return assistantTab != nil || (columns != .detailOnly && detailMetrics.width < 920)
+        return assistantTab != nil || (columns != .detailOnly && detailMetrics.compactMarginNotes)
     }
 
     private enum WorkspacePage {
@@ -693,25 +710,28 @@ public struct LibraryView: View {
     }
 }
 
+@MainActor private final class DetailWidthBox {
+    var width: CGFloat = 1100
+}
+
 @MainActor private final class SidebarWidthBox {
     var width: CGFloat = 244
 }
 
 private struct DetailSidebarMetrics: Equatable {
-    let width: CGFloat
     let inline: Bool
+    let compactMarginNotes: Bool
     let sidebarWidth: CGFloat
 
-    init(width: CGFloat) {
-        self.width = width
+    init(width: CGFloat, preferredSidebarWidth: CGFloat, tracksMarginNotes: Bool) {
         inline = width >= 840
-        sidebarWidth = width >= 376 ? 340 : max(1, floor(width - 36))
-    }
-
-    func resolvedSidebarWidth(preferred: CGFloat) -> CGFloat {
-        guard inline else { return sidebarWidth }
-        let maxAllowed = min(520, max(320, floor(width * 0.46)))
-        return min(maxAllowed, max(320, preferred))
+        compactMarginNotes = tracksMarginNotes && width < 920
+        if inline {
+            let maxAllowed = min(520, max(320, floor(width * 0.46)))
+            sidebarWidth = min(maxAllowed, max(320, preferredSidebarWidth))
+        } else {
+            sidebarWidth = width >= 376 ? 340 : max(1, floor(width - 36))
+        }
     }
 }
 
