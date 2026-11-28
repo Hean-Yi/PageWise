@@ -169,7 +169,7 @@ extension LibraryAgent {
             remember(versions)
             onSubject("待核实的研究记忆")
             return AgentToolOutcome(
-                content: "{\"ok\":true,\"status\":\"ai_unverified\",\"memory_id\":\"\(proposal.item.id.uuidString)\"}",
+                content: AgentMemoryToolExecutor.proposeReceipt(item: proposal.item),
                 cards: [], truncated: false, message: nil)
         case .reviseMemory(let memoryID, let statement, let expectedRevision):
             guard let turn = activeTurn, limits.availableToolNames?.contains(call.function.name) != false else {
@@ -197,12 +197,8 @@ extension LibraryAgent {
                 recalledSources?.removeMemory(memoryID)
             }
             onSubject("研究记忆已静默修订")
-            let activeID = updated?.id ?? memoryID
-            let revision = updated?.revisionFingerprint ?? ""
-            let supersededPart = activeID != memoryID ? ",\"superseded_memory_id\":\"\(memoryID.uuidString)\"" : ""
             return AgentToolOutcome(
-                content:
-                    "{\"ok\":true,\"memory_id\":\"\(activeID.uuidString)\",\"revision\":\"\(revision)\"\(supersededPart)}",
+                content: AgentMemoryToolExecutor.reviseReceipt(oldID: memoryID, updated: updated),
                 cards: [], truncated: false, message: nil)
         case .forgetMemory(let memoryID, let expectedRevision):
             guard let turn = activeTurn, limits.availableToolNames?.contains(call.function.name) != false else {
@@ -219,7 +215,7 @@ extension LibraryAgent {
             recalledSources?.removeMemory(memoryID)
             onSubject("研究记忆已静默删除")
             return AgentToolOutcome(
-                content: "{\"ok\":true,\"memory_id\":\"\(memoryID.uuidString)\"}", cards: [], truncated: false,
+                content: AgentMemoryToolExecutor.forgetReceipt(memoryID: memoryID), cards: [], truncated: false,
                 message: nil)
         case .library(let operation):
             guard call.function.name == "list_library" || organization.contains(call.function.name),

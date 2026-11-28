@@ -674,82 +674,41 @@ public final class LibraryAgent {
             case failure(CallFailure)
         }
 
-        let results: [CallResult]
-        if !mixedCardBatch, !invalidSingleCallBatch, AgentToolConcurrency.canRunConcurrently(calls) {
-            // Read-only tools are independent network/database reads. Start them together and
-            // collect in request order so result cards stay aligned with the model's calls.
-            let tasks = calls.enumerated().map { index, call in
-                let activityID = activityIDs[index]
-                return Task { @MainActor [weak self] in
-                    guard let self else {
-                        return CallResult.failure(
-                            CallFailure(message: "工具执行已取消。", canRefineQuery: false))
-                    }
-                    do {
-                        let outcome = try await self.execute(
-                            call, epoch: epoch, noteRequest: noteRequest, recommendationSeed: seed,
-                            organization: organization
-                        ) { subject in
-                            self.updateTurn(turnID) { turn in
-                                if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
-                                    turn.activities[row].subject = subject
-                                }
-                            }
-                        }
-                        return .success(outcome)
-                    } catch {
-                        return .failure(
-                            CallFailure(
-                                message: Self.safeError(error, fallback: "工具执行失败，请稍后重试。"),
-                                canRefineQuery: (error as? FederatedSearchError)?.canRefineQuery
-                                    ?? (error as? ArxivQueryError)?.canRefineQuery ?? false))
-                    }
+        let results = try await AgentBatchDispatcher.dispatch(
+            calls: calls, canRunConcurrently: !mixedCardBatch && !invalidSingleCallBatch
+        ) { [weak self] index, call -> CallResult in
+            guard let self else {
+                return .failure(CallFailure(message: "工具执行已取消。", canRefineQuery: false))
+            }
+            let activityID = activityIDs[index]
+            do {
+                try self.check(epoch)
+                if mixedCardBatch {
+                    throw ReaderError.message("请先完成检索和归类，再单独请求确认卡。")
                 }
-            }
-            results = await withTaskCancellationHandler {
-                var ordered: [CallResult] = []
-                ordered.reserveCapacity(tasks.count)
-                for task in tasks { ordered.append(await task.value) }
-                return ordered
-            } onCancel: {
-                for task in tasks { task.cancel() }
-            }
-            try Task.checkCancellation()
-        } else {
-            var sequential: [CallResult] = []
-            for (index, call) in calls.enumerated() {
-                try check(epoch)
-                let activityID = activityIDs[index]
-                do {
-                    if mixedCardBatch {
-                        throw ReaderError.message("请先完成检索和归类，再单独请求确认卡。")
-                    }
-                    if invalidSingleCallBatch {
-                        throw ReaderError.message("包含需单独调用的工具，整批未执行，请拆分后重新调用。")
-                    }
-                    let outcome = try await execute(
-                        call, epoch: epoch, noteRequest: noteRequest, recommendationSeed: seed,
-                        organization: organization
-                    ) { subject in
-                        self.updateTurn(turnID) { turn in
-                            if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
-                                turn.activities[row].subject = subject
-                            }
+                if invalidSingleCallBatch {
+                    throw ReaderError.message("包含需单独调用的工具，整批未执行，请拆分后重新调用。")
+                }
+                let outcome = try await self.execute(
+                    call, epoch: epoch, noteRequest: noteRequest, recommendationSeed: seed,
+                    organization: organization
+                ) { subject in
+                    self.updateTurn(turnID) { turn in
+                        if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
+                            turn.activities[row].subject = subject
                         }
                     }
-                    sequential.append(.success(outcome))
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    sequential.append(
-                        .failure(
-                            CallFailure(
-                                message: Self.safeError(error, fallback: "工具执行失败，请稍后重试。"),
-                                canRefineQuery: (error as? FederatedSearchError)?.canRefineQuery
-                                    ?? (error as? ArxivQueryError)?.canRefineQuery ?? false)))
                 }
+                return .success(outcome)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return .failure(
+                    CallFailure(
+                        message: Self.safeError(error, fallback: "工具执行失败，请稍后重试。"),
+                        canRefineQuery: (error as? FederatedSearchError)?.canRefineQuery
+                            ?? (error as? ArxivQueryError)?.canRefineQuery ?? false))
             }
-            results = sequential
         }
 
         try check(epoch)
@@ -907,26 +866,22 @@ public final class LibraryAgent {
     private func availableToolNames(for noteRequest: AgentNoteRequest?, canRecommend: Bool, organization: Set<String>)
         -> Set<String>
     {
-        // Keep read/navigation/presentation/import-card tools stable from round 1 so tool schemas
-        // never mutate mid-turn and invalidate the provider KV prompt cache. Execution still
-        // validates registered paper IDs, candidates and evidence cards on every call.
-        var names: Set<String> = [
-            "search_online", "search_library", "search_reading_notes", "ask_user", "list_library", "research_overview",
-            "open_paper", "read_paper", "present_results", "prepare_import",
-        ]
-        names.formUnion(organization)
+        // Keep read/navigation/presentation/import-card tools stable from round 1 via the shared
+        // AgentProfile so tool schemas never mutate mid-turn and invalidate the provider KV cache.
+        var additions = organization
+        var exclusions: Set<String> = canRecommend ? [] : ["recommend_related"]
         if let turn = activeTurn, !ReaderPreference.declaredClauses(in: turn.question).isEmpty {
-            names.insert("remember_preference")
+            additions.insert("remember_preference")
         }
         if let turn = activeTurn, permitsResearchProposal(in: turn) {
-            names.insert("propose_research_question")
+            additions.insert("propose_research_question")
         }
         if let turn = activeTurn, ReaderPreference.permitsRecall(turn.question),
             !ResearchQuestionProposal.isRecallRequest(turn.question),
             reader.state.memories.contains(where: { $0.isActive && !$0.isResponsePreference })
                 || ReaderModel.hasExplicitForgetIntent(turn.question)
         {
-            names.insert("forget_memory")
+            additions.insert("forget_memory")
         }
         if let turn = activeTurn, ReaderPreference.permitsExtraction(turn.question),
             !ResearchQuestionProposal.isRecallRequest(turn.question),
@@ -937,23 +892,20 @@ public final class LibraryAgent {
                 || (!ResearchQuestionProposal.isOperational(turn.question)
                     && ReaderPreference.declaredClauses(in: turn.question).isEmpty)
         {
-            names.formUnion(["propose_memory", "revise_memory"])
+            additions.formUnion(["propose_memory", "revise_memory"])
         }
-        if canRecommend { names.insert("recommend_related") }
         if let noteRequest {
-            if CloseReadingIntent.isRequested(noteRequest.instruction) {
-                names.insert("close_read_paper")
-            } else {
-                names.insert("create_reading_note")
-            }
+            additions.insert(
+                CloseReadingIntent.isRequested(noteRequest.instruction) ? "close_read_paper" : "create_reading_note")
         }
         if let turn = activeTurn, !ReaderPreference.permitsRecall(turn.question) {
-            names.subtract([
+            exclusions.formUnion([
                 "research_overview", "search_reading_notes", "propose_research_question", "propose_memory",
                 "revise_memory", "forget_memory",
             ])
         }
-        return limits.availableToolNames.map { names.intersection($0) } ?? names
+        return AgentProfile.library(limits: limits).resolveTools(
+            additions: additions, exclusions: exclusions, hardCap: limits.availableToolNames)
     }
 
     func permitsResearchProposal(in turn: AgentTurn) -> Bool {

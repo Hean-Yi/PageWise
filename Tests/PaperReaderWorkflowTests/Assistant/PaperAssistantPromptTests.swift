@@ -313,3 +313,68 @@ private actor ScriptedPaperToolTransport: HTTPTransport {
     #expect(moc.contains("[[KV Cache Quantization|KV Cache Quantization]]"))
     #expect(moc.contains("pagewise://open?paper=\(paper.id.uuidString)"))
 }
+
+@Test @MainActor func unifiedAgentHarnessProfilesBatchDispatcherAndCatalogCacheWorkConsistently() async throws {
+    let libraryTools = AgentProfile.library().resolveTools(
+        additions: ["propose_memory"], exclusions: ["recommend_related"])
+    #expect(libraryTools.contains("search_library"))
+    #expect(libraryTools.contains("propose_memory"))
+    #expect(!libraryTools.contains("recommend_related"))
+
+    let paperTools = AgentProfile.paper().resolveTools(additions: ["search_reading_notes"])
+    #expect(paperTools == ["read_paper", "search_reading_notes"])
+    #expect(AgentToolGroup.risk(for: "search_library") == .readOnly)
+    #expect(AgentToolGroup.risk(for: "propose_memory") == .memoryWrite)
+    #expect(AgentToolGroup.risk(for: "prepare_delete_paper") == .confirmationGated)
+
+    let firstBytes = AgentClient.toolPayloadBytes(for: paperTools)
+    let cachedBytes = AgentClient.toolPayloadBytes(for: paperTools)
+    #expect(firstBytes > 0)
+    #expect(firstBytes == cachedBytes)
+
+    let calls = [
+        AgentToolCall(id: "c1", name: "search_library", arguments: #"{"query":"a"}"#),
+        AgentToolCall(id: "c2", name: "search_reading_notes", arguments: #"{"query":"b"}"#),
+    ]
+    let results = try await AgentBatchDispatcher.dispatch(calls: calls, canRunConcurrently: true) { index, call in
+        "\(index):\(call.id)"
+    }
+    #expect(results == ["0:c1", "1:c2"])
+}
+
+@Test func implicitFeedbackProfileLearnsBoundedPreferencesAndResetsCleanly() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = ImplicitFeedbackStore(root: root)
+
+    var profile = ImplicitFeedbackProfile()
+    #expect(profile.lexicalWeightMultiplier == 1.0)
+    #expect(profile.semanticWeightMultiplier == 1.0)
+    #expect(profile.closeReadingFocusHint() == nil)
+
+    for _ in 0..<4 { profile.recordDimension(.method, event: .edited) }
+    for _ in 0..<4 { profile.recordDimension(.concept, event: .deleted) }
+    for _ in 0..<8 { profile.recordRetrievalClick(matchedLexical: false, matchedSemantic: true) }
+
+    #expect(profile.preferredDimensions() == [.method])
+    #expect(profile.deprioritizedDimensions() == [.concept])
+    let hint = try #require(profile.closeReadingFocusHint())
+    #expect(hint.contains("方法"))
+    #expect(hint.contains("概念"))
+    #expect(profile.semanticWeightMultiplier > profile.lexicalWeightMultiplier)
+    #expect((0.75...1.35).contains(profile.semanticWeightMultiplier))
+    #expect((0.75...1.35).contains(profile.lexicalWeightMultiplier))
+
+    let a = UUID()
+    let b = UUID()
+    let fused = SemanticPassageIndex.fused(
+        lexical: [a, b], semantic: [b, a],
+        lexicalWeight: profile.lexicalWeightMultiplier,
+        semanticWeight: profile.semanticWeightMultiplier)
+    #expect(fused.first == b)
+
+    await store.save(profile)
+    #expect(await store.load() == profile)
+    await store.reset()
+    #expect(await store.load() == ImplicitFeedbackProfile())
+}

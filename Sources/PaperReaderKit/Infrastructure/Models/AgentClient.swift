@@ -64,11 +64,13 @@ public struct AgentClient: AgentCompleting {
         }
     }
 
-    /// Approximate serialized size of the tool schemas that accompany a request.
+    /// Approximate serialized size of the tool schemas that accompany a request (cached per tool subset).
     public static func toolPayloadBytes(for names: Set<String>?) -> Int {
-        let tools = Tool.definitions.filter { names?.contains($0.function.name) ?? true }
-        guard !tools.isEmpty else { return 0 }
-        return (try? JSONEncoder().encode(tools).count) ?? 0
+        AgentToolCatalogCache.payloadBytes(for: names) {
+            let tools = Tool.definitions.filter { names?.contains($0.function.name) ?? true }
+            guard !tools.isEmpty else { return 0 }
+            return (try? JSONEncoder().encode(tools).count) ?? 0
+        }
     }
 
     private struct RetrySignal: Error {

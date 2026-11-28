@@ -65,6 +65,8 @@ public final class ReaderModel {
     let memorySleep: MemorySleepSession
     let noteReview: NoteReviewSession
     let researchBriefMaintenance: ResearchBriefMaintenance
+    let implicitFeedback: ImplicitFeedbackStore
+    public private(set) var implicitFeedbackProfile = ImplicitFeedbackProfile()
     public var assistantDraft: ChatTurn?
     public var assistantActivityStatus: String?
     public var lastAssistantFailure: PaperAssistantFailure?
@@ -184,6 +186,7 @@ public final class ReaderModel {
             minimumScore: hasSemanticModel ? 0.15 : nil)
         researchBriefMaintenance = ResearchBriefMaintenance(
             store: store, notes: readingNoteIndex, memories: researchMemory)
+        implicitFeedback = ImplicitFeedbackStore(root: location)
         importer = PDFImporter(root: location)
         vault = VaultService(root: location)
         configurationStore = ModelConfigurationStore(directory: location, credentials: credentials)
@@ -243,6 +246,22 @@ public final class ReaderModel {
         }
     }
 
+    public func recordImplicitDimension(
+        _ dimension: CloseReadingDimension, event: ImplicitFeedbackProfile.DimensionEvent
+    ) {
+        implicitFeedbackProfile.recordDimension(dimension, event: event)
+        let snapshot = implicitFeedbackProfile
+        let store = implicitFeedback
+        Task(priority: .utility) { await store.save(snapshot) }
+    }
+
+    public func resetImplicitFeedback() {
+        implicitFeedbackProfile = ImplicitFeedbackProfile()
+        let store = implicitFeedback
+        Task(priority: .utility) { await store.reset() }
+        status = "已重置隐式阅读习惯"
+    }
+
     public func load() async {
         guard !loaded else { return }
         do {
@@ -253,6 +272,7 @@ public final class ReaderModel {
                 status = "部分临时文件暂未清理，将在下次打开时重试。"
             }
             if let folder = try? await vault.directory() { vaultName = folder.lastPathComponent }
+            implicitFeedbackProfile = await implicitFeedback.load()
             loaded = true
             await memorySleep.restore()
             await noteReview.restoreCursor()

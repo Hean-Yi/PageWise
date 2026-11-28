@@ -1,0 +1,152 @@
+import Foundation
+import os
+
+/// Risk classification for tools registered in the unified Agent Harness.
+public enum AgentToolRisk: String, Sendable, Equatable {
+    case readOnly
+    case memoryWrite
+    case libraryMutation
+    case confirmationGated
+}
+
+/// Composable capability groups so different Agent modes (Library, Paper, future Survey/Review)
+/// share one Harness and Tool Registry while declaring distinct tool budgets and prompts.
+public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
+    case reading
+    case librarySearch
+    case onlineDiscovery
+    case presentation
+    case memoryMaintenance
+    case closeReading
+    case libraryOrganization
+
+    public var toolNames: Set<String> {
+        switch self {
+        case .reading:
+            ["read_paper"]
+        case .librarySearch:
+            ["search_library", "search_reading_notes", "list_library", "research_overview"]
+        case .onlineDiscovery:
+            ["search_online", "recommend_related", "prepare_import"]
+        case .presentation:
+            ["present_results", "open_paper", "ask_user"]
+        case .memoryMaintenance:
+            ["remember_preference", "propose_memory", "revise_memory", "forget_memory", "propose_research_question"]
+        case .closeReading:
+            ["close_read_paper", "create_reading_note"]
+        case .libraryOrganization:
+            [
+                "create_shelf", "rename_shelf", "move_papers", "prepare_delete_shelf", "prepare_delete_paper",
+                "prepare_local_import",
+            ]
+        }
+    }
+
+    public static func risk(for toolName: String) -> AgentToolRisk {
+        if AgentToolConcurrency.readOnlyTools.contains(toolName) { return .readOnly }
+        switch toolName {
+        case "remember_preference", "propose_memory", "revise_memory", "forget_memory", "propose_research_question":
+            return .memoryWrite
+        case "prepare_delete_paper", "prepare_delete_shelf", "prepare_local_import", "ask_user":
+            return .confirmationGated
+        default:
+            return .libraryMutation
+        }
+    }
+}
+
+/// Declarative mode profile for the unified Agent Harness.
+/// Adding a new assistant mode only requires declaring a new profile rather than a new loop.
+public struct AgentProfile: Sendable {
+    public let id: String
+    public let limits: AgentLimits
+    public let baseToolGroups: Set<AgentToolGroup>
+
+    public init(id: String, limits: AgentLimits, baseToolGroups: Set<AgentToolGroup>) {
+        self.id = id
+        self.limits = limits
+        self.baseToolGroups = baseToolGroups
+    }
+
+    public func resolveTools(
+        additions: Set<String> = [], exclusions: Set<String> = [], hardCap: Set<String>? = nil
+    ) -> Set<String> {
+        var resolved = baseToolGroups.reduce(into: Set<String>()) { $0.formUnion($1.toolNames) }
+        resolved.formUnion(additions)
+        resolved.subtract(exclusions)
+        if let hardCap { resolved.formIntersection(hardCap) }
+        return resolved
+    }
+
+    public static func library(limits: AgentLimits = .init()) -> AgentProfile {
+        AgentProfile(
+            id: "library",
+            limits: limits,
+            baseToolGroups: [.reading, .librarySearch, .onlineDiscovery, .presentation])
+    }
+
+    public static func paper(maxRounds: Int = 3, maxToolCalls: Int = 6, maxHistoryTurns: Int = 6) -> AgentProfile {
+        var limits = AgentLimits()
+        limits.maxRounds = maxRounds
+        limits.maxToolCalls = maxToolCalls
+        limits.maxHistoryTurns = maxHistoryTurns
+        return AgentProfile(
+            id: "paper",
+            limits: limits,
+            baseToolGroups: [.reading])
+    }
+}
+
+/// Shared concurrent/sequential batch dispatcher used by all Agent profiles.
+@MainActor
+public enum AgentBatchDispatcher {
+    public static func dispatch<Outcome: Sendable>(
+        calls: [AgentToolCall],
+        canRunConcurrently: Bool,
+        run: @escaping @MainActor @Sendable (_ index: Int, _ call: AgentToolCall) async throws -> Outcome
+    ) async throws -> [Outcome] {
+        if canRunConcurrently && AgentToolConcurrency.canRunConcurrently(calls) {
+            let tasks = calls.enumerated().map { index, call in
+                Task { @MainActor in
+                    try await run(index, call)
+                }
+            }
+            let results = try await withTaskCancellationHandler {
+                var ordered: [Outcome] = []
+                ordered.reserveCapacity(tasks.count)
+                for task in tasks {
+                    ordered.append(try await task.value)
+                }
+                return ordered
+            } onCancel: {
+                for task in tasks { task.cancel() }
+            }
+            try Task.checkCancellation()
+            return results
+        }
+        var sequential: [Outcome] = []
+        sequential.reserveCapacity(calls.count)
+        for (index, call) in calls.enumerated() {
+            try Task.checkCancellation()
+            sequential.append(try await run(index, call))
+        }
+        return sequential
+    }
+}
+
+/// Thread-safe byte-size cache for serialized tool definitions so multi-round loops do not
+/// re-encode the JSON schema catalog on every request.
+public enum AgentToolCatalogCache {
+    private static let cache = OSAllocatedUnfairLock<[String: Int]>(initialState: [:])
+
+    public static func payloadBytes(for names: Set<String>?, compute: () -> Int) -> Int {
+        let key = names.map { $0.sorted().joined(separator: ",") } ?? "*"
+        if let hit = cache.withLock({ $0[key] }) { return hit }
+        let bytes = compute()
+        cache.withLock { store in
+            if store.count > 64 { store.removeAll(keepingCapacity: true) }
+            store[key] = bytes
+        }
+        return bytes
+    }
+}

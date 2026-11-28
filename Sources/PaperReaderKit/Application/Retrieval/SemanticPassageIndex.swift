@@ -275,16 +275,19 @@ public actor SemanticPassageIndex {
         return vDSP.divide(vector, norm)
     }
 
-    public nonisolated static func fused(lexical: [UUID], semantic: [UUID], lexicalSupport: [UUID: Double] = [:])
-        -> [UUID]
-    {
+    public nonisolated static func fused(
+        lexical: [UUID], semantic: [UUID], lexicalSupport: [UUID: Double] = [:],
+        lexicalWeight: Double = 1.0, semanticWeight: Double = 1.0
+    ) -> [UUID] {
         if semantic.isEmpty { return lexical }
         if lexical.isEmpty { return semantic }
         var scores: [UUID: Double] = [:]
         for (rank, id) in lexical.enumerated() {
-            scores[id, default: 0] += (lexicalSupport[id] ?? 1) / Double(31 + rank)
+            scores[id, default: 0] += lexicalWeight * (lexicalSupport[id] ?? 1) / Double(31 + rank)
         }
-        for (rank, id) in semantic.enumerated() { scores[id, default: 0] += 1.0 / Double(31 + rank) }
+        for (rank, id) in semantic.enumerated() {
+            scores[id, default: 0] += semanticWeight / Double(31 + rank)
+        }
         let exactOrder = Dictionary(uniqueKeysWithValues: lexical.enumerated().map { ($1, $0) })
         return scores.keys.sorted {
             if scores[$0] != scores[$1] { return scores[$0]! > scores[$1]! }

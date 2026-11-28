@@ -255,16 +255,15 @@ extension ReaderModel {
             let hasOtherPapers = state.papers.contains {
                 $0.id != paper.id && !pendingImportIDs.contains($0.id)
             }
-            var allowedTools: Set<String> = ["read_paper"]
-            if useMemory { allowedTools.insert("search_reading_notes") }
-            if useMemory && hasOtherPapers { allowedTools.insert("search_library") }
-            if !declarations.isEmpty { allowedTools.insert("remember_preference") }
-            if canProposeMemory { allowedTools.insert("propose_memory") }
-            if canMutateMemory { allowedTools.formUnion(["revise_memory", "forget_memory"]) }
-            var paperLimits = AgentLimits()
-            paperLimits.maxRounds = 3
-            paperLimits.maxToolCalls = 6
-            paperLimits.maxHistoryTurns = 6
+            var paperToolAdditions: Set<String> = []
+            if useMemory { paperToolAdditions.insert("search_reading_notes") }
+            if useMemory && hasOtherPapers { paperToolAdditions.insert("search_library") }
+            if !declarations.isEmpty { paperToolAdditions.insert("remember_preference") }
+            if canProposeMemory { paperToolAdditions.insert("propose_memory") }
+            if canMutateMemory { paperToolAdditions.formUnion(["revise_memory", "forget_memory"]) }
+            let paperProfile = AgentProfile.paper()
+            let allowedTools = paperProfile.resolveTools(additions: paperToolAdditions)
+            let paperLimits = paperProfile.limits
             let priorHistory = history.map { turn -> [AgentMessage] in
                 var messages = [AgentMessage(role: "user", content: turn.question)]
                 let answer = turn.answer.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -439,43 +438,17 @@ extension ReaderModel {
                     collectedToolTrace.append(
                         statusLabel.replacingOccurrences(of: "正在", with: "").replacingOccurrences(of: "…", with: ""))
                     defer { self.assistantActivityStatus = nil }
-                    let outcomes: [PaperAssistantToolOutcome]
-                    if AgentToolConcurrency.canRunConcurrently(calls) {
-                        let tasks = calls.map { call in
-                            Task { @MainActor [weak self] () -> PaperAssistantToolOutcome in
-                                guard let self else { return .error("工具执行已取消。") }
-                                guard self.lastPaperDeletion[paper.id] == deletion else { return .cancelled }
-                                return await self.runPaperAssistantTool(
-                                    call, paper: paper, comparePapers: pinnedComparePapers, turnID: turnID,
-                                    question: question, useMemory: useMemory,
-                                    canProposeMemory: canProposeMemory, canMutateMemory: canMutateMemory,
-                                    declarations: declarations, limits: paperLimits, currentEvidence: liveEvidence,
-                                    recalledMemoryIDs: recalledMemoryIDs)
-                            }
-                        }
-                        outcomes = await withTaskCancellationHandler {
-                            var ordered: [PaperAssistantToolOutcome] = []
-                            ordered.reserveCapacity(tasks.count)
-                            for task in tasks { ordered.append(await task.value) }
-                            return ordered
-                        } onCancel: {
-                            for task in tasks { task.cancel() }
-                        }
-                        try Task.checkCancellation()
-                    } else {
-                        var sequential: [PaperAssistantToolOutcome] = []
-                        for call in calls {
-                            try Task.checkCancellation()
-                            guard self.lastPaperDeletion[paper.id] == deletion else { throw CancellationError() }
-                            sequential.append(
-                                await self.runPaperAssistantTool(
-                                    call, paper: paper, comparePapers: pinnedComparePapers, turnID: turnID,
-                                    question: question, useMemory: useMemory,
-                                    canProposeMemory: canProposeMemory, canMutateMemory: canMutateMemory,
-                                    declarations: declarations, limits: paperLimits, currentEvidence: liveEvidence,
-                                    recalledMemoryIDs: recalledMemoryIDs))
-                        }
-                        outcomes = sequential
+                    let outcomes = try await AgentBatchDispatcher.dispatch(
+                        calls: calls, canRunConcurrently: true
+                    ) { [weak self] _, call -> PaperAssistantToolOutcome in
+                        guard let self else { return .error("工具执行已取消。") }
+                        guard self.lastPaperDeletion[paper.id] == deletion else { return .cancelled }
+                        return await self.runPaperAssistantTool(
+                            call, paper: paper, comparePapers: pinnedComparePapers, turnID: turnID,
+                            question: question, useMemory: useMemory,
+                            canProposeMemory: canProposeMemory, canMutateMemory: canMutateMemory,
+                            declarations: declarations, limits: paperLimits, currentEvidence: liveEvidence,
+                            recalledMemoryIDs: recalledMemoryIDs)
                     }
 
                     var toolMessages: [AgentMessage] = []
@@ -795,9 +768,7 @@ extension ReaderModel {
         case .cancelled:
             throw CancellationError()
         case .error(let msg):
-            let payload: [String: Any] = ["ok": false, "message": msg]
-            return (try? String(decoding: JSONSerialization.data(withJSONObject: payload), as: UTF8.self))
-                ?? #"{"ok":false}"#
+            return AgentMemoryToolExecutor.errorPayload(msg)
         case .readPaper(let target, let page, let passages):
             var added: [[String: Any]] = []
             for item in passages.prefix(8) where !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -853,14 +824,11 @@ extension ReaderModel {
         case .proposeMemory(let proposal):
             if case .note = proposal.item.librarySource {
                 guard await save(cancellable: true, proposingMemory: proposal) else {
-                    let payload: [String: Any] = ["ok": false, "message": "来源已变化或保存失败，此次未记录新记忆。"]
-                    return (try? String(decoding: JSONSerialization.data(withJSONObject: payload), as: UTF8.self))
-                        ?? #"{"ok":false}"#
+                    return AgentMemoryToolExecutor.errorPayload("来源已变化或保存失败，此次未记录新记忆。")
                 }
                 sources.include(proposal.item)
                 recalledMemoryIDs.insert(proposal.item.id)
-                return
-                    "{\"ok\":true,\"status\":\"ai_unverified\",\"memory_id\":\"\(proposal.item.id.uuidString)\",\"revision\":\"\(proposal.item.revisionFingerprint)\"}"
+                return AgentMemoryToolExecutor.proposeReceipt(item: proposal.item)
             }
             // Proposals grounded in the current paper turn must commit only after the turn itself is
             // persisted so cancelling or deleting the paper never leaves an orphaned memory.
@@ -868,9 +836,7 @@ extension ReaderModel {
             return #"{"ok":true,"status":"pending_turn"}"#
         case .mutateMemory(let mutation):
             guard await save(cancellable: true, memoryMutation: mutation) else {
-                let payload: [String: Any] = ["ok": false, "message": "研究记忆状态已变化或保存失败，请重新核对最新版本。"]
-                return (try? String(decoding: JSONSerialization.data(withJSONObject: payload), as: UTF8.self))
-                    ?? #"{"ok":false}"#
+                return AgentMemoryToolExecutor.errorPayload("研究记忆状态已变化或保存失败，请重新核对最新版本。")
             }
             switch mutation.operation {
             case .revise(let oldID, _, _, _, let replacementID, _):
@@ -881,17 +847,15 @@ extension ReaderModel {
                     sources.replaceMemory(oldID, with: updated)
                     recalledMemoryIDs.remove(oldID)
                     recalledMemoryIDs.insert(updated.id)
-                    let supersededPart = updated.id != oldID ? ",\"superseded_memory_id\":\"\(oldID.uuidString)\"" : ""
-                    return
-                        "{\"ok\":true,\"memory_id\":\"\(updated.id.uuidString)\",\"revision\":\"\(updated.revisionFingerprint)\"\(supersededPart)}"
+                } else {
+                    sources.removeMemory(oldID)
+                    recalledMemoryIDs.remove(oldID)
                 }
-                sources.removeMemory(oldID)
-                recalledMemoryIDs.remove(oldID)
-                return "{\"ok\":true,\"memory_id\":\"\(oldID.uuidString)\"}"
+                return AgentMemoryToolExecutor.reviseReceipt(oldID: oldID, updated: updated)
             case .forget(let oldID, _, _):
                 sources.removeMemory(oldID)
                 recalledMemoryIDs.remove(oldID)
-                return "{\"ok\":true,\"memory_id\":\"\(oldID.uuidString)\"}"
+                return AgentMemoryToolExecutor.forgetReceipt(memoryID: oldID)
             case .supersede(let oldID, let replacementID, _):
                 if let updated = state.memories.first(where: { $0.id == replacementID && $0.isActive }) {
                     sources.replaceMemory(oldID, with: updated)

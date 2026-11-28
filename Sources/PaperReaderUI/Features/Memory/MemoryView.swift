@@ -212,6 +212,17 @@ struct MemoryView: View {
                     .help("按批调用当前模型整理记忆并计入 API 用量，不覆盖手动编辑")
                     Divider()
                     SemanticModelSettingsRow(model: model)
+                    if model.implicitFeedbackProfile.totalSignals > 0 {
+                        Divider()
+                        HStack {
+                            Text("隐式阅读习惯 · \(model.implicitFeedbackProfile.totalSignals) 条本地信号")
+                                .font(.caption).foregroundStyle(ReaderTheme.muted)
+                            Spacer(minLength: 6)
+                            Button("重置") { model.resetImplicitFeedback() }
+                                .buttonStyle(.borderless).font(.caption).foregroundStyle(ReaderTheme.muted)
+                        }
+                        .help("仅根据本机编辑、打开或删除精读批注的行为微调精读侧重，不消耗额外模型额度")
+                    }
                 }
                 .padding(14)
             }
