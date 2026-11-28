@@ -21,7 +21,6 @@ public struct LibraryView: View {
     @State private var detailMetrics = DetailSidebarMetrics(
         width: 1100, preferredSidebarWidth: 340, tracksMarginNotes: false)
     @State private var detailWidth = DetailWidthBox()
-    @State private var leftSidebarWidth = SidebarWidthBox()
     @State private var onlineSearch: OnlinePaperSearch
     @State private var selectedShelfID: UUID?
     @State private var calendarDate = Date()
@@ -262,80 +261,99 @@ public struct LibraryView: View {
     }
 
     private var navigationSurface: some View {
-        NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $preferredColumn) {
-            ZStack {
-                if isReading {
-                    ReaderNavigator(model: model, findRequest: findRequest) { preferredColumn = .detail }
-                } else {
-                    sidebar
-                }
+        #if os(macOS)
+            macOSNavigationSurface
+        #else
+            NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $preferredColumn) {
+                leadingSidebarContent
+                    .navigationSplitViewColumnWidth(min: 210, ideal: 244, max: 320)
+                    .toolbar(removing: .sidebarToggle)
+            } detail: {
+                detailContent(leadingInset: 0)
             }
-            .modifier(
-                WorkspaceArrival(destination: CGPoint(x: isReading ? 8 : 0, y: 0), background: sidebarBackground)
-            )
-            .onGeometryChange(for: CGFloat.self) {
-                $0.size.width
-            } action: { width in
-                if width >= 180 { leftSidebarWidth.width = width }
-            }
-            .navigationSplitViewColumnWidth(min: 210, ideal: 244, max: 320)
-            .toolbar(removing: .sidebarToggle)
-        } detail: {
-            detailContent
-        }
-        .tint(ReaderTheme.accent)
-        .background {
-            Button("查找") {
-                findRequest += 1
-                if isReading {
-                    columns = .all
-                    preferredColumn = .sidebar
-                }
-            }.keyboardShortcut("f").hidden().accessibilityHidden(true)
-        }
-        .background {
-            Button("导入 PDF") { showImporter = true }
-                .keyboardShortcut("o").hidden().accessibilityHidden(true)
-        }
-        .overlay {
-            if dragTarget {
-                RoundedRectangle(cornerRadius: 18).fill(ReaderTheme.accent.opacity(0.12))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18).strokeBorder(
-                            ReaderTheme.accent, style: StrokeStyle(lineWidth: 2, dash: [8]))
-                    )
-                    .overlay {
-                        Label("添加到书库", systemImage: "arrow.down.doc").font(.title2.weight(.medium)).padding(30)
-                            .readerGlassSurface(in: RoundedRectangle(cornerRadius: 14), bordered: true)
-                    }.padding(12).allowsHitTesting(false).transition(.opacity)
-            }
-        }
-        .dropDestination(for: URL.self) { urls, _ in
-            let pdfs = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
-            guard !pdfs.isEmpty else { return false }
-            importLibraryFiles(pdfs)
-            return true
-        } isTargeted: { targeted in
-            withAnimation(ReaderMotion.feedback(reduceMotion)) { dragTarget = targeted }
-        }
+            .modifier(libraryWindowChrome)
+        #endif
     }
 
-    private var detailContent: some View {
+    #if os(macOS)
+        private static let macLeftSidebarWidth: CGFloat = 244
+
+        private var macOSNavigationSurface: some View {
+            let leftVisible = columns != .detailOnly
+            return ZStack(alignment: .leading) {
+                detailContent(leadingInset: leftVisible ? Self.macLeftSidebarWidth : 0)
+                ZStack(alignment: .leading) {
+                    if leftVisible {
+                        leadingSidebarContent
+                            .frame(width: Self.macLeftSidebarWidth)
+                            .background(sidebarBackground.ignoresSafeArea(.container, edges: .top))
+                            .overlay(alignment: .trailing) {
+                                Rectangle().fill(ReaderTheme.line).frame(width: 1)
+                                    .ignoresSafeArea(.container, edges: .top)
+                            }
+                            .transition(reduceMotion ? .identity : .move(edge: .leading))
+                    }
+                }
+                .frame(width: Self.macLeftSidebarWidth)
+                .allowsHitTesting(leftVisible)
+                .accessibilityHidden(!leftVisible)
+                .animation(ReaderMotion.sidebar(reduceMotion), value: leftVisible)
+            }
+            .clipped()
+            .modifier(libraryWindowChrome)
+        }
+    #endif
+
+    private var leadingSidebarContent: some View {
+        ZStack {
+            if isReading {
+                ReaderNavigator(model: model, findRequest: findRequest) { preferredColumn = .detail }
+            } else {
+                sidebar
+            }
+        }
+        .modifier(
+            WorkspaceArrival(destination: CGPoint(x: isReading ? 8 : 0, y: 0), background: sidebarBackground)
+        )
+    }
+
+    private var libraryWindowChrome: some ViewModifier {
+        LibraryWindowChrome(
+            isReading: isReading, reduceMotion: reduceMotion, dragTarget: $dragTarget,
+            onFind: {
+                findRequest += 1
+                if isReading {
+                    withAnimation(ReaderMotion.sidebar(reduceMotion)) {
+                        columns = .all
+                    }
+                    preferredColumn = .sidebar
+                }
+            },
+            onOpenImporter: { showImporter = true },
+            onDropPDFs: importLibraryFiles)
+    }
+
+    private func detailContent(leadingInset: CGFloat) -> some View {
         let inline = detailMetrics.inline
         let sidebarWidth = detailMetrics.sidebarWidth
         let sidebarVisible = assistantTab != nil
         let reservesSidebar = inline && sidebarVisible
         let isShelf = workspacePage == .shelf
+        let padsLeading = !isShelf && leadingInset > 0
         let padsTrailing = !isShelf && reservesSidebar
         return ZStack(alignment: .trailing) {
             workspaceContent(
+                leadingInset: isShelf ? leadingInset : 0,
                 trailingInset: isShelf && reservesSidebar ? sidebarWidth : 0,
                 detailWidth: detailWidth.width,
+                reservedLeadingWidth: leadingInset,
                 reservedSidebarWidth: reservesSidebar ? sidebarWidth : 0
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.leading, padsLeading ? leadingInset : 0)
             .padding(.trailing, padsTrailing ? sidebarWidth : 0)
-            // Give PDFKit, WebKit and non-shelf pages their final width once; bookshelf animates its single reflow via trailingInset.
+            // Give PDFKit, WebKit and non-shelf pages their final width once; bookshelf animates its single reflow via insets.
+            .transaction(value: padsLeading) { $0.animation = nil }
             .transaction(value: padsTrailing) { $0.animation = nil }
             if !inline && sidebarVisible {
                 Color.black.opacity(0.14)
@@ -414,28 +432,37 @@ public struct LibraryView: View {
         } action: { width in
             guard width > 0 else { return }
             detailWidth.width = width
+            let availableWidth = max(1, width - leadingInset)
             let next = DetailSidebarMetrics(
-                width: width, preferredSidebarWidth: CGFloat(customSidebarWidth), tracksMarginNotes: isReading)
+                width: availableWidth, preferredSidebarWidth: CGFloat(customSidebarWidth),
+                tracksMarginNotes: isReading)
+            if detailMetrics != next { detailMetrics = next }
+        }
+        .onChange(of: leadingInset) { _, inset in
+            let availableWidth = max(1, detailWidth.width - inset)
+            let next = DetailSidebarMetrics(
+                width: availableWidth, preferredSidebarWidth: CGFloat(customSidebarWidth),
+                tracksMarginNotes: isReading)
             if detailMetrics != next { detailMetrics = next }
         }
         .onChange(of: customSidebarWidth) { _, preferred in
+            let availableWidth = max(1, detailWidth.width - leadingInset)
             let next = DetailSidebarMetrics(
-                width: detailWidth.width, preferredSidebarWidth: CGFloat(preferred), tracksMarginNotes: isReading)
+                width: availableWidth, preferredSidebarWidth: CGFloat(preferred), tracksMarginNotes: isReading)
             if detailMetrics != next { detailMetrics = next }
         }
         .onChange(of: isReading) { _, reading in
+            let availableWidth = max(1, detailWidth.width - leadingInset)
             let next = DetailSidebarMetrics(
-                width: detailWidth.width, preferredSidebarWidth: CGFloat(customSidebarWidth),
+                width: availableWidth, preferredSidebarWidth: CGFloat(customSidebarWidth),
                 tracksMarginNotes: reading)
             if detailMetrics != next { detailMetrics = next }
         }
         .obsidianExportPresentation(model: model)
-        .background(ReaderTheme.canvas)
+        .background(ReaderTheme.canvas.ignoresSafeArea(.container, edges: .top))
         .task { HTMLWebViewPool.prewarm() }
         .readerSystemToolbarBackground()
-        #if os(iOS)
-            .toolbar(removing: .title)
-        #endif
+        .toolbar(removing: .title)
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button(action: toggleNavigationSidebar) {
@@ -478,7 +505,8 @@ public struct LibraryView: View {
     }
 
     private func workspaceContent(
-        trailingInset: CGFloat, detailWidth: CGFloat, reservedSidebarWidth: CGFloat
+        leadingInset: CGFloat, trailingInset: CGFloat, detailWidth: CGFloat, reservedLeadingWidth: CGFloat,
+        reservedSidebarWidth: CGFloat
     ) -> some View {
         let page = workspacePage
         return ZStack {
@@ -498,7 +526,7 @@ public struct LibraryView: View {
                 case .reader:
                     ReaderView(
                         model: model, sidebarOpen: readerSidebarOpen,
-                        initialWidth: max(1, detailWidth - reservedSidebarWidth),
+                        initialWidth: max(1, detailWidth - reservedLeadingWidth - reservedSidebarWidth),
                         explainSelection: {
                             paperQuestion = "请结合全文解释选中内容。"
                             assistantTab = .paper
@@ -513,9 +541,8 @@ public struct LibraryView: View {
                         model: model, collection: $collection, selectedShelfID: $selectedShelfID,
                         onlineSearch: onlineSearch, findRequest: findRequest,
                         initialWidth: detailWidth,
+                        leadingInset: leadingInset,
                         trailingInset: trailingInset,
-                        navigationSidebarVisible: navigationSidebarVisible,
-                        expectedLeftSidebarWidth: { leftSidebarWidth.width },
                         openSample: openSample)
                 }
             }
@@ -586,11 +613,15 @@ public struct LibraryView: View {
     }
 
     private var sidebarBackground: Color {
-        if #available(macOS 26, iOS 26, *), !reduceTransparency {
-            // Let NavigationSplitView supply the native sidebar material.
-            return .clear
-        }
-        return ReaderTheme.sidebar
+        #if os(macOS)
+            return ReaderTheme.sidebar
+        #else
+            if #available(iOS 26, *), !reduceTransparency {
+                // Let NavigationSplitView supply the native sidebar material.
+                return .clear
+            }
+            return ReaderTheme.sidebar
+        #endif
     }
 
     private var sidebar: some View {
@@ -710,12 +741,49 @@ public struct LibraryView: View {
     }
 }
 
-@MainActor private final class DetailWidthBox {
-    var width: CGFloat = 1100
+private struct LibraryWindowChrome: ViewModifier {
+    let isReading: Bool
+    let reduceMotion: Bool
+    @Binding var dragTarget: Bool
+    let onFind: () -> Void
+    let onOpenImporter: () -> Void
+    let onDropPDFs: ([URL]) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .tint(ReaderTheme.accent)
+            .background {
+                Button("查找", action: onFind).keyboardShortcut("f").hidden().accessibilityHidden(true)
+            }
+            .background {
+                Button("导入 PDF", action: onOpenImporter).keyboardShortcut("o").hidden().accessibilityHidden(true)
+            }
+            .overlay {
+                if dragTarget {
+                    RoundedRectangle(cornerRadius: 18).fill(ReaderTheme.accent.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18).strokeBorder(
+                                ReaderTheme.accent, style: StrokeStyle(lineWidth: 2, dash: [8]))
+                        )
+                        .overlay {
+                            Label("添加到书库", systemImage: "arrow.down.doc").font(.title2.weight(.medium)).padding(30)
+                                .readerGlassSurface(in: RoundedRectangle(cornerRadius: 14), bordered: true)
+                        }.padding(12).allowsHitTesting(false).transition(.opacity)
+                }
+            }
+            .dropDestination(for: URL.self) { urls, _ in
+                let pdfs = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
+                guard !pdfs.isEmpty else { return false }
+                onDropPDFs(pdfs)
+                return true
+            } isTargeted: { targeted in
+                withAnimation(ReaderMotion.feedback(reduceMotion)) { dragTarget = targeted }
+            }
+    }
 }
 
-@MainActor private final class SidebarWidthBox {
-    var width: CGFloat = 244
+@MainActor private final class DetailWidthBox {
+    var width: CGFloat = 1100
 }
 
 private struct DetailSidebarMetrics: Equatable {

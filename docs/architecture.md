@@ -88,7 +88,7 @@ DesignSystem ──▶ SwiftUI
 
 ### 书库与界面性能约定
 - `QuickStartOverlay` 仅在引导命中当前步骤时通过环境条件上报 `anchorPreference`，日常使用无偏好树开销。
-- `BookCoverView` 在书架列表中对标准版面启用不透明光栅化并走 GPU 缩放；`LibraryView` 通过非状态引用盒记录实时详情宽度并仅在断点变化时更新侧栏指标，避免 `NavigationSplitView` 左侧栏开合期间逐帧重建主视图树与全库排序；`LibraryWorkspaceView` 复用父级容器初始宽度并在首帧测量同步时禁用动画，避免从论文页返回书架时出现列数与封面尺寸跳变，在侧栏开合期间锁定目标布局宽度并缓存 `ShelfBookGridLayout` 子视图高度；`WorkspaceArrival` 采用临界阻尼弹簧与纸幕/透明度淡出完成单表面工作区切换；`ReaderTheme.editorial` 缓存 CoreText 字体实例。
+- `BookCoverView` 在书架列表中对标准版面启用不透明光栅化并走 GPU 缩放；`LibraryView` 在 macOS 上对左右两侧栏采用对称的 `ZStack` 滑入/滑出与单次 `leadingInset` / `trailingInset` 重排（替代 `NSSplitView` 逐帧重绘），并通过非状态引用盒记录实时详情宽度、仅在断点变化时更新侧栏指标；`LibraryWorkspaceView` 复用父级容器初始宽度并在首帧测量同步时禁用动画，避免从论文页返回书架时出现列数与封面尺寸跳变，同时缓存 `ShelfBookGridLayout` 子视图高度；`WorkspaceArrival` 采用临界阻尼弹簧与纸幕/透明度淡出完成单表面工作区切换；`ReaderTheme.editorial` 缓存 CoreText 字体实例。
 
 ---
 

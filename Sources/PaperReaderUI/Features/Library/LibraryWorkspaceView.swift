@@ -23,13 +23,6 @@ struct ShelfSearchReveal: Identifiable {
     }
 }
 
-// Tracks the live container width without invalidating the bookshelf on intermediate NSSplitView animation frames.
-@MainActor private final class ShelfWidthBox {
-    var width: CGFloat = 0
-    var lastToggleOrigin: CGFloat?
-    var lastSidebarDelta: CGFloat?
-}
-
 struct LibraryWorkspaceView: View {
     @Bindable var model: ReaderModel
     @Binding var collection: LibraryCollection
@@ -37,18 +30,15 @@ struct LibraryWorkspaceView: View {
     @Bindable var onlineSearch: OnlinePaperSearch
     let findRequest: Int
     var initialWidth: CGFloat = 0
+    var leadingInset: CGFloat = 0
     var trailingInset: CGFloat = 0
-    var navigationSidebarVisible = true
-    var expectedLeftSidebarWidth: () -> CGFloat = { 244 }
     let openSample: () -> Void
 
     var body: some View {
         ShelfWorkspaceContent(
             model: model, collection: $collection, selectedShelfID: $selectedShelfID, onlineSearch: onlineSearch,
-            findRequest: findRequest, initialWidth: initialWidth, trailingInset: trailingInset,
-            navigationSidebarVisible: navigationSidebarVisible,
-            expectedLeftSidebarWidth: expectedLeftSidebarWidth,
-            openSample: openSample,
+            findRequest: findRequest, initialWidth: initialWidth, leadingInset: leadingInset,
+            trailingInset: trailingInset, openSample: openSample,
             listing: ShelfListing(state: model.state, collection: collection, shelfID: selectedShelfID))
     }
 }
@@ -84,9 +74,8 @@ private struct ShelfWorkspaceContent: View {
     @Bindable var onlineSearch: OnlinePaperSearch
     let findRequest: Int
     let initialWidth: CGFloat
+    let leadingInset: CGFloat
     let trailingInset: CGFloat
-    let navigationSidebarVisible: Bool
-    let expectedLeftSidebarWidth: () -> CGFloat
     let openSample: () -> Void
     let listing: ShelfListing
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -96,16 +85,11 @@ private struct ShelfWorkspaceContent: View {
     @State private var dismissSearchRequest = 0
     @State private var shelfWidth: CGFloat?
     @State private var initialWidthMeasured = false
-    @State private var lockedWidth: CGFloat?
-    @State private var lockRevision = 0
-    @State private var sidebarTransitionToken = 0
-    @State private var measuredWidth = ShelfWidthBox()
 
     init(
         model: ReaderModel, collection: Binding<LibraryCollection>, selectedShelfID: Binding<UUID?>,
-        onlineSearch: OnlinePaperSearch, findRequest: Int, initialWidth: CGFloat, trailingInset: CGFloat,
-        navigationSidebarVisible: Bool, expectedLeftSidebarWidth: @escaping () -> CGFloat,
-        openSample: @escaping () -> Void, listing: ShelfListing
+        onlineSearch: OnlinePaperSearch, findRequest: Int, initialWidth: CGFloat, leadingInset: CGFloat,
+        trailingInset: CGFloat, openSample: @escaping () -> Void, listing: ShelfListing
     ) {
         self.model = model
         _collection = collection
@@ -113,9 +97,8 @@ private struct ShelfWorkspaceContent: View {
         self.onlineSearch = onlineSearch
         self.findRequest = findRequest
         self.initialWidth = initialWidth
+        self.leadingInset = leadingInset
         self.trailingInset = trailingInset
-        self.navigationSidebarVisible = navigationSidebarVisible
-        self.expectedLeftSidebarWidth = expectedLeftSidebarWidth
         self.openSample = openSample
         self.listing = listing
         _shelfWidth = State(initialValue: initialWidth > 0 ? initialWidth : nil)
@@ -199,8 +182,15 @@ private struct ShelfWorkspaceContent: View {
         }
     }
 
+    private struct SidebarInsets: Equatable {
+        let leading: CGFloat
+        let trailing: CGFloat
+    }
+
     private var workspace: some View {
-        let effectiveWidth = max(1, (shelfWidth ?? (initialWidth > 0 ? initialWidth : 960)) - trailingInset)
+        let sidebarInsets = SidebarInsets(leading: leadingInset, trailing: trailingInset)
+        let effectiveWidth = max(
+            1, (shelfWidth ?? (initialWidth > 0 ? initialWidth : 960)) - leadingInset - trailingInset)
         let metrics = ShelfGridMetrics.compute(width: effectiveWidth)
         let compact = metrics.compact
         let inset = metrics.inset
@@ -241,8 +231,7 @@ private struct ShelfWorkspaceContent: View {
                     .animation(ReaderMotion.disclosure(reduceMotion), value: sort)
                     .animation(ReaderMotion.navigation(reduceMotion), value: selection)
                     .animation(ready ? ReaderMotion.sidebar(reduceMotion) : nil, value: count)
-                    .animation(ready ? ReaderMotion.sidebar(reduceMotion) : nil, value: trailingInset)
-                    .animation(ready ? ReaderMotion.sidebar(reduceMotion) : nil, value: sidebarTransitionToken)
+                    .animation(ready ? ReaderMotion.sidebar(reduceMotion) : nil, value: sidebarInsets)
                 if model.state.papers.isEmpty && collection == .all {
                     HStack(spacing: 14) {
                         Text("也可以拖入 PDF").foregroundStyle(ReaderTheme.muted)
@@ -254,20 +243,17 @@ private struct ShelfWorkspaceContent: View {
                     Text("这个书架还没有论文").foregroundStyle(ReaderTheme.muted)
                         .font(.system(size: 12)).padding(.top, 22)
                 }
-            }.padding(.leading, inset).padding(.trailing, inset + trailingInset)
+            }.padding(.leading, inset + leadingInset).padding(.trailing, inset + trailingInset)
                 .padding(.top, compact ? 22 : 30).padding(.bottom, 44)
-                .frame(width: lockedWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .animation(ReaderMotion.disclosure(reduceMotion), value: onlineSearch.isExpanded)
                 .animation(ready ? ReaderMotion.sidebar(reduceMotion) : nil, value: compact)
-                .animation(ready ? ReaderMotion.sidebar(reduceMotion) : nil, value: trailingInset)
+                .animation(ready ? ReaderMotion.sidebar(reduceMotion) : nil, value: sidebarInsets)
         }
         .contentMargins(.trailing, trailingInset, for: .scrollIndicators)
         .onGeometryChange(for: CGFloat.self) {
             $0.size.width
         } action: { width in
             guard width > 0 else { return }
-            measuredWidth.width = width
             if !initialWidthMeasured {
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
@@ -279,52 +265,8 @@ private struct ShelfWorkspaceContent: View {
                 }
                 return
             }
-            if let locked = lockedWidth {
-                if abs(width - locked) < 2 {
-                    if let origin = measuredWidth.lastToggleOrigin {
-                        let actual = abs(width - origin)
-                        if actual >= 160 && actual <= 360 { measuredWidth.lastSidebarDelta = actual }
-                    }
-                    measuredWidth.lastToggleOrigin = nil
-                    lockedWidth = nil
-                    if shelfWidth == nil || abs((shelfWidth ?? 0) - width) > 0.5 {
-                        shelfWidth = width
-                    }
-                }
-                return
-            }
             if shelfWidth == nil || abs((shelfWidth ?? 0) - width) > 0.5 {
                 shelfWidth = width
-            }
-        }
-        .onChange(of: navigationSidebarVisible) { _, visible in
-            let base = lockedWidth ?? measuredWidth.width
-            guard base > 0 else { return }
-            // Jump directly to the destination detail width once so NavigationSplitView's
-            // per-frame resize does not cause covers to grow then shrink mid-animation.
-            let step = measuredWidth.lastSidebarDelta ?? expectedLeftSidebarWidth()
-            let delta = visible ? -step : step
-            let target = max(200, base + delta)
-            measuredWidth.lastToggleOrigin = base
-            lockedWidth = target
-            shelfWidth = target
-            sidebarTransitionToken += 1
-            lockRevision += 1
-        }
-        .task(id: lockRevision) {
-            guard lockedWidth != nil else { return }
-            do {
-                try await Task.sleep(for: .milliseconds(380))
-            } catch { return }
-            guard lockedWidth != nil else { return }
-            if let origin = measuredWidth.lastToggleOrigin, measuredWidth.width > 0 {
-                let actual = abs(measuredWidth.width - origin)
-                if actual >= 160 && actual <= 360 { measuredWidth.lastSidebarDelta = actual }
-            }
-            measuredWidth.lastToggleOrigin = nil
-            lockedWidth = nil
-            if measuredWidth.width > 0, abs((shelfWidth ?? 0) - measuredWidth.width) > 0.5 {
-                shelfWidth = measuredWidth.width
             }
         }
         .onChange(of: count) { _, _ in
@@ -346,6 +288,7 @@ private struct ShelfWorkspaceContent: View {
                     self.preview = nil
                     model.select(paper.id)
                 }
+                .padding(.leading, leadingInset)
                 .padding(.trailing, trailingInset)
                 .id(paper.id)
                 .transition(.identity)

@@ -27,8 +27,7 @@ extension View {
             self
         } else {
             #if os(macOS)
-                toolbarBackground(ReaderTheme.canvas, for: .windowToolbar)
-                    .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
+                toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
             #else
                 toolbarBackground(ReaderTheme.canvas, for: .navigationBar)
             #endif
