@@ -22,10 +22,26 @@ public actor LibraryTitleIndex {
     public struct Document: Equatable, Sendable {
         public let id: UUID
         public let title: String
+        public let searchableMeta: String
 
         public init(_ paper: Paper) {
+            self.init(paper, tags: [])
+        }
+
+        public init(_ paper: Paper, tags: [String]) {
             id = paper.id
             title = paper.title
+            var parts: [String] = []
+            if let meta = paper.bibliographic {
+                if !meta.authors.isEmpty { parts.append(meta.authors.joined(separator: " ")) }
+                if let year = meta.year { parts.append(String(year)) }
+                if let venue = meta.venue { parts.append(venue) }
+                if let doi = meta.doi { parts.append(doi) }
+                if let arxivID = meta.arxivID { parts.append(arxivID) }
+                if let citeKey = meta.citeKey { parts.append(citeKey) }
+            }
+            if !tags.isEmpty { parts.append(tags.joined(separator: " ")) }
+            searchableMeta = parts.joined(separator: " ")
         }
     }
 
@@ -61,7 +77,16 @@ public actor LibraryTitleIndex {
         var matches: [Match] = []
         for row in ordered {
             try Task.checkCancellation()
-            if search.matches(row.document.title, displayTitle: row.match.displayTitle) { matches.append(row.match) }
+            if search.matches(row.document.title, displayTitle: row.match.displayTitle)
+                || (!row.document.searchableMeta.isEmpty
+                    && search.raw.allSatisfy {
+                        row.document.title.localizedStandardContains($0)
+                            || row.match.displayTitle.localizedStandardContains($0)
+                            || row.document.searchableMeta.localizedStandardContains($0)
+                    })
+            {
+                matches.append(row.match)
+            }
         }
         return matches
     }

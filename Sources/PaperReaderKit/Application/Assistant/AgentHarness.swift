@@ -36,8 +36,8 @@ public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
             ["close_read_paper", "create_reading_note"]
         case .libraryOrganization:
             [
-                "create_shelf", "rename_shelf", "move_papers", "prepare_delete_shelf", "prepare_delete_paper",
-                "prepare_local_import",
+                "create_shelf", "rename_shelf", "move_papers", "tag_papers", "prepare_delete_shelf",
+                "prepare_delete_paper", "prepare_local_import",
             ]
         }
     }

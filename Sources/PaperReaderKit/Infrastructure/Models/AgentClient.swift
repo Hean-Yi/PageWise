@@ -379,6 +379,17 @@ public struct AgentClient: AgentCompleting {
                     "destination": .init(type: "string", description: "A registered shelf_id or the literal unfiled"),
                 ], ["paper_ids", "destination"]),
             make(
+                "tag_papers",
+                "Add or remove cross-shelf tags on registered papers without changing their shelf membership.",
+                [
+                    "paper_ids": .init(
+                        type: "array", description: "One to fifty registered paper IDs", items: .init(type: "string")),
+                    "add_tags": .init(
+                        type: "array", description: "Optional tags to add", items: .init(type: "string")),
+                    "remove_tags": .init(
+                        type: "array", description: "Optional tags to remove", items: .init(type: "string")),
+                ], ["paper_ids"]),
+            make(
                 "prepare_delete_shelf",
                 "Show a reader-confirmed removal card for a shelf. Its papers stay in the library.",
                 ["shelf_id": shelfID], ["shelf_id"]),

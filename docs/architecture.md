@@ -60,6 +60,8 @@ DesignSystem ──▶ SwiftUI
 | **v12** | 将试用暂存论文并回活动集合，永久删除走窗口确认并清理私有文件 |
 | **v13** | 为单次划线产生的多片段记录统一操作 ID，支持原页与重排句坐标核验 |
 | **v14** | 保留完整笔记原文、创建时间、引用锚点与研究记忆增量表兼容 |
+| **v15** | 为新归属的偏好记忆增加作用域元数据，保留既有证据归属与 tombstones |
+| **v16** | 新增跨书架多对多标签 `paperTags` 与可选结构化书目元数据 `Paper.bibliographic`，不改动书架隔离、已发布页码或既有批注 |
 
 > 新增持久化字段时，必须明确归属并编写旧库升级迁移测试，禁止以删库作为升级方案。
 
@@ -94,5 +96,5 @@ DesignSystem ──▶ SwiftUI
 
 ## 3. 构建与工程规则
 - Swift Package 自动发现 target 下的 Swift 文件；`PaperReader.xcodeproj` 仅管理 `App/` 与本地包引用，修改 `project.yml` 后用 `xcodegen generate` 重新生成。
-- 运行 `bash scripts/check.sh` 执行严格格式检查、全量测试、离线冒烟与 Mac/iPad 构建。
+- 运行 `bash scripts/check.sh` 执行严格格式检查、全量测试、离线冒烟与 macOS 构建（默认不构建 iPadOS，如需验证可设置 `CHECK_IPAD=1`）。
 - `.build/`、`.local/`、`Artifacts/` 与用户私有书库均属于忽略产物，不入仓。

@@ -28,7 +28,7 @@ enum ReaderClipboard {
 
 extension ReaderModel {
     public func copyBibTeX(for paper: Paper) {
-        ReaderClipboard.copy(BibTeXFormatter.entry(for: paper))
+        ReaderClipboard.copy(BibTeXFormatter.entry(for: paper, tags: state.tags(for: paper.id)))
         status = "已复制 BibTeX 引用"
     }
 }

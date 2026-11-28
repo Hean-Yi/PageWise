@@ -44,6 +44,20 @@ extension LibraryAgent {
             onSubject("\(ids.count) 篇 → \(name)")
             guard await reader.movePapers(ids, to: destination) else { throw saveFailure }
             return receipt(["count": ids.count], message: "已归类 \(ids.count) 篇论文。")
+        case .tagPapers(let ids, let add, let remove):
+            for id in ids { _ = try registeredPaper(id.uuidString, page: nil) }
+            let summary = [
+                add.isEmpty ? nil : "+\(add.joined(separator: ","))",
+                remove.isEmpty ? nil : "-\(remove.joined(separator: ","))",
+            ].compactMap { $0 }.joined(separator: " ")
+            onSubject("\(ids.count) 篇 \(summary)")
+            if !add.isEmpty {
+                guard await reader.addTags(add, to: ids) else { throw saveFailure }
+            }
+            if !remove.isEmpty {
+                guard await reader.removeTags(remove, from: ids) else { throw saveFailure }
+            }
+            return receipt(["count": ids.count, "added": add, "removed": remove], message: "已更新 \(ids.count) 篇论文的标签。")
         case .prepareDeletePaper(let id):
             let paper = try registeredPaper(id.uuidString, page: nil)
             var card = AgentCard(kind: .localPaper, title: paper.title)
@@ -192,7 +206,15 @@ extension LibraryAgent {
             let papers = scope == .papers ? state.papers : state.papers.filter { state.shelfID(for: $0.id) == shelf }
             total = papers.count
             rows = papers.dropFirst(offset).prefix(limit).map {
-                CatalogRow(paperID: $0.id, shelfID: state.shelfID(for: $0.id), title: String($0.title.prefix(300)))
+                let tags = state.tags(for: $0.id)
+                return CatalogRow(
+                    paperID: $0.id, shelfID: state.shelfID(for: $0.id), title: String($0.title.prefix(300)),
+                    authors: $0.bibliographic?.formattedAuthors.isEmpty == false
+                        ? $0.bibliographic?.formattedAuthors : nil,
+                    year: $0.bibliographic?.year,
+                    venue: $0.bibliographic?.venue,
+                    tags: tags.isEmpty ? nil : tags
+                )
             }
         }
         while true {
@@ -222,11 +244,16 @@ private struct CatalogRow: Encodable {
     var shelfID: UUID?
     var title: String
     var paperCount: Int?
+    var authors: String?
+    var year: Int?
+    var venue: String?
+    var tags: [String]?
     enum CodingKeys: String, CodingKey {
         case paperID = "paper_id"
         case shelfID = "shelf_id"
         case title
         case paperCount = "paper_count"
+        case authors, year, venue, tags
     }
 }
 

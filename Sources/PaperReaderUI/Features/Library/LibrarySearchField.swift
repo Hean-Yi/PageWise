@@ -91,7 +91,8 @@ extension View {
     ) -> some View {
         modifier(
             LibrarySearchSuggestions(
-                state: state, model: model, titles: state.papers.map(LibraryTitleIndex.Document.init),
+                state: state, model: model,
+                titles: state.papers.map { LibraryTitleIndex.Document($0, tags: state.tags(for: $0.id)) },
                 findRequest: findRequest, dismissRequest: dismissRequest,
                 onSelect: onSelect, onOpenEvidence: onOpenEvidence))
     }

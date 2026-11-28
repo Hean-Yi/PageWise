@@ -200,6 +200,7 @@ struct AgentProcessView: View {
         case "create_shelf": "新建书架"
         case "rename_shelf": "重命名书架"
         case "move_papers": "整理论文归属"
+        case "tag_papers": "管理论文标签"
         case "prepare_delete_shelf": "准备移除书架"
         case "prepare_delete_paper": "准备删除论文"
         case "prepare_local_import": "准备导入本地 PDF"

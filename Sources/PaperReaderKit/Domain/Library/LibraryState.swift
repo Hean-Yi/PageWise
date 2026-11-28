@@ -1,7 +1,7 @@
 import Foundation
 
 public struct LibraryState: Codable, Sendable {
-    public static let currentVersion = 15
+    public static let currentVersion = 16
     public var version = currentVersion
     public var papers: [Paper] = []
     public var readingNotes: [ReadingNote] = []
@@ -15,13 +15,14 @@ public struct LibraryState: Codable, Sendable {
     public var bookmarks: [PageBookmark] = []
     public var shelves: [Shelf] = []
     public var paperShelfIDs: [String: UUID] = [:]
+    public var paperTags: [String: [String]] = [:]
     public var manualPaperIDs: [UUID] = []
     public var preferredSort: LibrarySort = .recent
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case version, papers, highlights, chats, memories, reading, workspace, bookmarks, shelves, paperShelfIDs
-        case manualPaperIDs, preferredSort, readingNotes, suppressedMemoryFingerprints
+        case paperTags, manualPaperIDs, preferredSort, readingNotes, suppressedMemoryFingerprints
     }
 
     public init(from decoder: any Decoder) throws {
@@ -91,10 +92,69 @@ public struct LibraryState: Codable, Sendable {
         }
         // v15 classifies only newly attributed preferences. Missing metadata on older
         // memories stays nil, preserving evidence ownership and all tombstones.
+        // v16 adds many-to-many paperTags and optional Paper.bibliographic metadata
+        // without altering shelf isolation, published page IDs, or existing annotations.
+        if storedVersion >= 16 {
+            paperTags = try values.decodeIfPresent([String: [String]].self, forKey: .paperTags) ?? [:]
+        }
         try validateMemorySuppression()
         try validateOrdering()
         try validateShelves()
         version = Self.currentVersion
+    }
+
+    public static func normalizedTag(_ raw: String) -> String? {
+        let clean = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#,，;； "))
+        guard !clean.isEmpty, clean.count <= 48 else { return nil }
+        return clean
+    }
+
+    public func tags(for paperID: UUID) -> [String] {
+        paperTags[paperID.uuidString] ?? []
+    }
+
+    public func allTags() -> [String] {
+        var counts: [String: Int] = [:]
+        var canonical: [String: String] = [:]
+        for list in paperTags.values {
+            for tag in list {
+                let key = tag.lowercased()
+                counts[key, default: 0] += 1
+                if canonical[key] == nil { canonical[key] = tag }
+            }
+        }
+        return counts.keys.sorted { lhs, rhs in
+            let lc = counts[lhs, default: 0]
+            let rc = counts[rhs, default: 0]
+            if lc != rc { return lc > rc }
+            return (canonical[lhs] ?? lhs).localizedStandardCompare(canonical[rhs] ?? rhs) == .orderedAscending
+        }.compactMap { canonical[$0] }
+    }
+
+    public mutating func setTags(_ rawTags: [String], for paperID: UUID) {
+        var seen: Set<String> = []
+        var clean: [String] = []
+        for raw in rawTags {
+            guard let tag = Self.normalizedTag(raw), seen.insert(tag.lowercased()).inserted else { continue }
+            clean.append(tag)
+        }
+        if clean.isEmpty {
+            paperTags.removeValue(forKey: paperID.uuidString)
+        } else {
+            paperTags[paperID.uuidString] = clean
+        }
+    }
+
+    public mutating func addTags(_ rawTags: [String], to paperID: UUID) {
+        setTags(tags(for: paperID) + rawTags, for: paperID)
+    }
+
+    public mutating func removeTags(_ rawTags: [String], from paperID: UUID) {
+        let targets = Set(rawTags.compactMap(Self.normalizedTag).map { $0.lowercased() })
+        guard !targets.isEmpty else { return }
+        let remaining = tags(for: paperID).filter { !targets.contains($0.lowercased()) }
+        setTags(remaining, for: paperID)
     }
 
     func validateMemorySuppression() throws {

@@ -202,6 +202,9 @@ extension ReaderModel {
             return existing.id
         }
         imported.title = origin.candidate?.title ?? imported.title
+        if let candidate = origin.candidate {
+            imported.bibliographic = BibliographicMetadata.from(candidate: candidate)
+        }
         if let existing = LibraryQuery.paper(named: imported.title, in: state) {
             // The walkthrough always opens its bundled bytes, even if an unrelated PDF uses the example title.
             if case .local = origin, url == (try? DemoPaper.fileURL()) {

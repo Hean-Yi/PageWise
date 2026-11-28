@@ -142,6 +142,28 @@ public enum AgentToolArguments: Sendable, Equatable {
             guard Set(ids).count == raw.count else { throw ReaderError.message("论文 ID 无效或重复。") }
             let target = try string("destination", max: 36)
             return .library(.movePapers(ids, to: target == "unfiled" ? nil : try uuid("destination")))
+        case "tag_papers":
+            try keys(["paper_ids", "add_tags", "remove_tags"], required: ["paper_ids"])
+            guard let raw = values["paper_ids"] as? [String], (1...50).contains(raw.count) else {
+                throw ReaderError.message("每次可为一至五十篇已登记的论文管理标签。")
+            }
+            let ids = raw.compactMap(UUID.init(uuidString:))
+            guard Set(ids).count == raw.count else { throw ReaderError.message("论文 ID 无效或重复。") }
+            func tagList(_ key: String) throws -> [String] {
+                guard let rawList = values[key] else { return [] }
+                guard let items = rawList as? [String], items.count <= 20 else {
+                    throw ReaderError.message("单次最多指定二十个标签。")
+                }
+                let cleaned = items.compactMap(LibraryState.normalizedTag)
+                guard cleaned.count == items.count else { throw ReaderError.message("标签不能为空且长度不能超过 48 字。") }
+                return cleaned
+            }
+            let addTags = try tagList("add_tags")
+            let removeTags = try tagList("remove_tags")
+            guard !addTags.isEmpty || !removeTags.isEmpty else {
+                throw ReaderError.message("请提供要添加或移除的标签。")
+            }
+            return .library(.tagPapers(ids, add: addTags, remove: removeTags))
         case "prepare_delete_shelf":
             try keys(["shelf_id"], required: ["shelf_id"])
             return .library(.prepareDeleteShelf(try uuid("shelf_id")))

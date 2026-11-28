@@ -165,6 +165,9 @@ struct BookshelfItem: View {
     var receiveDrop: (UUID) -> Bool = { _ in false }
     var moveEarlier: (() -> Void)?
     var moveLater: (() -> Void)?
+    var selectionMode = false
+    var isSelected = false
+    var toggleSelect: (() -> Void)?
     @State private var hovered = false
     @State private var menuOpen = false
     @State private var editingMetadata = false
@@ -196,11 +199,23 @@ struct BookshelfItem: View {
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(ReaderTheme.accent, lineWidth: 2)
+                    .strokeBorder(ReaderTheme.accent, lineWidth: isSelected ? 2.5 : 2)
                     .padding(-4)
-                    .opacity(searchLocated ? 1 : 0)
+                    .opacity(searchLocated || isSelected ? 1 : 0)
                     .allowsHitTesting(false)
-                    .animation(ReaderMotion.feedback(reduceMotion), value: searchLocated)
+                    .animation(ReaderMotion.feedback(reduceMotion), value: searchLocated || isSelected)
+            }
+            .overlay(alignment: .topTrailing) {
+                if selectionMode {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(isSelected ? ReaderTheme.accent : ReaderTheme.surface)
+                        .background(
+                            Circle().fill(isSelected ? ReaderTheme.surface : Color.black.opacity(0.28)).padding(1)
+                        )
+                        .padding(7)
+                        .allowsHitTesting(false)
+                }
             }
             .onGeometryChange(for: CGRect.self) { geometry in
                 geometry.frame(in: .named(ShelfCoverFlight.coordinateSpace))
@@ -222,18 +237,31 @@ struct BookshelfItem: View {
                 .contentShape(Rectangle())
                 #if os(macOS)
                     .overlay {
-                        NativePaperDrag(
-                            paper: paper, progress: progress, reduceMotion: reduceMotion,
-                            begin: beginDrag, end: endDrag, accepts: acceptsDrop, hover: hoverDrop,
-                            receive: receiveDrop,
-                            focus: { focus = .cover }, open: { model.select(paper.id) })
+                        if selectionMode {
+                            Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { toggleSelect?() }
+                        } else {
+                            NativePaperDrag(
+                                paper: paper, progress: progress, reduceMotion: reduceMotion,
+                                begin: beginDrag, end: endDrag, accepts: acceptsDrop, hover: hoverDrop,
+                                receive: receiveDrop,
+                                focus: { focus = .cover }, open: { model.select(paper.id) })
+                        }
                     }
                 #else
                     .overlay {
-                        TouchPaperDrag(
-                            paper: paper, progress: progress, open: { model.select(paper.id) },
-                            begin: beginDrag, end: endDrag, accepts: acceptsDrop, hover: hoverDrop, receive: receiveDrop
-                        )
+                        if selectionMode {
+                            Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { toggleSelect?() }
+                        } else {
+                            TouchPaperDrag(
+                                paper: paper, progress: progress, open: { model.select(paper.id) },
+                                begin: beginDrag, end: endDrag, accepts: acceptsDrop, hover: hoverDrop,
+                                receive: receiveDrop
+                            )
+                        }
                     }
                 #endif
                 .focusable().focused($focus, equals: .cover)
@@ -326,6 +354,9 @@ struct BookshelfItem: View {
         var items: [ReaderMenuItem] = [
             .submenu("移动到书架", icon: .library, items: shelfDestinations),
             .submenu("阅读状态", icon: .read, items: statuses),
+            .action("自动补全书目信息", icon: .source) {
+                Task { _ = await model.enrichBibliographicMetadata(for: paper.id) }
+            },
             .action("编辑论文信息…", icon: .annotation) { editingMetadata = true },
             .action("复制 BibTeX", icon: .citation) { model.copyBibTeX(for: paper) },
         ]

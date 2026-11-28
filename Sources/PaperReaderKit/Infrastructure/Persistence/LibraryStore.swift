@@ -754,6 +754,7 @@ public actor LibraryStore {
         let version: Int
         let shelves: [Shelf]
         let paperShelfIDs: [String: UUID]
+        let paperTags: [String: [String]]?
         let manualPaperIDs: [UUID]
         let preferredSort: LibrarySort
         let suppressedMemoryFingerprints: Set<String>?
@@ -763,6 +764,7 @@ public actor LibraryStore {
             version = state.version
             shelves = state.shelves
             paperShelfIDs = state.paperShelfIDs
+            paperTags = state.paperTags.isEmpty ? nil : state.paperTags
             manualPaperIDs = state.manualPaperIDs
             preferredSort = state.preferredSort
             suppressedMemoryFingerprints =
@@ -773,6 +775,7 @@ public actor LibraryStore {
             var state = LibraryState()
             state.shelves = shelves
             state.paperShelfIDs = paperShelfIDs
+            state.paperTags = paperTags ?? [:]
             state.manualPaperIDs = manualPaperIDs
             state.preferredSort = preferredSort
             state.suppressedMemoryFingerprints = suppressedMemoryFingerprints ?? []

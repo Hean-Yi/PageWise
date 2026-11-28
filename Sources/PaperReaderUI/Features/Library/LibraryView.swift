@@ -68,8 +68,11 @@ public struct LibraryView: View {
                     }
                 }
             }
-            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.pdf], allowsMultipleSelection: true) {
-                result in
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [.pdf, UTType(filenameExtension: "bib") ?? .plainText],
+                allowsMultipleSelection: true
+            ) { result in
                 switch result {
                 case .success(let urls): importLibraryFiles(urls)
                 case .failure(let error):
@@ -196,12 +199,20 @@ public struct LibraryView: View {
     }
 
     private func importLibraryFiles(_ urls: [URL]) {
+        let bibURLs = urls.filter { $0.pathExtension.lowercased() == "bib" }
+        let pdfURLs = urls.filter { $0.pathExtension.lowercased() != "bib" }
         let startingStep = guide.step
         let stayOnShelf = guide.isChoosingPaper
+        let shelfID = selectedShelfID
         Task {
-            let ids = await model.importURLs(urls, selectAfterImport: !stayOnShelf)
-            if stayOnShelf, startingStep == guide.step, !ids.isEmpty {
-                guide.didChooseLibraryPaper()
+            if !pdfURLs.isEmpty {
+                let ids = await model.importURLs(pdfURLs, selectAfterImport: !stayOnShelf)
+                if stayOnShelf, startingStep == guide.step, !ids.isEmpty {
+                    guide.didChooseLibraryPaper()
+                }
+            }
+            for bibURL in bibURLs {
+                _ = await model.importBibTeXFile(at: bibURL, shelfID: shelfID)
             }
         }
     }

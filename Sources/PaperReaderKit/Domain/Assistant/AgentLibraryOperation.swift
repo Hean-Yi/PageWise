@@ -10,6 +10,7 @@ public enum AgentLibraryOperation: Sendable, Equatable {
     case createShelf(String)
     case renameShelf(UUID, String)
     case movePapers([UUID], to: UUID?)
+    case tagPapers([UUID], add: [String], remove: [String])
     case prepareDeleteShelf(UUID)
     case prepareDeletePaper(UUID)
 }
@@ -96,6 +97,11 @@ public enum LibraryOrganizationIntent {
             let mentionsPaper = has(#"论文|文章|这篇|那篇|\b(?:paper|article)s?\b"#)
             if mentionsPaper || !mentionsShelf { names.insert("prepare_delete_paper") }
             if mentionsShelf || !mentionsPaper { names.insert("prepare_delete_shelf") }
+        }
+        if directs(
+            #"(?:打|加|添加|标上|贴上|设置|移除|去掉|删去|清除|修改).{0,40}标签|(?:给|把|将).{0,80}(?:打上|加上|添加|移除|去掉|取消).{0,20}标签|\b(?:tag|untag|label)\b"#
+        ) {
+            names.insert("tag_papers")
         }
         if directs(
             #"(?:导入|添加|加入|上传|选取).{0,80}(?:本地|pdf|文件)|(?:把|将|从).{0,180}(?:本地|pdf|文件).{0,80}(?:添加|导入|加入|放入)|(?:import|add)\b.{0,80}\b(?:file|local|pdf)s?\b"#

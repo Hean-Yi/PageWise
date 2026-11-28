@@ -1,0 +1,245 @@
+import Foundation
+import PaperReaderKit
+
+enum BibliographyMutation: Sendable {
+    case updatePaper(paperID: UUID, title: String?, metadata: BibliographicMetadata)
+    case setTags(paperID: UUID, tags: [String])
+    case addTags(paperIDs: [UUID], tags: [String])
+    case removeTags(paperIDs: [UUID], tags: [String])
+
+    @discardableResult
+    func apply(to state: inout LibraryState) -> Bool {
+        switch self {
+        case .updatePaper(let paperID, let title, let metadata):
+            guard let index = state.papers.firstIndex(where: { $0.id == paperID }) else { return false }
+            if let title {
+                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    state.papers[index].title = trimmed
+                }
+            }
+            state.papers[index].bibliographic = metadata.isEmpty ? nil : metadata
+            return true
+        case .setTags(let paperID, let tags):
+            guard state.papers.contains(where: { $0.id == paperID }) else { return false }
+            state.setTags(tags, for: paperID)
+            return true
+        case .addTags(let paperIDs, let tags):
+            var changed = false
+            for paperID in paperIDs where state.papers.contains(where: { $0.id == paperID }) {
+                state.addTags(tags, to: paperID)
+                changed = true
+            }
+            return changed
+        case .removeTags(let paperIDs, let tags):
+            var changed = false
+            for paperID in paperIDs where state.papers.contains(where: { $0.id == paperID }) {
+                state.removeTags(tags, from: paperID)
+                changed = true
+            }
+            return changed
+        }
+    }
+}
+
+public struct BibTeXImportSummary: Sendable, Equatable {
+    public let totalRecords: Int
+    public let importedPDFs: Int
+    public let enrichedExisting: Int
+    public let taggedPapers: Int
+}
+
+extension ReaderModel {
+    @discardableResult
+    public func updateBibliographicMetadata(
+        for paperID: UUID, title: String? = nil, metadata: BibliographicMetadata
+    ) async -> Bool {
+        let saved = await save(bibliographyMutation: .updatePaper(paperID: paperID, title: title, metadata: metadata))
+        if saved { status = "已保存书目信息" }
+        return saved
+    }
+
+    @discardableResult
+    public func setTags(_ tags: [String], for paperID: UUID) async -> Bool {
+        let saved = await save(bibliographyMutation: .setTags(paperID: paperID, tags: tags))
+        if saved { status = "已更新标签" }
+        return saved
+    }
+
+    @discardableResult
+    public func addTags(_ tags: [String], to paperIDs: [UUID]) async -> Bool {
+        guard !paperIDs.isEmpty, !tags.isEmpty else { return false }
+        let saved = await save(bibliographyMutation: .addTags(paperIDs: paperIDs, tags: tags))
+        if saved { status = "已为 \(paperIDs.count) 篇论文添加标签" }
+        return saved
+    }
+
+    @discardableResult
+    public func removeTags(_ tags: [String], from paperIDs: [UUID]) async -> Bool {
+        guard !paperIDs.isEmpty, !tags.isEmpty else { return false }
+        let saved = await save(bibliographyMutation: .removeTags(paperIDs: paperIDs, tags: tags))
+        if saved { status = "已更新标签" }
+        return saved
+    }
+
+    /// Queries scholarly indexes (DOI > arXiv ID > title) to fill both the canonical title and bibliographic metadata.
+    /// Never modifies the original PDF file or any published reading pages.
+    @discardableResult
+    public func enrichBibliographicMetadata(
+        for paperID: UUID, discovery: any PaperDiscovery = FederatedPaperDiscovery.shared
+    ) async -> Bool {
+        guard let paper = state.papers.first(where: { $0.id == paperID }) else { return false }
+        let query = BibliographicMetadata.lookupQuery(for: paper)
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        status = "正在自动补全书目信息…"
+        do {
+            let result = try await discovery.discover(query, scope: .all, limit: 5) { _ in }
+            guard let candidate = result.candidates.compactMap(\.verified).first else {
+                status = "未在学术索引中找到匹配书目"
+                return false
+            }
+            var enriched = BibliographicMetadata.from(candidate: candidate)
+            if let existing = paper.bibliographic {
+                if enriched.citeKey == nil { enriched.citeKey = existing.citeKey }
+                if enriched.venue == nil { enriched.venue = existing.venue }
+                if enriched.doi == nil { enriched.doi = existing.doi }
+                if enriched.arxivID == nil { enriched.arxivID = existing.arxivID }
+                if enriched.abstractText == nil { enriched.abstractText = existing.abstractText }
+            }
+            let canonicalTitle = candidate.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let saved = await save(
+                bibliographyMutation: .updatePaper(
+                    paperID: paperID,
+                    title: canonicalTitle.isEmpty ? nil : canonicalTitle,
+                    metadata: enriched
+                ))
+            if saved { status = "已自动补全标题与书目信息" }
+            return saved
+        } catch is CancellationError {
+            return false
+        } catch {
+            status = "书目补全失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    public func enrichBibliographicMetadata(
+        for paperIDs: [UUID], discovery: any PaperDiscovery = FederatedPaperDiscovery.shared
+    ) async -> Int {
+        var succeeded = 0
+        for id in paperIDs {
+            if await enrichBibliographicMetadata(for: id, discovery: discovery) {
+                succeeded += 1
+            }
+        }
+        status = succeeded > 0 ? "已补全 \(succeeded)/\(paperIDs.count) 篇论文书目" : "未找到可补全的书目信息"
+        return succeeded
+    }
+
+    public func copyBibTeX(for papers: [Paper]) {
+        guard !papers.isEmpty else { return }
+        let text = exportBibTeX(papers: papers)
+        ReaderClipboard.copy(text)
+        status = papers.count == 1 ? "已复制 BibTeX 引用" : "已复制 \(papers.count) 篇论文的 BibTeX 引用"
+    }
+
+    public func exportBibTeX(papers: [Paper]) -> String {
+        BibTeXFormatter.entries(for: papers, tagsByPaper: state.paperTags)
+    }
+
+    public func exportCSLJSON(papers: [Paper]) throws -> Data {
+        try BibliographyCodec.encodeCSLJSON(papers: papers, tagsByPaper: state.paperTags)
+    }
+
+    /// Imports a Zotero / Better BibTeX `.bib` file: enriches & tags matching papers and imports accessible local PDFs.
+    @discardableResult
+    public func importBibTeXFile(at url: URL, shelfID: UUID? = nil) async -> BibTeXImportSummary {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
+            message = "无法读取 BibTeX 文件。"
+            return BibTeXImportSummary(totalRecords: 0, importedPDFs: 0, enrichedExisting: 0, taggedPapers: 0)
+        }
+        let records = BibliographyCodec.parseBibTeX(raw)
+        guard !records.isEmpty else {
+            message = "BibTeX 文件中未识别到有效文献条目。"
+            return BibTeXImportSummary(totalRecords: 0, importedPDFs: 0, enrichedExisting: 0, taggedPapers: 0)
+        }
+        let baseDir = url.deletingLastPathComponent()
+        var importedPDFs = 0
+        var enrichedExisting = 0
+        var taggedPapers = 0
+
+        for record in records {
+            if let existing = matchPaper(for: record) {
+                var merged = record.metadata
+                if merged.citeKey == nil { merged.citeKey = existing.bibliographic?.citeKey }
+                if merged.abstractText == nil { merged.abstractText = existing.bibliographic?.abstractText }
+                let updated = await save(
+                    bibliographyMutation: .updatePaper(paperID: existing.id, title: record.title, metadata: merged))
+                if updated { enrichedExisting += 1 }
+                if !record.tags.isEmpty {
+                    let tagged = await save(
+                        bibliographyMutation: .addTags(paperIDs: [existing.id], tags: record.tags))
+                    if tagged { taggedPapers += 1 }
+                }
+                continue
+            }
+            if let pdfURL = resolveLocalPDF(for: record, relativeTo: baseDir) {
+                let ids = await importURLs([pdfURL], selectAfterImport: false, shelfID: shelfID)
+                if let newID = ids.first {
+                    importedPDFs += 1
+                    _ = await save(
+                        bibliographyMutation: .updatePaper(
+                            paperID: newID, title: record.title, metadata: record.metadata)
+                    )
+                    if !record.tags.isEmpty {
+                        if await save(bibliographyMutation: .addTags(paperIDs: [newID], tags: record.tags)) {
+                            taggedPapers += 1
+                        }
+                    }
+                }
+            }
+        }
+        let summary = BibTeXImportSummary(
+            totalRecords: records.count,
+            importedPDFs: importedPDFs,
+            enrichedExisting: enrichedExisting,
+            taggedPapers: taggedPapers
+        )
+        status = "BibTeX 处理完成：导入 \(importedPDFs) 篇 PDF，补全 \(enrichedExisting) 篇，标注 \(taggedPapers) 篇"
+        return summary
+    }
+
+    private func matchPaper(for record: ImportedBibTeXRecord) -> Paper? {
+        if let doi = record.metadata.doi?.lowercased() {
+            if let match = state.papers.first(where: {
+                ($0.bibliographic?.doi ?? BibTeXFormatter.extractDOI(from: $0.sourceURL))?.lowercased() == doi
+            }) {
+                return match
+            }
+        }
+        if let arxiv = record.metadata.arxivID?.lowercased() {
+            if let match = state.papers.first(where: {
+                ($0.bibliographic?.arxivID
+                    ?? BibTeXFormatter.extractArxivID(from: $0.onlineSource?.candidateID)
+                    ?? BibTeXFormatter.extractArxivID(from: $0.sourceURL))?.lowercased() == arxiv
+            }) {
+                return match
+            }
+        }
+        return LibraryQuery.paper(named: record.title, in: state)
+    }
+
+    private func resolveLocalPDF(for record: ImportedBibTeXRecord, relativeTo baseDir: URL) -> URL? {
+        let fm = FileManager.default
+        for rawPath in record.localPDFPaths {
+            let expanded = (rawPath as NSString).expandingTildeInPath
+            let direct = URL(fileURLWithPath: expanded)
+            if fm.fileExists(atPath: direct.path) { return direct }
+            let relative = baseDir.appendingPathComponent(rawPath)
+            if fm.fileExists(atPath: relative.path) { return relative }
+        }
+        return nil
+    }
+}

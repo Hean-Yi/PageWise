@@ -2,21 +2,38 @@ import Foundation
 
 /// Pure BibTeX citation formatter and scholarly identifier extractor for local papers.
 public enum BibTeXFormatter {
-    public static func entry(for paper: Paper) -> String {
+    public static func entry(for paper: Paper, tags: [String] = []) -> String {
+        let meta = paper.bibliographic
         let title = escape(paper.displayTitle)
         let source = paper.onlineSource
-        let doi = extractDOI(from: paper.sourceURL)
-        let arxivID = extractArxivID(from: source?.candidateID) ?? extractArxivID(from: paper.sourceURL)
+        let doi = meta?.doi ?? extractDOI(from: paper.sourceURL)
+        let arxivID =
+            meta?.arxivID
+            ?? extractArxivID(from: source?.candidateID)
+            ?? extractArxivID(from: paper.sourceURL)
         let year =
-            extractYear(from: arxivID)
+            meta?.year.map(String.init)
+            ?? extractYear(from: arxivID)
             ?? String(Calendar(identifier: .gregorian).component(.year, from: paper.addedAt))
-        let key = citeKey(title: paper.displayTitle, year: year, fallbackID: paper.id)
-        let entryType = (doi != nil) ? "article" : "misc"
+        let key = meta?.citeKey ?? citeKey(for: paper, year: year)
+        let entryType: String
+        if let explicit = meta?.itemType, explicit != .misc {
+            entryType = explicit.bibTeXType
+        } else {
+            entryType = (doi != nil) ? "article" : "misc"
+        }
 
         var fields: [(String, String)] = [
-            ("title", "{\(title)}"),
-            ("year", year),
+            ("title", "{\(title)}")
         ]
+        if let authors = meta?.authors, !authors.isEmpty {
+            fields.append(("author", authors.map(escape).joined(separator: " and ")))
+        }
+        fields.append(("year", year))
+        if let venue = meta?.venue, !venue.isEmpty {
+            let venueKey = entryType == "inproceedings" ? "booktitle" : "journal"
+            fields.append((venueKey, escape(venue)))
+        }
         if let arxivID {
             fields.append(("eprint", arxivID))
             fields.append(("archivePrefix", "arXiv"))
@@ -27,24 +44,70 @@ public enum BibTeXFormatter {
         if let url = paper.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
             fields.append(("url", escape(url)))
         }
+        if !tags.isEmpty {
+            fields.append(("keywords", tags.map(escape).joined(separator: ", ")))
+        }
         let body = fields.map { "  \($0.0) = {\($0.1)}" }.joined(separator: ",\n")
         return "@\(entryType){\(key),\n\(body)\n}"
     }
 
-    /// Extracts a searchable arXiv ID or DOI from pasted clipboard text (URL or bare identifier).
-    public static func extractOnlineQuery(from raw: String) -> String? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= 512 else { return nil }
-        if let arxiv = extractArxivID(from: text) {
-            return arxiv
-        }
-        if let doi = extractDOI(from: text) {
-            return doi
-        }
-        return nil
+    public static func entries(for papers: [Paper], tagsByPaper: [String: [String]] = [:]) -> String {
+        papers.map { paper in
+            entry(for: paper, tags: tagsByPaper[paper.id.uuidString] ?? [])
+        }.joined(separator: "\n\n")
     }
 
-    private static func extractArxivID(from text: String?) -> String? {
+    public static func citeKey(for paper: Paper, year: String? = nil) -> String {
+        let resolvedYear =
+            year
+            ?? paper.bibliographic?.year.map(String.init)
+            ?? extractYear(
+                from: paper.bibliographic?.arxivID
+                    ?? extractArxivID(from: paper.onlineSource?.candidateID)
+                    ?? extractArxivID(from: paper.sourceURL))
+            ?? String(Calendar(identifier: .gregorian).component(.year, from: paper.addedAt))
+        if let firstAuthor = paper.bibliographic?.firstAuthor {
+            let surname =
+                firstAuthor
+                .split(whereSeparator: { $0.isWhitespace || $0 == "," })
+                .last
+                .map { String($0).lowercased().filter { $0.isASCII && $0.isLetter } }
+            if let surname, surname.count >= 2 {
+                let suffix = String(paper.id.uuidString.prefix(4)).lowercased()
+                return "\(surname)\(resolvedYear)\(suffix)"
+            }
+        }
+        return citeKey(title: paper.displayTitle, year: resolvedYear, fallbackID: paper.id)
+    }
+
+    /// Extracts a searchable arXiv ID or DOI from pasted clipboard text (URL or bare identifier).
+    public static func extractOnlineQuery(from raw: String) -> String? {
+        extractOnlineQueries(from: raw).first
+    }
+
+    /// Extracts multiple arXiv IDs or DOIs (Magic Wand batch paste: newline, comma, or space separated).
+    public static func extractOnlineQueries(from raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 4096 else { return [] }
+        let tokens = trimmed.components(separatedBy: CharacterSet(charactersIn: "\n\r,;，； \t"))
+        var seen: Set<String> = []
+        var queries: [String] = []
+        for token in tokens {
+            let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            let found = extractArxivID(from: clean) ?? extractDOI(from: clean)
+            if let found, seen.insert(found.lowercased()).inserted {
+                queries.append(found)
+            }
+        }
+        if queries.isEmpty {
+            if let arxiv = extractArxivID(from: trimmed) { return [arxiv] }
+            if let doi = extractDOI(from: trimmed) { return [doi] }
+        }
+        return queries
+    }
+
+    public static func extractArxivID(from text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
         let patterns = [
             #"(?i)arxiv\.org/(?:abs|pdf|html)/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z\-]+(?:\.[A-Z]{2})?/[0-9]{7}(?:v\d+)?)"#,
@@ -62,7 +125,7 @@ public enum BibTeXFormatter {
         return nil
     }
 
-    private static func extractDOI(from text: String?) -> String? {
+    public static func extractDOI(from text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
         let pattern = #"(?i)(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.\d{4,9}/[^\s\"<>\]\)]+)"#
         guard let regex = try? NSRegularExpression(pattern: pattern),

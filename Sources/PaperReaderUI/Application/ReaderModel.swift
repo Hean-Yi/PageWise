@@ -365,7 +365,8 @@ public final class ReaderModel {
         closeReading: (notes: [AnchoredNoteInsertion], report: ChatTurn)? = nil,
         obsidianBinding: ObsidianNoteBinding? = nil, proposingQuestion: ResearchQuestionProposal? = nil,
         proposingMemory: MemoryStatementProposal? = nil, memoryMutation: MemoryRecordMutation? = nil,
-        noteRevisionMutation: NoteRevisionMutation? = nil, preferenceChange: ReaderPreferenceChange? = nil
+        noteRevisionMutation: NoteRevisionMutation? = nil, preferenceChange: ReaderPreferenceChange? = nil,
+        bibliographyMutation: BibliographyMutation? = nil
     ) async -> Bool {
         guard loaded else { return false }
         let previous = saveQueue
@@ -381,6 +382,7 @@ public final class ReaderModel {
                 if let deletingPaper, self.readingPaper == deletingPaper { self.endReading() }
                 var snapshot = self.state
                 if let preferenceChange, !preferenceChange.apply(to: &snapshot) { return false }
+                if let bibliographyMutation, !bibliographyMutation.apply(to: &snapshot) { return false }
                 if let memoryMutation, !memoryMutation.apply(to: &snapshot) { return false }
                 if let noteRevisionMutation,
                     noteRevisionMutation.apply(to: &snapshot, excluding: self.pendingImportIDs) == 0
@@ -494,6 +496,10 @@ public final class ReaderModel {
                     try await store.save(self.state)
                     return false
                 }
+                if let bibliographyMutation, !bibliographyMutation.apply(to: &self.state) {
+                    try await store.save(self.state)
+                    return false
+                }
                 if let memoryMutation {
                     if !memoryMutation.apply(to: &self.state) {
                         try await store.save(self.state)
@@ -577,6 +583,7 @@ public final class ReaderModel {
                 }
                 self.state.shelves = snapshot.shelves
                 self.state.paperShelfIDs = snapshot.paperShelfIDs
+                self.state.paperTags = snapshot.paperTags
                 self.state.manualPaperIDs = snapshot.manualPaperIDs
                 self.state.preferredSort = snapshot.preferredSort
                 if let removed { await self.removeDeletedFiles(removed) }

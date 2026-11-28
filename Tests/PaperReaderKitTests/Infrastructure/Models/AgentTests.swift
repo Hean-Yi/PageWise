@@ -42,7 +42,7 @@ private actor AgentWireTransport: HTTPTransport {
         Set(definitions.compactMap { $0["name"] as? String }) == [
             "search_library", "read_paper", "search_online", "prepare_import", "open_paper", "present_results",
             "ask_user", "create_reading_note", "close_read_paper", "search_reading_notes", "recommend_related",
-            "list_library", "create_shelf", "rename_shelf", "move_papers", "prepare_local_import",
+            "list_library", "create_shelf", "rename_shelf", "move_papers", "tag_papers", "prepare_local_import",
             "prepare_delete_shelf", "prepare_delete_paper", "research_overview", "propose_research_question",
             "remember_preference", "propose_memory", "revise_memory", "forget_memory",
         ])

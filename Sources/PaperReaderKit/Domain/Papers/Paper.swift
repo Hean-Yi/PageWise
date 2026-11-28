@@ -6,6 +6,7 @@ public struct Paper: Identifiable, Codable, Sendable, Equatable {
     public var displayTitle: String { PaperTitle.display(title) }
     public var sourceURL: String?
     public var onlineSource: OnlinePaperSource?
+    public var bibliographic: BibliographicMetadata?
     /// Bibliographic pages the reader associated with this file. They do not establish its edition.
     public var linkedPublicationURLs: [String]?
     /// Older online imports may only have their provider URL or an existing source reflow checkpoint.

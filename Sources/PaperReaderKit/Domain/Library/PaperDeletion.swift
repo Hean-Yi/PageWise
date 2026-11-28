@@ -29,6 +29,7 @@ extension LibraryState {
         reading.removeAll { $0.paperID == id }
         manualPaperIDs.removeAll { $0 == id }
         paperShelfIDs.removeValue(forKey: id.uuidString)
+        paperTags.removeValue(forKey: id.uuidString)
         workspace.removeValue(forKey: id.uuidString)
         return papers.remove(at: index)
     }

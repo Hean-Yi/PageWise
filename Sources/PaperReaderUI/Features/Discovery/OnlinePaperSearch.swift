@@ -97,13 +97,42 @@ public final class OnlinePaperSearch {
         searchTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.discovery.discover(term, scope: self.scope, limit: 8) {
-                    [weak self] update in
-                    await self?.apply(update, generation: token)
+                let batchIdentifiers = BibTeXFormatter.extractOnlineQueries(from: term)
+                if batchIdentifiers.count > 1 {
+                    var combined: [PaperCandidate] = []
+                    var seen: Set<String> = []
+                    for identifier in batchIdentifiers.prefix(10) {
+                        try Task.checkCancellation()
+                        let partial = try await self.discovery.discover(identifier, scope: self.scope, limit: 2) { _ in
+                        }
+                        if let best = partial.candidates.compactMap(\.verified).first,
+                            seen.insert(best.id).inserted
+                        {
+                            combined.append(best)
+                            guard token == self.generation, !Task.isCancelled else { return }
+                            self.apply(
+                                OnlineDiscoveryResult(
+                                    candidates: combined,
+                                    notice: "批量识别 \(batchIdentifiers.count) 条标识符（已匹配 \(combined.count) 篇）"
+                                ), generation: token)
+                        }
+                    }
+                    guard token == self.generation, !Task.isCancelled else { return }
+                    self.apply(
+                        OnlineDiscoveryResult(
+                            candidates: combined,
+                            notice: "已批量识别 \(batchIdentifiers.count) 条标识符，找到 \(combined.count) 篇文献"
+                        ), generation: token)
+                    self.searched = true
+                } else {
+                    let result = try await self.discovery.discover(term, scope: self.scope, limit: 8) {
+                        [weak self] update in
+                        await self?.apply(update, generation: token)
+                    }
+                    guard token == self.generation, !Task.isCancelled else { return }
+                    self.apply(result, generation: token)
+                    self.searched = true
                 }
-                guard token == self.generation, !Task.isCancelled else { return }
-                self.apply(result, generation: token)
-                self.searched = true
             } catch is CancellationError {
                 // A cancelled search has no result count to show.
             } catch {

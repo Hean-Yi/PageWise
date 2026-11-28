@@ -34,32 +34,79 @@ struct LibraryWorkspaceView: View {
     var trailingInset: CGFloat = 0
     let openSample: () -> Void
 
+    @State private var quickFilter: LibraryQuickFilter = .all
+    @State private var selectedTags: Set<String> = []
+
     var body: some View {
         ShelfWorkspaceContent(
             model: model, collection: $collection, selectedShelfID: $selectedShelfID, onlineSearch: onlineSearch,
             findRequest: findRequest, initialWidth: initialWidth, leadingInset: leadingInset,
             trailingInset: trailingInset, openSample: openSample,
-            listing: ShelfListing(state: model.state, collection: collection, shelfID: selectedShelfID))
+            quickFilter: $quickFilter, selectedTags: $selectedTags,
+            listing: ShelfListing(
+                state: model.state, collection: collection, shelfID: selectedShelfID,
+                quickFilter: quickFilter, selectedTags: selectedTags))
     }
 }
 
 // Shelf membership, reading status and ordering only change with the library or its filters.
 // Keeping this work outside the interactive view avoids sorting while lifting or returning a cover.
+private enum LibraryQuickFilter: String, CaseIterable, Identifiable {
+    case all, unread, noted, missingMetadata
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: "全部"
+        case .unread: "未读"
+        case .noted: "含笔记"
+        case .missingMetadata: "待补全"
+        }
+    }
+}
+
 private struct ShelfListing {
     let entries: [(offset: Int, element: Paper)]
     let ids: [UUID]
     let firstFinishedIndex: Int?
     let recent: Paper?
 
-    init(state: LibraryState, collection: LibraryCollection, shelfID: UUID?) {
-        let visible =
+    init(
+        state: LibraryState, collection: LibraryCollection, shelfID: UUID?,
+        quickFilter: LibraryQuickFilter = .all, selectedTags: Set<String> = []
+    ) {
+        var visible =
             collection == .all
             ? LibraryQuery.papers(onShelf: shelfID, in: state, sort: state.preferredSort)
             : LibraryQuery.papers(in: state, collection: collection, sort: state.preferredSort)
+        if quickFilter != .all {
+            let notedPaperIDs: Set<UUID> =
+                quickFilter == .noted
+                ? Set(state.readingNotes.lazy.filter { $0.deletedAt == nil }.map(\.paperID))
+                : []
+            visible = visible.filter { paper in
+                switch quickFilter {
+                case .all: return true
+                case .unread:
+                    let ws = state.workspace[paper.id.uuidString] ?? PaperWorkspace()
+                    return ReadingProgress.resolve(paper: paper, workspace: ws).readingStatus == .unread
+                case .noted:
+                    return notedPaperIDs.contains(paper.id)
+                case .missingMetadata:
+                    return paper.bibliographic == nil || paper.bibliographic?.authors.isEmpty == true
+                }
+            }
+        }
+        if !selectedTags.isEmpty {
+            let required = Set(selectedTags.map { $0.lowercased() })
+            visible = visible.filter { paper in
+                let paperTagSet = Set(state.tags(for: paper.id).map { $0.lowercased() })
+                return required.isSubset(of: paperTagSet)
+            }
+        }
         entries = Array(visible.enumerated())
         ids = visible.map(\.id)
         firstFinishedIndex =
-            collection == .all
+            collection == .all && quickFilter == .all && selectedTags.isEmpty
             ? visible.firstIndex {
                 LibraryCollection.finished.includes(state.workspace[$0.id.uuidString] ?? PaperWorkspace(), for: $0)
             } : nil
@@ -77,6 +124,8 @@ private struct ShelfWorkspaceContent: View {
     let leadingInset: CGFloat
     let trailingInset: CGFloat
     let openSample: () -> Void
+    @Binding var quickFilter: LibraryQuickFilter
+    @Binding var selectedTags: Set<String>
     let listing: ShelfListing
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var arrangement = CoverArrangement()
@@ -85,11 +134,18 @@ private struct ShelfWorkspaceContent: View {
     @State private var dismissSearchRequest = 0
     @State private var shelfWidth: CGFloat?
     @State private var initialWidthMeasured = false
+    @State private var selectionMode = false
+    @State private var selectedPaperIDs: Set<UUID> = []
+    @State private var showBatchTagSheet = false
+    @State private var batchTagInput = ""
+    @State private var batchBusy = false
 
     init(
         model: ReaderModel, collection: Binding<LibraryCollection>, selectedShelfID: Binding<UUID?>,
         onlineSearch: OnlinePaperSearch, findRequest: Int, initialWidth: CGFloat, leadingInset: CGFloat,
-        trailingInset: CGFloat, openSample: @escaping () -> Void, listing: ShelfListing
+        trailingInset: CGFloat, openSample: @escaping () -> Void,
+        quickFilter: Binding<LibraryQuickFilter>, selectedTags: Binding<Set<String>>,
+        listing: ShelfListing
     ) {
         self.model = model
         _collection = collection
@@ -100,6 +156,8 @@ private struct ShelfWorkspaceContent: View {
         self.leadingInset = leadingInset
         self.trailingInset = trailingInset
         self.openSample = openSample
+        _quickFilter = quickFilter
+        _selectedTags = selectedTags
         self.listing = listing
         _shelfWidth = State(initialValue: initialWidth > 0 ? initialWidth : nil)
     }
@@ -213,14 +271,25 @@ private struct ShelfWorkspaceContent: View {
                 if collection == .all {
                     TopicShelvesView(
                         model: model, selectedShelfID: $selectedShelfID, dragActive: arrangement.sourceID != nil
-                    ) { sortMenu }
+                    ) {
+                        HStack(spacing: 6) {
+                            batchSelectButton
+                            sortMenu
+                        }
+                    }
                 } else {
-                    HStack {
+                    HStack(spacing: 8) {
                         Spacer(minLength: 0)
+                        batchSelectButton
                         sortMenu
                     }.frame(height: 44)
                 }
-                Rectangle().fill(ReaderTheme.line).frame(height: 1).padding(.bottom, 24)
+                Rectangle().fill(ReaderTheme.line).frame(height: 1)
+                    .padding(.bottom, shouldShowFilterBar ? 12 : 24)
+                if shouldShowFilterBar {
+                    smartFilterBar
+                        .padding(.bottom, 16)
+                }
                 if onlineSearch.isExpanded {
                     SearchView(search: onlineSearch, targetName: onlineTargetName)
                         .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -8)))
@@ -327,6 +396,37 @@ private struct ShelfWorkspaceContent: View {
                 self.selectedShelfID = nil
             }
         }
+        .overlay(alignment: .bottom) {
+            if selectionMode {
+                batchActionBar
+                    .padding(.leading, leadingInset + 16)
+                    .padding(.trailing, trailingInset + 16)
+                    .padding(.bottom, 18)
+                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .sheet(isPresented: $showBatchTagSheet) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("为已选 \(selectedPaperIDs.count) 篇论文添加标签")
+                    .font(ReaderTheme.editorial(19, weight: .medium))
+                TextField("输入标签（多个用逗号分隔）", text: $batchTagInput)
+                    .textFieldStyle(.plain).font(.body)
+                    .padding(10)
+                    .background(ReaderTheme.surface, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ReaderTheme.line))
+                    .onSubmit(commitBatchTags)
+                HStack {
+                    Spacer()
+                    Button("取消") { showBatchTagSheet = false }
+                        .buttonStyle(.borderless).foregroundStyle(ReaderTheme.muted)
+                    Button("添加", action: commitBatchTags)
+                        .buttonStyle(.borderedProminent).tint(ReaderTheme.accent)
+                        .disabled(batchTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(20).frame(width: 360)
+            .background(ReaderTheme.canvas).foregroundStyle(ReaderTheme.ink)
+        }
         .background {
             Button("粘贴论文链接查找", action: pasteLinkToSearch)
                 .keyboardShortcut("v", modifiers: [.command, .shift])
@@ -335,14 +435,17 @@ private struct ShelfWorkspaceContent: View {
     }
 
     private func pasteLinkToSearch() {
-        guard let raw = ReaderClipboard.readString(),
-            let query = BibTeXFormatter.extractOnlineQuery(from: raw)
-        else {
+        guard let raw = ReaderClipboard.readString() else {
+            model.status = "剪贴板未识别到 arXiv 链接或 DOI"
+            return
+        }
+        let queries = BibTeXFormatter.extractOnlineQueries(from: raw)
+        guard !queries.isEmpty else {
             model.status = "剪贴板未识别到 arXiv 链接或 DOI"
             return
         }
         onlineSearch.open(shelfID: selection.shelfID)
-        onlineSearch.query = query
+        onlineSearch.query = queries.joined(separator: ", ")
         onlineSearch.search()
     }
 
@@ -419,7 +522,10 @@ private struct ShelfWorkspaceContent: View {
                 return true
             },
             moveEarlier: orderAction(at: index, delta: -1),
-            moveLater: orderAction(at: index, delta: 1)
+            moveLater: orderAction(at: index, delta: 1),
+            selectionMode: selectionMode,
+            isSelected: selectedPaperIDs.contains(paper.id),
+            toggleSelect: { togglePaperSelection(paper.id) }
         )
         .animation(ReaderMotion.disclosure(reduceMotion), value: arrangement.destinationIndex)
         .animation(ReaderMotion.feedback(reduceMotion), value: arrangement.sourceID)
@@ -502,6 +608,190 @@ private struct ShelfWorkspaceContent: View {
                 version.html?.sections.contains { $0.id.uuidString == position.pageKey } == true
             } == true
         return "\(readingModeTitle(position.mode)) · 第 \(position.pageIndex + 1) \(isSection ? "段" : "页")"
+    }
+
+    private var shouldShowFilterBar: Bool {
+        !model.state.papers.isEmpty
+            && (quickFilter != .all || !selectedTags.isEmpty || !model.state.allTags().isEmpty || selectionMode)
+    }
+
+    private var batchSelectButton: some View {
+        Button {
+            withAnimation(ReaderMotion.feedback(reduceMotion)) {
+                selectionMode.toggle()
+                if !selectionMode { selectedPaperIDs.removeAll() }
+            }
+        } label: {
+            Text(selectionMode ? "完成" : "多选")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(selectionMode ? ReaderTheme.accent : ReaderTheme.muted)
+        }
+        .buttonStyle(.plain)
+        .help(selectionMode ? "退出多选模式" : "批量选择论文")
+    }
+
+    private var smartFilterBar: some View {
+        let allTags = model.state.allTags()
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(LibraryQuickFilter.allCases) { filter in
+                    let active = quickFilter == filter
+                    Button {
+                        withAnimation(ReaderMotion.feedback(reduceMotion)) { quickFilter = filter }
+                    } label: {
+                        Text(filter.title)
+                            .font(.caption.weight(active ? .semibold : .regular))
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(
+                                active ? ReaderTheme.accent.opacity(0.14) : ReaderTheme.elevated.opacity(0.7),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(active ? ReaderTheme.accent : ReaderTheme.muted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if !allTags.isEmpty {
+                    Divider().frame(height: 14).padding(.horizontal, 2)
+                    ForEach(allTags, id: \.self) { tag in
+                        let active = selectedTags.contains(tag)
+                        Button {
+                            withAnimation(ReaderMotion.feedback(reduceMotion)) {
+                                if active { selectedTags.remove(tag) } else { selectedTags.insert(tag) }
+                            }
+                        } label: {
+                            Text("#\(tag)")
+                                .font(.caption.weight(active ? .semibold : .regular))
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(
+                                    active ? ReaderTheme.accent.opacity(0.16) : ReaderTheme.elevated.opacity(0.5),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(active ? ReaderTheme.accent : ReaderTheme.ink.opacity(0.8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                if quickFilter != .all || !selectedTags.isEmpty {
+                    Button("清除筛选") {
+                        withAnimation(ReaderMotion.feedback(reduceMotion)) {
+                            quickFilter = .all
+                            selectedTags.removeAll()
+                        }
+                    }
+                    .font(.caption)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(ReaderTheme.accent)
+                    .padding(.leading, 4)
+                }
+            }
+        }
+    }
+
+    private var batchActionBar: some View {
+        let chosen = model.state.papers.filter { selectedPaperIDs.contains($0.id) }
+        return HStack(spacing: 12) {
+            Text("已选 \(chosen.count) 篇")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ReaderTheme.ink)
+            Button(chosen.count == listing.ids.count && !listing.ids.isEmpty ? "取消全选" : "全选") {
+                if chosen.count == listing.ids.count {
+                    selectedPaperIDs.removeAll()
+                } else {
+                    selectedPaperIDs = Set(listing.ids)
+                }
+            }
+            .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.accent)
+
+            Divider().frame(height: 14)
+
+            Menu("移动书架") {
+                Button("未分类论文") { runBatchMove(to: nil) }
+                ForEach(model.state.shelves) { shelf in
+                    Button(shelf.name) { runBatchMove(to: shelf.id) }
+                }
+            }
+            .font(.caption)
+            .disabled(chosen.isEmpty || batchBusy)
+
+            Button("加标签") {
+                batchTagInput = ""
+                showBatchTagSheet = true
+            }
+            .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.ink)
+            .disabled(chosen.isEmpty || batchBusy)
+
+            Button("自动补全") {
+                let ids = chosen.map(\.id)
+                batchBusy = true
+                Task {
+                    _ = await model.enrichBibliographicMetadata(for: ids)
+                    batchBusy = false
+                }
+            }
+            .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.ink)
+            .disabled(chosen.isEmpty || batchBusy)
+
+            Button("复制 BibTeX") {
+                model.copyBibTeX(for: chosen)
+            }
+            .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.ink)
+            .disabled(chosen.isEmpty)
+
+            Button("复制 CSL-JSON") {
+                if let data = try? model.exportCSLJSON(papers: chosen),
+                    let json = String(data: data, encoding: .utf8)
+                {
+                    ReaderClipboard.copy(json)
+                    model.status = "已复制 \(chosen.count) 篇论文的 CSL-JSON"
+                }
+            }
+            .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.muted)
+            .disabled(chosen.isEmpty)
+
+            Spacer(minLength: 4)
+            if batchBusy { ProgressView().controlSize(.mini) }
+            Button("完成") {
+                withAnimation(ReaderMotion.feedback(reduceMotion)) {
+                    selectionMode = false
+                    selectedPaperIDs.removeAll()
+                }
+            }
+            .font(.caption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(ReaderTheme.accent)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(ReaderTheme.surface, in: Capsule())
+        .overlay(Capsule().strokeBorder(ReaderTheme.line))
+        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+    }
+
+    private func togglePaperSelection(_ id: UUID) {
+        if selectedPaperIDs.contains(id) {
+            selectedPaperIDs.remove(id)
+        } else {
+            selectedPaperIDs.insert(id)
+        }
+    }
+
+    private func runBatchMove(to shelfID: UUID?) {
+        let ids = Array(selectedPaperIDs)
+        guard !ids.isEmpty else { return }
+        batchBusy = true
+        Task {
+            _ = await model.movePapers(ids, to: shelfID)
+            batchBusy = false
+            selectedPaperIDs.removeAll()
+        }
+    }
+
+    private func commitBatchTags() {
+        let tags =
+            batchTagInput
+            .components(separatedBy: CharacterSet(charactersIn: ",，;；"))
+            .compactMap(LibraryState.normalizedTag)
+        let ids = Array(selectedPaperIDs)
+        showBatchTagSheet = false
+        guard !tags.isEmpty, !ids.isEmpty else { return }
+        Task { _ = await model.addTags(tags, to: ids) }
     }
 
     private var sortMenu: some View {
