@@ -7,6 +7,37 @@ public enum ObsidianReadingDocument {
         return try document.render()
     }
 
+    /// Generates an Obsidian Map-of-Content (MOC) index note for a topic shelf.
+    public static func shelfMOCMarkdown(
+        shelf: Shelf, exported: [(paper: Paper, filename: String)], in state: LibraryState
+    ) -> String {
+        let escapedName = shelf.name.replacingOccurrences(of: "\"", with: "\\\"")
+        let frontmatter = [
+            "---",
+            "title: \"\(escapedName) - MOC\"",
+            "shelf_id: \"\(shelf.id.uuidString)\"",
+            "papers_count: \(exported.count)",
+            "---",
+        ].joined(separator: "\n")
+        var lines = [frontmatter, "", "# \(shelf.name) · 研究索引（MOC）", ""]
+        if exported.isEmpty {
+            lines.append("当前书架暂无已导出的论文笔记。")
+        } else {
+            lines.append("## 收录论文")
+            lines.append("")
+            for item in exported {
+                let stem = URL(fileURLWithPath: item.filename).deletingPathExtension().lastPathComponent
+                let link = Document.deepLink(paperID: item.paper.id)
+                let noteCount = state.readingNotes.filter {
+                    $0.paperID == item.paper.id && $0.deletedAt == nil && !$0.markdown.isEmpty
+                }.count
+                let meta = noteCount > 0 ? "（\(noteCount) 条笔记）" : ""
+                lines.append("- [[\(stem)|\(item.paper.displayTitle)]]\(meta) · [在 PageWise 打开](\(link))")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
     private struct Document {
         let paper: Paper
         let state: LibraryState

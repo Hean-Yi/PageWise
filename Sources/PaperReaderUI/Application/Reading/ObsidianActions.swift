@@ -82,4 +82,35 @@ extension ReaderModel {
             return false
         }
     }
+
+    @discardableResult
+    public func exportShelfToObsidian(shelfID: UUID) async -> Bool {
+        guard !busyAI, let shelf = state.shelves.first(where: { $0.id == shelfID }) else { return false }
+        let shelfPapers = state.papers.filter {
+            state.paperShelfIDs[$0.id.uuidString] == shelfID && !pendingImportIDs.contains($0.id)
+        }
+        guard !shelfPapers.isEmpty else {
+            status = "该书架暂无可导出的论文"
+            return false
+        }
+        var exported: [(paper: Paper, filename: String)] = []
+        for paper in shelfPapers {
+            if await saveToObsidian(paperID: paper.id, includeDiscussion: false),
+                let updated = state.papers.first(where: { $0.id == paper.id }),
+                let path = updated.notePath
+            {
+                exported.append((updated, path))
+            }
+        }
+        guard !exported.isEmpty else { return false }
+        do {
+            let mocBody = ObsidianReadingDocument.shelfMOCMarkdown(shelf: shelf, exported: exported, in: state)
+            let mocFile = try await vault.saveShelfMOC(shelf: shelf, body: mocBody)
+            status = "已导出 \(exported.count) 篇并生成 \(mocFile)"
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
+        }
+    }
 }

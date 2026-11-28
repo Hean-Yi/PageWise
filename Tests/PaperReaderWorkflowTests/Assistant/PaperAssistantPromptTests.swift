@@ -171,3 +171,145 @@ private actor ScriptedPaperToolTransport: HTTPTransport {
     let refreshed = try #require(reader.state.chats.first { $0.id == turn.id })
     #expect(refreshed.backgroundSources?.isCurrent(in: reader.state, excluding: []) == false)
 }
+
+@Test @MainActor func localMemoryRevisionCommandPreservesBiTemporalHistoryWithoutEscalatingUserEdited() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+
+    let auto = MemoryItem(
+        agentStatement: "优先比较吞吐量指标", sourceID: UUID(), source: .reader(quote: "优先比较吞吐量指标"))
+    reader.state.memories = [auto]
+    #expect(await reader.save())
+
+    let reply = reader.respondToMemoryCommand("请把吞吐量指标改成优先比较等算力准确率。")
+    #expect(reply == "已更正这条研究记忆。")
+    let oldRecord = try #require(reader.state.memories.first { $0.id == auto.id })
+    #expect(!oldRecord.isActive)
+    #expect(oldRecord.invalidAt != nil)
+    #expect(oldRecord.supersededBy != nil)
+    let replacement = try #require(reader.state.memories.first { $0.id == oldRecord.supersededBy })
+    #expect(!replacement.userEdited)
+    #expect(replacement.text == MemoryItem.automaticPrefix + "优先比较等算力准确率")
+}
+
+@Test @MainActor func paperAssistantSanitizerFlagsUnverifiedNumbersWhileAllowingGroundedClaimsAndPageLocators() {
+    let evidence = [
+        Evidence(id: "S1", title: "Study", text: "Accuracy improved by 3.2% under matched compute.", sourcePage: 1)
+    ]
+    let grounded = ReaderModel.sanitizeAssistantAnswer("第 2 页表明在等算力下准确率提升 3.2% [S1]。", evidence: evidence)
+    #expect(grounded == "第 2 页表明在等算力下准确率提升 3.2% [S1]。")
+
+    let ungrounded = ReaderModel.sanitizeAssistantAnswer(
+        "实验准确率提升 99.4% [S1]，且表 5 数据见 [S99]。", evidence: evidence)
+    #expect(ungrounded.contains("[S1]（数值待核对）"))
+    #expect(ungrounded.contains("[未验证引用]"))
+    #expect(!ungrounded.contains("[S99]"))
+}
+
+@Test @MainActor func paperAssistantCanCrossReferenceOtherLibraryPaperReadOnly() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let file = root.appendingPathComponent("attention.pdf")
+    try AttentionFixture.write(to: file)
+
+    let currentPaper = Paper(
+        title: "Understanding Attention", digest: "cross-cur", originalPath: "attention.pdf", pageCount: 2,
+        blocks: [TextBlock(sourcePage: 0, text: "Attention weights combine values using queries and keys.")],
+        warnings: [], canReflow: true)
+    let otherPaper = Paper(
+        title: "KV Cache Quantization", digest: "cross-other", originalPath: "kv.pdf", pageCount: 2,
+        blocks: [
+            TextBlock(
+                sourcePage: 0,
+                text: "Per-channel INT4 key quantization reduces memory footprint by 75% on 128K context.")
+        ],
+        warnings: [], canReflow: true)
+    let searchArgs = #"{\"query\":\"INT4 quantization\"}"#
+    let round1 =
+        "data: "
+        + #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_lib","type":"function","function":{"name":"search_library","arguments":"\#(searchArgs)"}}]},"finish_reason":"tool_calls"}]}"#
+        + "\n\ndata: [DONE]\n\n"
+    let round2 =
+        "data: "
+        + #"{"choices":[{"delta":{"content":"当前论文介绍注意力权重 [S1]；书库中另一篇论文指出 INT4 量化可降低 75% 显存占用 [S2]。"},"finish_reason":"stop"}]}"#
+        + "\n\ndata: [DONE]\n\n"
+    let transport = ScriptedPaperToolTransport([round1, round2])
+    let reader = try ReaderModel(
+        root: root, client: ModelClient(transport: transport), credentials: WorkflowCredentials())
+    await reader.load()
+    var settings = reader.modelSettings
+    settings.model = "fixture"
+    try reader.saveSettings(settings, key: nil)
+    reader.state.papers = [currentPaper, otherPaper]
+    #expect(await reader.save())
+    reader.select(currentPaper.id)
+
+    await reader.ask("这篇论文和书库里 KV Cache 量化论文有什么关系？")
+    let turn = try #require(reader.state.chats.last)
+    #expect(turn.answer.contains("[S2]"))
+    #expect(!turn.answer.contains("数值待核对"))
+    #expect(turn.evidence.contains { $0.id == "S2" && $0.paperID == otherPaper.id })
+}
+
+@Test func memorySleepStoreSupportsUndoingLastConsolidation() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try LibraryStore(directory: root)
+    var state = LibraryState()
+    let m1 = MemoryItem(agentStatement: "关注等算力下的蒸馏效率", sourceID: UUID(), source: .reader(quote: "关注等算力下的蒸馏效率"))
+    let m2 = MemoryItem(
+        agentStatement: "评估等算力蒸馏在验证集上的稳定性", sourceID: UUID(), source: .reader(quote: "评估等算力蒸馏在验证集上的稳定性"))
+    state.memories = [m1, m2]
+    _ = try await store.save(state)
+
+    let sleepStore = MemorySleepStore(store: store)
+    let consolidated = try await sleepStore.run { _ in
+        #"{"groups":[{"kind":"related","members":["\#(m1.id.uuidString)","\#(m2.id.uuidString)"],"summary":"聚焦等算力蒸馏的效率与稳定性"}]}"#
+    }
+    #expect(consolidated.connections.count == 1)
+    #expect(consolidated.canUndoConsolidation)
+
+    let undone = try await sleepStore.undoLastConsolidation()
+    let restored = try #require(undone)
+    #expect(restored.connections.isEmpty)
+    #expect(!restored.canUndoConsolidation)
+    let reloaded = try await sleepStore.load()
+    #expect(reloaded.connections.isEmpty)
+}
+
+@Test func bibTeXFormatterFormatsEntryAndExtractsClipboardIdentifiers() {
+    var paper = Paper(
+        title: "Attention Is All You Need", digest: "attn-bib", originalPath: "attn.pdf", pageCount: 15,
+        blocks: [], warnings: [], canReflow: true)
+    paper.sourceURL = "https://arxiv.org/abs/1706.03762v5"
+    let bib = BibTeXFormatter.entry(for: paper)
+    #expect(bib.contains("title = {{Attention Is All You Need}}"))
+    #expect(bib.contains("eprint = {1706.03762v5}"))
+    #expect(bib.contains("archivePrefix = {arXiv}"))
+    #expect(bib.contains("year = {2017}"))
+
+    #expect(BibTeXFormatter.extractOnlineQuery(from: "https://arxiv.org/pdf/2305.12345v2") == "2305.12345v2")
+    #expect(
+        BibTeXFormatter.extractOnlineQuery(from: "https://doi.org/10.1145/1234567.8901234") == "10.1145/1234567.8901234"
+    )
+    #expect(BibTeXFormatter.extractOnlineQuery(from: "plain text without id") == nil)
+}
+
+@Test func obsidianShelfMOCMarkdownIncludesWikilinksAndDeepLinks() throws {
+    let shelf = try Shelf(name: "推理加速")
+    let paper = Paper(
+        title: "KV Cache Quantization", digest: "moc-1", originalPath: "kv.pdf", pageCount: 2,
+        blocks: [], warnings: [], canReflow: true)
+    var state = LibraryState()
+    state.shelves = [shelf]
+    state.papers = [paper]
+    state.paperShelfIDs[paper.id.uuidString] = shelf.id
+    let moc = ObsidianReadingDocument.shelfMOCMarkdown(
+        shelf: shelf, exported: [(paper: paper, filename: "KV Cache Quantization.md")], in: state)
+    #expect(moc.contains("title: \"推理加速 - MOC\""))
+    #expect(moc.contains("[[KV Cache Quantization|KV Cache Quantization]]"))
+    #expect(moc.contains("pagewise://open?paper=\(paper.id.uuidString)"))
+}

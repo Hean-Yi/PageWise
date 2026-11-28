@@ -240,15 +240,27 @@ struct ReaderNotesView: View {
     private var summary: some View {
         VStack(alignment: .leading, spacing: 12) {
             heading("总结", icon: "text.alignleft", count: nil).padding(.top, 14)
-            if let text = model.paper?.summary, !text.isEmpty {
-                Text(text).font(.system(size: 13)).lineSpacing(5).textSelection(.enabled)
-            }
-            if model.paper?.blocks.isEmpty == false {
-                Button(action: summarize) {
-                    Label(model.paper?.summary.isEmpty == false ? "重新生成" : "生成论文总结", systemImage: "sparkles")
-                        .labelStyle(ReaderSymbolLabelStyle())
-                        .font(.system(size: 12))
-                }.readerIconButtonStyle(.borderless).disabled(model.busyAI)
+            if let docSummary = model.currentDocumentSummary, model.paper?.summary.isEmpty != false {
+                Button {
+                    model.openReadingNote(docSummary)
+                    didNavigate()
+                } label: {
+                    Label("查看 AI 精读文末总结", readerIcon: .notebook, size: 14)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .readerIconButtonStyle(.borderless)
+                .foregroundStyle(ReaderTheme.accent)
+            } else {
+                if let text = model.paper?.summary, !text.isEmpty {
+                    Text(text).font(.system(size: 13)).lineSpacing(5).textSelection(.enabled)
+                }
+                if model.paper?.blocks.isEmpty == false {
+                    Button(action: summarize) {
+                        Label(model.paper?.summary.isEmpty == false ? "重新生成" : "生成快速摘要", systemImage: "sparkles")
+                            .labelStyle(ReaderSymbolLabelStyle())
+                            .font(.system(size: 12))
+                    }.readerIconButtonStyle(.borderless).disabled(model.busyAI)
+                }
             }
         }
     }

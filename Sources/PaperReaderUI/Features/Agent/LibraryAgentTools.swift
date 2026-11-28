@@ -389,29 +389,13 @@ extension LibraryAgent {
         case .readPaper(let id, let page):
             let paper = try registeredPaper(id, page: page)
             onSubject("\(paper.displayTitle) · 第 \(page) 页")
-            let blocks = paper.blocks.filter { $0.sourcePage == page - 1 }
-            var passages: [(id: UUID?, text: String)] = blocks.map { ($0.id, $0.text) }
-            if passages.isEmpty {
-                let url = reader.root.appendingPathComponent(paper.originalPath)
-                let sentences = await Task.detached(priority: .userInitiated) {
-                    (try? PDFSentenceExtractor.extractPage(url: url, pageIndex: page - 1))?.sentences ?? []
-                }.value
-                try check(epoch)
-                _ = try registeredPaper(id, page: page)
-                var prior: String?
-                for sentence in sentences {
-                    if prior == sentence.readingParagraphID, let last = passages.indices.last {
-                        passages[last].text += " " + sentence.text
-                    } else {
-                        passages.append((nil, sentence.text))
-                    }
-                    prior = sentence.readingParagraphID
-                }
-            }
+            let passages = try await reader.readPaperPassages(for: paper, page: page)
+            try check(epoch)
+            _ = try registeredPaper(id, page: page)
             let pairs = passages.prefix(min(max(0, limits.maxResults), 20)).map { block -> (ToolRecord, AgentCard) in
                 var card = AgentCard(kind: .evidence, title: paper.title)
                 card.paperID = paper.id
-                card.blockID = block.id
+                card.blockID = block.blockID
                 card.sourcePage = page
                 card.subtitle = "原文第 \(page) 页"
                 card.excerpt = String(block.text.prefix(2_000))

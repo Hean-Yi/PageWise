@@ -36,7 +36,7 @@ PageWise 的研究记忆旨在清晰区分三件事：**「我收集了什么」
 ### 空闲记忆整理（`MemorySleep`）
 - **触发条件**：默认开启（可在「设置 → 研究记忆」关闭），应用前台运行、至少 2 分钟无读者操作、无进行中的对话/导入且非低电量模式时自动运行；模型调用按所选服务计费。
 - **整理范围**：每批最多 20 条待处理记录、8 条同范围既有记录与 12 条相关归纳（单条截断至 400 字），排除回答偏好类记录。
-- **安全写入**：模型可精炼、合并重复项、关联同题或并列冲突，通过来源代次与修订校验后原子写入 SQLite 的 `memory_sleep` 表，立即供双入口助理复用（`effectiveSleepMemory`），同时完整保留原记录溯源；手动修订与明确偏好受保护。
+- **安全写入与撤销**：模型可精炼、合并重复项、关联同题或并列冲突，通过来源代次与修订校验后原子写入 SQLite 的 `memory_sleep` 表，立即供双入口助理复用（`effectiveSleepMemory`），同时完整保留原记录溯源与上一版整理快照，可在「设置 → 研究记忆」一键撤销上次归并；手动修订与明确偏好受保护。
 
 ### 静默笔记整理（`NoteReview`）
 - **触发条件**：默认关闭，开启后可按 30 分钟至 1 天的间隔在空闲时运行，也可在设置页手动触发；与 `MemorySleep` 互斥。
@@ -108,7 +108,7 @@ swift test --filter measureInstalledSemanticRetrieval
 - **离线 HTTP Cassette 回放与轨迹评测**：[AgentHarnessSupport.swift](../Tests/PaperReaderWorkflowTests/Support/AgentHarnessSupport.swift) 与 [AgentTrajectoryEvalTests.swift](../Tests/PaperReaderWorkflowTests/Assistant/AgentTrajectoryEvalTests.swift) 支持脱敏录制/离线回放，自动化断言 Prompt Cache 前缀逐字节稳定、过期 `expected_revision` 拒绝、用户手改保护、正文内 Prompt Injection 防御与伪造引文清洗。
 
 ### 后续规划项（尚未实现）
-- `MemorySleep` 跨论文主题级归纳与可回滚版本历史界面；
+- `MemorySleep` 跨论文主题级归纳与多版本历史浏览界面；
 - 独立笔记关系浏览界面；
 - 大规模书库（千级以上段落）下评估静态集成 `sqlite-vec`；
 - 扩充至 30–50 条双语多轮合成学术轨迹基准并结合真模型定期盲评；

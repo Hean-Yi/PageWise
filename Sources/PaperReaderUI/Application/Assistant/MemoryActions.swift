@@ -126,7 +126,7 @@ extension ReaderModel {
         let naturalShift = Self.hasExplicitRevisionIntent(question)
         if current.userEdited {
             guard explicitDirective else {
-                throw ReaderError.message("读者手动修订的记忆仅在明确指令下才可修改。")
+                throw ReaderError.message("读者手动修订的记忆仅在明确指令下才可修改；可在「设置 → 研究记忆」编辑或明确说「更正这条记忆」。")
             }
         } else {
             guard naturalShift else {
@@ -158,7 +158,7 @@ extension ReaderModel {
         let naturalForget = Self.hasExplicitForgetIntent(question)
         if target.userEdited {
             guard explicitDirective else {
-                throw ReaderError.message("读者手动修订的记忆仅在明确指令下才可删除。")
+                throw ReaderError.message("读者手动修订的记忆仅在明确指令下才可删除；可在「设置 → 研究记忆」删除或明确说「忘掉这条记忆」。")
             }
         } else {
             guard naturalForget else {
@@ -327,39 +327,52 @@ extension ReaderModel {
         func replacement(_ value: String) -> String {
             value.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！ "))
         }
-        if let groups = capture(moveRevisionPattern), groups.count == 2, let memory = match(groups[0]),
-            let index = state.memories.firstIndex(where: { $0.id == memory.id })
-        {
+        func applyLocalRevision(memory: MemoryItem, to newText: String) -> String? {
+            guard let index = state.memories.firstIndex(where: { $0.id == memory.id }) else { return nil }
+            let cleaned = MemoryItem.strippedPrefix(newText)
+            guard !cleaned.isEmpty, cleaned != MemoryItem.strippedPrefix(state.memories[index].text) else { return nil }
             let previous = state.memories[index]
-            guard state.memories[index].correct(to: replacement(groups[1])) else { return nil }
-            let appliedRevision = state.memories[index].correctionRevision
-            Task {
-                if await save() {
-                    try? await store.recordMemoryAudit(memoryID: memory.id, action: "revise", trigger: question)
-                } else if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
-                    state.memories[current].correctionRevision == appliedRevision
-                {
-                    state.memories[current] = previous
+            let isAutomatic =
+                !previous.userEdited
+                && (previous.text.hasPrefix(MemoryItem.automaticPrefix)
+                    || previous.text.hasPrefix(MemoryItem.paperObservationPrefix))
+            if !isAutomatic {
+                guard state.memories[index].correct(to: cleaned) else { return nil }
+                let appliedRevision = state.memories[index].correctionRevision
+                Task {
+                    if await save() {
+                        try? await store.recordMemoryAudit(memoryID: memory.id, action: "revise", trigger: question)
+                    } else if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
+                        state.memories[current].correctionRevision == appliedRevision
+                    {
+                        state.memories[current] = previous
+                    }
+                }
+            } else {
+                let now = Date()
+                let updated = MemoryItem.revisedAutomatic(from: previous, statement: cleaned, at: now)
+                guard state.memories[index].supersede(by: updated.id, at: now) else { return nil }
+                state.memories.append(updated)
+                Task {
+                    if await save() {
+                        try? await store.recordMemoryAudit(memoryID: memory.id, action: "revise", trigger: question)
+                    } else {
+                        state.memories.removeAll { $0.id == updated.id }
+                        if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
+                            state.memories[current].supersededBy == updated.id
+                        {
+                            state.memories[current] = previous
+                        }
+                    }
                 }
             }
             return "已更正这条研究记忆。"
         }
-        if let groups = capture(revisePattern), groups.count == 2, let memory = match(groups[0]),
-            let index = state.memories.firstIndex(where: { $0.id == memory.id })
-        {
-            let previous = state.memories[index]
-            guard state.memories[index].correct(to: replacement(groups[1])) else { return nil }
-            let appliedRevision = state.memories[index].correctionRevision
-            Task {
-                if await save() {
-                    try? await store.recordMemoryAudit(memoryID: memory.id, action: "revise", trigger: question)
-                } else if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
-                    state.memories[current].correctionRevision == appliedRevision
-                {
-                    state.memories[current] = previous
-                }
-            }
-            return "已更正这条研究记忆。"
+        if let groups = capture(moveRevisionPattern), groups.count == 2, let memory = match(groups[0]) {
+            return applyLocalRevision(memory: memory, to: replacement(groups[1]))
+        }
+        if let groups = capture(revisePattern), groups.count == 2, let memory = match(groups[0]) {
+            return applyLocalRevision(memory: memory, to: replacement(groups[1]))
         }
         return nil
     }

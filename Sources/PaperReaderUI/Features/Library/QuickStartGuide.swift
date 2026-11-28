@@ -228,8 +228,12 @@ struct QuickStartOverlay: View {
                 NoteHoverGuidePreview()
             }
             if !hasTarget && locationTimedOut {
-                Text("暂未定位到这个入口，可继续下一步。")
-                    .font(.caption).foregroundStyle(ReaderTheme.muted)
+                Text(
+                    step == .annotation
+                        ? "请先在正文中拖选任意句子，弹出批注浮层后即可体验记笔记。"
+                        : "暂未定位到这个入口，可继续下一步。"
+                )
+                .font(.caption).foregroundStyle(ReaderTheme.muted)
             }
             HStack(spacing: 12) {
                 Button("跳过", action: onSkip).buttonStyle(.plain)

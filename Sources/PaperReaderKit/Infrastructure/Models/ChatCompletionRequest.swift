@@ -35,9 +35,12 @@ enum ChatCompletionRequest {
             guard message.role == "assistant" else { return message }
             let keepReasoning =
                 capabilities.replaysReasoningInToolTurns && message.toolCalls?.isEmpty == false
-            guard !keepReasoning, message.reasoningContent != nil else { return message }
+            guard !keepReasoning, message.reasoningContent != nil || message.reasoningSignature != nil else {
+                return message
+            }
             var clean = message
             clean.reasoningContent = nil
+            clean.reasoningSignature = nil
             return clean
         }
         let body = Body(

@@ -122,6 +122,26 @@ final class MemorySleepSession {
         nextCheck = .distantPast
         interrupt()
     }
+
+    func undoLastConsolidation() {
+        guard !running, edition.canUndoConsolidation else { return }
+        running = true
+        message = nil
+        job = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            defer {
+                running = false
+                job = nil
+            }
+            if let restored = try? await index.undoLastConsolidation() {
+                edition = restored
+                warmSummaryIndex(for: restored)
+                message = "已撤销上次记忆整理"
+            } else {
+                message = "当前没有可撤销的整理记录"
+            }
+        }
+    }
 }
 
 extension ReaderModel {

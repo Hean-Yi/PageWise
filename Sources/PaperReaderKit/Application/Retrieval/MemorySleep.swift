@@ -14,10 +14,20 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
 
     public private(set) var revision: UUID?
     public private(set) var connections: [Connection] = []
+    private var previousConnections: [Connection]?
     private var versions: [UUID: Data] = [:]
     private var reviewed: Set<UUID> = []
     private var retryOnce: Set<UUID>?
     public var hasPendingReview: Bool { reviewed.count < versions.count }
+    public var canUndoConsolidation: Bool { previousConnections != nil }
+
+    public mutating func undoLastConsolidation() -> Bool {
+        guard let previous = previousConnections else { return false }
+        connections = previous
+        previousConnections = nil
+        revision = UUID()
+        return true
+    }
 
     public init() {}
 
@@ -286,7 +296,10 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
                     current: group.current))
             accepted = true
         }
-        if before != connections { revision = UUID() }
+        if before != connections {
+            previousConnections = before
+            revision = UUID()
+        }
         finishReview(batch, accepted: accepted)
     }
 }
@@ -318,6 +331,21 @@ public actor MemorySleepStore {
         guard let data = try await store.readResearchCheckpoint(.sleep),
             let edition = try? JSONDecoder().decode(MemorySleepEdition.self, from: data)
         else { return MemorySleepEdition() }
+        return edition
+    }
+
+    public func undoLastConsolidation() async throws -> MemorySleepEdition? {
+        guard let (_, revision) = await store.committedResearchState() else { return nil }
+        let previousBytes = try await store.readResearchCheckpoint(.sleep)
+        guard let previousBytes,
+            var edition = try? JSONDecoder().decode(MemorySleepEdition.self, from: previousBytes),
+            edition.undoLastConsolidation()
+        else { return nil }
+        let payload = try JSONEncoder().encode(edition)
+        guard
+            try await store.publishResearchCheckpoint(
+                payload, revision: revision, table: .sleep, previousPayload: previousBytes)
+        else { return nil }
         return edition
     }
 

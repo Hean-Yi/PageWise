@@ -80,6 +80,7 @@ public enum AgentLoopRunner {
                 // Reasoning belongs to the response that produced it. Replaying it in a later
                 // reader turn wastes context and some gateways reject the non-standard field.
                 clean.reasoningContent = nil
+                clean.reasoningSignature = nil
                 return clean
             }
         }

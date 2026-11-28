@@ -195,6 +195,11 @@ struct MemoryView: View {
                                 ProgressView().controlSize(.small)
                                 Button("停止") { sleep.interrupt() }.buttonStyle(.borderless).font(.caption)
                             } else {
+                                if sleep.edition.canUndoConsolidation {
+                                    Button("撤销上次整理") { sleep.undoLastConsolidation() }
+                                        .buttonStyle(.borderless).font(.caption)
+                                        .foregroundStyle(ReaderTheme.muted)
+                                }
                                 Button("用 AI 整理") { sleep.run(reader: model, automatic: false, withModel: true) }
                                     .buttonStyle(.borderless).font(.caption).disabled(memories.isEmpty)
                             }

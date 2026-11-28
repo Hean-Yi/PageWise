@@ -204,6 +204,19 @@ public actor VaultService {
         return try save(paper: paper, body: document)
     }
 
+    public func saveShelfMOC(shelf: Shelf, body: String) throws -> String {
+        let folder = try directory()
+        let access = folder.startAccessingSecurityScopedResource()
+        defer { if access { folder.stopAccessingSecurityScopedResource() } }
+        let filename = "\(Self.titleStem(shelf.name)) - MOC.md"
+        let file = folder.appendingPathComponent(filename)
+        guard (try? FileManager.default.destinationOfSymbolicLink(atPath: file.path)) == nil else {
+            throw ReaderError.message("MOC 文件已被替换为符号链接，未写入。")
+        }
+        try Data(body.utf8).write(to: file, options: .atomic)
+        return filename
+    }
+
     private static func initialDocument(for paper: Paper) -> String {
         let safeTitle = paper.title.replacingOccurrences(of: "\n", with: " ")
         let escapedTitle = safeTitle.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(

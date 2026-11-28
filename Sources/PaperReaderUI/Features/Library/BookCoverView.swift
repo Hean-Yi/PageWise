@@ -327,6 +327,7 @@ struct BookshelfItem: View {
             .submenu("移动到书架", icon: .library, items: shelfDestinations),
             .submenu("阅读状态", icon: .read, items: statuses),
             .action("编辑论文信息…", icon: .annotation) { editingMetadata = true },
+            .action("复制 BibTeX", icon: .citation) { model.copyBibTeX(for: paper) },
         ]
         if let moveEarlier { items.append(.action("向前移动") { moveEarlier() }) }
         if let moveLater { items.append(.action("向后移动") { moveLater() }) }

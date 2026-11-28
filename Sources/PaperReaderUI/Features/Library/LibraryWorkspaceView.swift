@@ -327,6 +327,23 @@ private struct ShelfWorkspaceContent: View {
                 self.selectedShelfID = nil
             }
         }
+        .background {
+            Button("粘贴论文链接查找", action: pasteLinkToSearch)
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+                .hidden().accessibilityHidden(true)
+        }
+    }
+
+    private func pasteLinkToSearch() {
+        guard let raw = ReaderClipboard.readString(),
+            let query = BibTeXFormatter.extractOnlineQuery(from: raw)
+        else {
+            model.status = "剪贴板未识别到 arXiv 链接或 DOI"
+            return
+        }
+        onlineSearch.open(shelfID: selection.shelfID)
+        onlineSearch.query = query
+        onlineSearch.search()
     }
 
     // The add tile occupies the first slot but is never a reorder destination.

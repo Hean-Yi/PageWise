@@ -71,6 +71,7 @@ public final class ReaderModel {
     /// Optional per-paper cutoff timestamp so the reader can start a fresh paper discussion
     /// thread without deleting persisted close-reading reports or historical chat records.
     public var paperDiscussionResetAt: [UUID: Date] = [:]
+    public var paperAssistantPinnedPaperIDs: [UUID] = []
     public var busyAI = false
     @ObservationIgnored var assistantTask: Task<Void, Never>?
     var closeReadingPaperID: UUID?

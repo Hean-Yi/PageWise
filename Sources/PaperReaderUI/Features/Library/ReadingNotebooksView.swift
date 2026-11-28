@@ -90,12 +90,26 @@ struct ReadingNotebooksView: View {
                 }
                 .padding(.bottom, 12)
                 if !model.state.shelves.isEmpty && (!rawNotebooks.isEmpty || !rawMarginGroups.isEmpty) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            shelfFilterPill(title: "全部书架", id: nil)
-                            ForEach(model.state.shelves) { shelf in
-                                shelfFilterPill(title: shelf.name, id: shelf.id)
+                    HStack(spacing: 10) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                shelfFilterPill(title: "全部书架", id: nil)
+                                ForEach(model.state.shelves) { shelf in
+                                    shelfFilterPill(title: shelf.name, id: shelf.id)
+                                }
                             }
+                        }
+                        if let shelfID = selectedShelfFilter {
+                            Button {
+                                Task { _ = await model.exportShelfToObsidian(shelfID: shelfID) }
+                            } label: {
+                                Label("导出书架 MOC", readerIcon: .export, size: 14)
+                                    .font(.caption.weight(.medium))
+                            }
+                            .readerIconButtonStyle(.borderless)
+                            .foregroundStyle(ReaderTheme.accent)
+                            .disabled(model.busyAI)
+                            .help("批量导出当前书架论文笔记并生成 Obsidian MOC 索引页")
                         }
                     }
                     .padding(.bottom, 12)
@@ -311,7 +325,7 @@ struct ReadingNotebooksView: View {
         }
         .readerIconButtonStyle(.borderless).foregroundStyle(ReaderTheme.muted)
         .accessibilityLabel("打开论文原文：\(notebook.title)")
-        ObsidianExportButton(model: model, paperID: notebook.id)
+        ObsidianExportButton(model: model, paperID: notebook.id, offersDiscussion: true)
     }
 
     private func marginGroupSection(_ group: PaperReadingNotebook.MarginNoteGroup) -> some View {
@@ -333,7 +347,7 @@ struct ReadingNotebooksView: View {
                 }
                 .font(.callout).readerIconButtonStyle(.borderless).foregroundStyle(ReaderTheme.muted)
                 .accessibilityLabel("打开论文原文：\(group.title)")
-                ObsidianExportButton(model: model, paperID: group.id).font(.callout)
+                ObsidianExportButton(model: model, paperID: group.id, offersDiscussion: true).font(.callout)
             }
             let showAll = expandedMarginPapers.contains(group.id)
             let visibleNotes = showAll ? group.notes : Array(group.notes.prefix(8))

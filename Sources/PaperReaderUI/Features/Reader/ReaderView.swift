@@ -5,8 +5,6 @@ struct ReaderView: View {
     @Bindable var model: ReaderModel
     let sidebarOpen: Bool
     var initialWidth: CGFloat = 900
-    var headerLeadingInset: CGFloat = 0
-    var headerTrailingInset: CGFloat = 0
     let explainSelection: () -> Void
     let openSettings: ((@MainActor () -> Void)?) -> Void
     @Environment(\.requestPaperDeletion) private var requestPaperDeletion
@@ -22,14 +20,11 @@ struct ReaderView: View {
 
     init(
         model: ReaderModel, sidebarOpen: Bool, initialWidth: CGFloat = 900,
-        headerLeadingInset: CGFloat = 0, headerTrailingInset: CGFloat = 0,
         explainSelection: @escaping () -> Void, openSettings: @escaping ((@MainActor () -> Void)?) -> Void
     ) {
         self.model = model
         self.sidebarOpen = sidebarOpen
         self.initialWidth = initialWidth
-        self.headerLeadingInset = headerLeadingInset
-        self.headerTrailingInset = headerTrailingInset
         self.explainSelection = explainSelection
         self.openSettings = openSettings
         _viewport = State(initialValue: ReaderViewportClass(width: initialWidth))
@@ -93,9 +88,6 @@ struct ReaderView: View {
             model.pdfBilingual.close()
             pageInput = "\(model.visiblePage + 1)"
         }
-        #if os(macOS)
-            .ignoresSafeArea(.container, edges: .top)
-        #endif
     }
 
     private var documentCanvas: some View {
@@ -198,12 +190,9 @@ struct ReaderView: View {
         }
         .readerGlassGroup()
         .buttonStyle(.borderless)
-        .padding(.leading, (compact ? 12 : 22) + headerLeadingInset)
-        .padding(.trailing, (compact ? 12 : 22) + headerTrailingInset)
-        .frame(height: 52)
+        .padding(.horizontal, compact ? 12 : 22)
+        .frame(height: 56)
         .background(ReaderTheme.canvas)
-        .animation(ReaderMotion.sidebar(reduceMotion), value: headerLeadingInset)
-        .animation(ReaderMotion.sidebar(reduceMotion), value: headerTrailingInset)
     }
 
     private func setBilingualReading(_ bilingual: Bool) {
@@ -228,6 +217,8 @@ struct ReaderView: View {
                 model.setReadingStatus(choice, for: paper.id)
             }
         }
+        items.append(.divider)
+        items.append(.action("复制 BibTeX", icon: .citation) { model.copyBibTeX(for: paper) })
         if let requestPaperDeletion {
             items.append(.divider)
             items.append(

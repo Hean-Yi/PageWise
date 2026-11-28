@@ -450,7 +450,7 @@ public enum CloseReadingEngine {
         return Array(missing.union(requested.labels.subtracting(cited.labels)).sorted().prefix(24))
     }
 
-    static func numbersAreGrounded(_ text: String, in evidence: String) -> Bool {
+    public static func numbersAreGrounded(_ text: String, in evidence: String) -> Bool {
         let requested = separatingObjectLabels(numericProse(text))
         let cited = separatingObjectLabels(evidence)
         guard requested.labels.isSubset(of: cited.labels) else { return false }

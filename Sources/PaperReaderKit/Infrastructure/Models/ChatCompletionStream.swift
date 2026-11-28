@@ -42,6 +42,7 @@ actor ChatCompletionStreamDecoder {
     private var received = 0
     private var calls: [Int: AgentToolCall] = [:]
     private var reasoning = ""
+    private var reasoningSignature = ""
     private var inlineThinkState: InlineThinkState = .outsideThink
     private var finishReason: String?
     private(set) var lastUsage: StreamUsage?
@@ -272,6 +273,9 @@ actor ChatCompletionStreamDecoder {
                 try await onReasoningDelta?(value)
                 try await emitReasoning(force: false)
             }
+            if let sig = choice.delta?.reasoningSignature ?? choice.delta?.signature, !sig.isEmpty {
+                reasoningSignature += sig
+            }
             for part in choice.delta?.toolCalls ?? [] {
                 guard let maxToolCalls, !stopped, part.index >= 0 else {
                     throw ReaderError.message("流式工具调用无效，未执行。")
@@ -361,7 +365,8 @@ actor ChatCompletionStreamDecoder {
             AgentMessage(
                 role: "assistant", content: text.isEmpty ? nil : text,
                 toolCalls: calls.isEmpty ? nil : calls.keys.sorted().compactMap { calls[$0] },
-                reasoningContent: reasoning.isEmpty ? nil : reasoning), finishReason
+                reasoningContent: reasoning.isEmpty ? nil : reasoning,
+                reasoningSignature: reasoningSignature.isEmpty ? nil : reasoningSignature), finishReason
         )
     }
 
@@ -415,10 +420,13 @@ actor ChatCompletionStreamDecoder {
                 }
                 let content: String?
                 let reasoningContent: String?
+                let reasoningSignature: String?
+                let signature: String?
                 let toolCalls: [Tool]?
                 enum CodingKeys: String, CodingKey {
-                    case content
+                    case content, signature
                     case reasoningContent = "reasoning_content"
+                    case reasoningSignature = "reasoning_signature"
                     case toolCalls = "tool_calls"
                 }
             }

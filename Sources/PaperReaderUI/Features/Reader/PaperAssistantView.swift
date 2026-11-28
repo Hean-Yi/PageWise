@@ -226,7 +226,11 @@ struct PaperAssistantView: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let otherPapers = model.state.papers.filter { $0.id != model.selectedPaperID }
+        return VStack(alignment: .leading, spacing: 12) {
+            PinnedPaperChips(
+                pinnedIDs: model.paperAssistantPinnedPaperIDs, papers: model.state.papers,
+                onRemove: { model.togglePaperAssistantPinnedPaper($0) })
             if !model.assistantSelectionText.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
                     Rectangle().fill(ReaderTheme.accent).frame(width: 2)
@@ -254,6 +258,10 @@ struct PaperAssistantView: View {
                     .help("新对话").accessibilityLabel("新对话")
                     .disabled(model.busyAI)
                 }
+                PaperMentionPickerButton(
+                    papers: otherPapers, pinnedIDs: model.paperAssistantPinnedPaperIDs, maxSelection: 4,
+                    isDisabled: model.busyAI, onToggle: { model.togglePaperAssistantPinnedPaper($0) },
+                    onClear: { model.clearPaperAssistantPinnedPapers() })
                 Button(action: relatedPapers) {
                     Label("相关论文", systemImage: "point.3.connected.trianglepath.dotted").labelStyle(
                         ReaderSymbolLabelStyle())
