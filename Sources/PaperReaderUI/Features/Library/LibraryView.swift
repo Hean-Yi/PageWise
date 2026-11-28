@@ -480,6 +480,11 @@ public struct LibraryView: View {
                     navigationSidebarToggleButton
                 #endif
             }
+            #if os(macOS)
+                ToolbarItem(placement: .automatic) {
+                    Spacer()
+                }
+            #endif
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     withAnimation(ReaderMotion.sidebar(reduceMotion)) {
