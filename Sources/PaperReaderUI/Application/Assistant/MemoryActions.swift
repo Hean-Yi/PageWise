@@ -72,42 +72,51 @@ struct MemoryRecordMutation {
 }
 
 extension ReaderModel {
+    private static let memoryRevisionDirectiveRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)(?:更正|改正|纠正|修正|修改|更新|改成|改为|替换).{0,18}(?:记忆|记录|关注点|研究方向|研究问题|这条|那条|刚才记)|(?:记忆|记录|关注点|研究方向|研究问题|这条|那条|刚才记).{0,18}(?:更正|改正|纠正|修正|修改|更新|改成|改为|替换)|请把.{1,30}(?:改成|改为|更新成|更新为|修正为|修正成)|\b(?:correct|revise|update|change|replace)\b.{0,24}\b(?:memory|memories|record|focus|direction|preference)\b"#
+    )
+    private static let memoryForgetDirectiveRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)(?:忘掉|忘记|删除|移除|撤回).{0,24}(?:记忆|记录|关注点|研究方向|研究问题|这条|那条|关于|旧)|(?:记忆|记录|关注点|研究方向|研究问题|这条|那条).{0,18}(?:忘掉|忘记|删除|移除|撤回|不用再追|不再追|停止追|不用再记|不再记)|(?:不用再|无需再|不再|停止|取消)(?:追查|追踪|跟踪|关注|记录|记住)|\b(?:forget|erase)\b.{0,24}\b(?:memory|memories|record|that|it|this|old|my)\b|\b(?:remove|delete)\b.{0,24}\b(?:memory|memories|record|preference)\b|\b(?:stop tracking|no longer track|drop\s+(?:this|that|the|my)\s+(?:memory|record|topic))\b"#
+    )
+    private static let naturalRevisionIntentRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)更正|改正|纠正|修正|改变主意|改主意|其实我现在更在意|我现在更在意|放后面|现在只看|现在只关注|改关注|重心放到|转向.{0,12}(?:研究|关注|比较)|改成|改为|说错了|记错了|前提不对|其实(?:是|应该)|换个方向|不再看|\bchanged my mind\b|\bnow focus(?:ing)? on\b|\bno longer (?:track|focus|study|care)\b|\bstop tracking\b|\bactually.{0,24}(?:wrong|instead|focus)\b|\bswitch(?:ed|ing)?\s+(?:my\s+)?focus\b"#
+    )
+    private static let naturalForgetIntentRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)忘掉|忘记|\bforget\b|\bstop tracking\b|\bno longer track\b|(?:不用再|无需再|不再)(?:追查|追踪|关注)"#
+    )
+
     /// Strict directive gate required to touch a `userEdited == true` memory. Common ML/academic
     /// vocabulary ("不是…而是", "修改", "调整", "更新", "update", "change", "instead") never
     /// unlocks reader-edited memories unless the reader explicitly targets a memory or tracking item.
     static func hasExplicitMemoryRevisionDirective(_ question: String) -> Bool {
-        question.range(
-            of:
-                #"(?i)(?:更正|改正|纠正|修正|修改|更新|改成|改为|替换).{0,18}(?:记忆|记录|关注点|研究方向|研究问题|这条|那条|刚才记)|(?:记忆|记录|关注点|研究方向|研究问题|这条|那条|刚才记).{0,18}(?:更正|改正|纠正|修正|修改|更新|改成|改为|替换)|请把.{1,30}(?:改成|改为|更新成|更新为|修正为|修正成)|\b(?:correct|revise|update|change|replace)\b.{0,24}\b(?:memory|memories|record|focus|direction|preference)\b"#,
-            options: .regularExpression) != nil
+        memoryRevisionDirectiveRegex.firstMatch(
+            in: question, range: NSRange(question.startIndex..., in: question)) != nil
     }
 
     /// Strict directive gate required to delete a `userEdited == true` memory. Uses explicit word
     /// boundaries so terms like "dropout" or "early stopping" never match "drop" or "stop".
     static func hasExplicitMemoryForgetDirective(_ question: String) -> Bool {
-        question.range(
-            of:
-                #"(?i)(?:忘掉|忘记|删除|移除|撤回).{0,24}(?:记忆|记录|关注点|研究方向|研究问题|这条|那条|关于|旧)|(?:记忆|记录|关注点|研究方向|研究问题|这条|那条).{0,18}(?:忘掉|忘记|删除|移除|撤回|不用再追|不再追|停止追|不用再记|不再记)|(?:不用再|无需再|不再|停止|取消)(?:追查|追踪|跟踪|关注|记录|记住)|\b(?:forget|erase)\b.{0,24}\b(?:memory|memories|record|that|it|this|old|my)\b|\b(?:remove|delete)\b.{0,24}\b(?:memory|memories|record|preference)\b|\b(?:stop tracking|no longer track|drop\s+(?:this|that|the|my)\s+(?:memory|record|topic))\b"#,
-            options: .regularExpression) != nil
+        memoryForgetDirectiveRegex.firstMatch(
+            in: question, range: NSRange(question.startIndex..., in: question)) != nil
     }
 
     /// Broader natural shift signal permitted ONLY for revising automatic (`userEdited == false`)
     /// memories; never unlocks reader-edited records.
     static func hasExplicitRevisionIntent(_ question: String) -> Bool {
         hasExplicitMemoryRevisionDirective(question)
-            || question.range(
-                of:
-                    #"(?i)更正|改正|纠正|修正|改变主意|改主意|其实我现在更在意|我现在更在意|放后面|现在只看|现在只关注|改关注|重心放到|转向.{0,12}(?:研究|关注|比较)|改成|改为|说错了|记错了|前提不对|其实(?:是|应该)|换个方向|不再看|\bchanged my mind\b|\bnow focus(?:ing)? on\b|\bno longer (?:track|focus|study|care)\b|\bstop tracking\b|\bactually.{0,24}(?:wrong|instead|focus)\b|\bswitch(?:ed|ing)?\s+(?:my\s+)?focus\b"#,
-                options: .regularExpression) != nil
+            || naturalRevisionIntentRegex.firstMatch(
+                in: question, range: NSRange(question.startIndex..., in: question)) != nil
     }
 
     /// Natural forget signal for automatic memories, still guarded by word boundaries.
     static func hasExplicitForgetIntent(_ question: String) -> Bool {
         hasExplicitMemoryForgetDirective(question)
-            || question.range(
-                of:
-                    #"(?i)忘掉|忘记|\bforget\b|\bstop tracking\b|\bno longer track\b|(?:不用再|无需再|不再)(?:追查|追踪|关注)"#,
-                options: .regularExpression) != nil
+            || naturalForgetIntentRegex.firstMatch(
+                in: question, range: NSRange(question.startIndex..., in: question)) != nil
     }
 
     /// Shared validator for both LibraryAgent and Paper Assistant declarative `revise_memory`.
@@ -275,17 +284,28 @@ extension ReaderModel {
 }
 
 extension ReaderModel {
+    private static let memoryCommandRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)^\s*(?:请|帮我|麻烦你?)?\s*(?:忘掉|忘记|删除|移除|撤回|forget|remove|delete)\s*(?:一下|我的|这条|这个|关于)?\s*(.{2,80}?)\s*(?:这条)?(?:记忆|记录)?\s*[。.!！]?\s*$"#
+    )
+    private static let reviseCommandRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)^\s*(?:请|帮我|麻烦你?)?\s*(?:更正|改正|修改|改成|改为|correct|change|update)\s*(?:一下|我的|这条|这个|关于)?\s*(.{2,80}?)\s*(?:为|成|to)\s*(.{2,240})\s*[。.!！]?\s*$"#
+    )
+    private static let moveRevisionCommandRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)^\s*(?:请|帮我|麻烦你?)?\s*(?:把|将)\s*(?:我的|这条|这个|关于)?\s*(.{2,80}?)\s*(?:更正|改正|修改|改成|改为)\s*(?:为|成|to)?\s*(.{2,240})\s*[。.!！]?\s*$"#
+    )
+    private static let rememberCommandRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)^\s*(?:请|帮我|麻烦你?)?\s*(?:记住|记下|记录|remember|save)\s*(?:一下|这个|这条)?\s*[：:，,\s]*(.{6,240})\s*[。.!！]?\s*$"#
+    )
+
     /// Explicit, unambiguous memory maintenance is local. The model is only used when the reader's
     /// wording or the target is ambiguous; this removes a full model round from common commands.
     func respondToMemoryCommand(_ question: String) -> String? {
-        let memoryPattern =
-            #"(?i)^\s*(?:请|帮我|麻烦你?)?\s*(?:忘掉|忘记|删除|移除|撤回|forget|remove|delete)\s*(?:一下|我的|这条|这个|关于)?\s*(.{2,80}?)\s*(?:这条)?(?:记忆|记录)?\s*[。.!！]?\s*$"#
-        let revisePattern =
-            #"(?i)^\s*(?:请|帮我|麻烦你?)?\s*(?:更正|改正|修改|改成|改为|correct|change|update)\s*(?:一下|我的|这条|这个|关于)?\s*(.{2,80}?)\s*(?:为|成|to)\s*(.{2,240})\s*[。.!！]?\s*$"#
-        let moveRevisionPattern =
-            #"(?i)^\s*(?:请|帮我|麻烦你?)?\s*(?:把|将)\s*(?:我的|这条|这个|关于)?\s*(.{2,80}?)\s*(?:更正|改正|修改|改成|改为)\s*(?:为|成|to)?\s*(.{2,240})\s*[。.!！]?\s*$"#
-        func capture(_ pattern: String) -> [String]? {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
+        func capture(_ regex: NSRegularExpression) -> [String]? {
+            guard
                 let match = regex.firstMatch(in: question, range: NSRange(question.startIndex..., in: question))
             else { return nil }
             return (1..<match.numberOfRanges).compactMap { index in
@@ -308,7 +328,7 @@ extension ReaderModel {
             guard let best = scored.first, scored.filter({ $0.1 == best.1 }).count == 1 else { return nil }
             return best.0
         }
-        if let groups = capture(memoryPattern), let target = groups.first, let memory = match(target),
+        if let groups = capture(Self.memoryCommandRegex), let target = groups.first, let memory = match(target),
             let index = state.memories.firstIndex(where: { $0.id == memory.id })
         {
             let previous = state.memories[index]
@@ -368,10 +388,10 @@ extension ReaderModel {
             }
             return "已更正这条研究记忆。"
         }
-        if let groups = capture(moveRevisionPattern), groups.count == 2, let memory = match(groups[0]) {
+        if let groups = capture(Self.moveRevisionCommandRegex), groups.count == 2, let memory = match(groups[0]) {
             return applyLocalRevision(memory: memory, to: replacement(groups[1]))
         }
-        if let groups = capture(revisePattern), groups.count == 2, let memory = match(groups[0]) {
+        if let groups = capture(Self.reviseCommandRegex), groups.count == 2, let memory = match(groups[0]) {
             return applyLocalRevision(memory: memory, to: replacement(groups[1]))
         }
         return nil
@@ -384,10 +404,9 @@ extension ReaderModel {
     /// normal tool path.
     func respondToRememberCommand(_ question: String, turnID: UUID? = nil) -> String? {
         guard !question.contains("?"), !question.contains("？") else { return nil }
-        let pattern =
-            #"(?i)^\s*(?:请|帮我|麻烦你?)?\s*(?:记住|记下|记录|remember|save)\s*(?:一下|这个|这条)?\s*[：:，,\s]*(.{6,240})\s*[。.!！]?\s*$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-            let match = regex.firstMatch(in: question, range: NSRange(question.startIndex..., in: question)),
+        guard
+            let match = Self.rememberCommandRegex.firstMatch(
+                in: question, range: NSRange(question.startIndex..., in: question)),
             let range = Range(match.range(at: 1), in: question)
         else { return nil }
         let statement = String(question[range]).trimmingCharacters(in: .whitespacesAndNewlines)

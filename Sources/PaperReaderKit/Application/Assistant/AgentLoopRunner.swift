@@ -173,25 +173,39 @@ public enum AgentLoopRunner {
             else {
                 throw ReaderError.message("模型响应格式或长度无效。")
             }
-            let calls = response.toolCalls ?? []
+            var responseMessage = response
+            var calls = responseMessage.toolCalls ?? []
             if calls.isEmpty {
-                try await onAssistantResponse(response, false)
+                try await onAssistantResponse(responseMessage, false)
                 // The completed turn keeps the exact request bytes (including personal context and
                 // the budget stamps) so the next turn can reuse the full server-side prefix cache.
-                try await onFinalAnswer(response, system, currentWithNotes, prior)
+                try await onFinalAnswer(responseMessage, system, currentWithNotes, prior)
                 return
             }
             remainingRounds -= 1
             remainingCalls -= calls.count
-            for call in calls {
+            var batchIDs = Set<String>()
+            for index in calls.indices {
+                let call = calls[index]
                 guard call.type == "function", !call.id.isEmpty, call.id.utf8.count <= 128,
-                    callIDs.insert(call.id).inserted
+                    batchIDs.insert(call.id).inserted
                 else {
                     throw ReaderError.message("工具调用标识重复或格式无效。")
                 }
+                if !callIDs.insert(call.id).inserted {
+                    var salt = 2
+                    let base = String(call.id.prefix(112))
+                    var candidate = "\(base)__r\(salt)"
+                    while !callIDs.insert(candidate).inserted {
+                        salt += 1
+                        candidate = "\(base)__r\(salt)"
+                    }
+                    calls[index].id = candidate
+                }
             }
-            try await onAssistantResponse(response, true)
-            current.append(response)
+            responseMessage.toolCalls = calls
+            try await onAssistantResponse(responseMessage, true)
+            current.append(responseMessage)
             let signatures = calls.map(Self.canonicalSignature)
             let roundSignature = signatures.joined(separator: ";;")
             let pingPongDetected =

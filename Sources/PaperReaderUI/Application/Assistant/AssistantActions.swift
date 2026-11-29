@@ -538,11 +538,19 @@ extension ReaderModel {
         }
     }
 
+    private static let citationRegex = try! NSRegularExpression(pattern: #"\[(S\d+)\]"#)
+    private static let sentenceRegex = try! NSRegularExpression(pattern: #"[^。！？!?\n]+[。！？!?\n]*"#)
+    private static let locatorRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)第\s*\d+\s*[页章节步组条篇轮次段]|\b(?:page|p\.?|section|sec\.?|step|round)\s*\d+\b|\[(?:前轮)?S\d+\]|\[未验证引用\]"#
+    )
+    private static let hasDigitRegex = try! NSRegularExpression(pattern: #"\d"#)
+
     /// Sanitizes fabricated `[S#]` markers and verifies that numeric claims attached to valid
     /// citations appear in the cited evidence passages (inspired by claim-to-source grounding).
     static func sanitizeAssistantAnswer(_ answer: String, evidence: [Evidence]) -> String {
         let byID = Dictionary(uniqueKeysWithValues: evidence.map { ($0.id, $0) })
-        guard let citationRegex = try? NSRegularExpression(pattern: #"\[(S\d+)\]"#) else { return answer }
+        let citationRegex = Self.citationRegex
         var sanitized = answer
         for match in citationRegex.matches(in: answer, range: NSRange(answer.startIndex..., in: answer)).reversed() {
             if let range = Range(match.range(at: 1), in: answer), byID[String(answer[range])] == nil,
@@ -551,16 +559,12 @@ extension ReaderModel {
                 sanitized.replaceSubrange(full, with: "[未验证引用]")
             }
         }
-        guard !byID.isEmpty,
-            let sentenceRegex = try? NSRegularExpression(pattern: #"[^。！？!?\n]+[。！？!?\n]*"#),
-            let locatorRegex = try? NSRegularExpression(
-                pattern:
-                    #"(?i)第\s*\d+\s*[页章节步组条篇轮次段]|\b(?:page|p\.?|section|sec\.?|step|round)\s*\d+\b|\[(?:前轮)?S\d+\]|\[未验证引用\]"#
-            ),
-            let hasDigitRegex = try? NSRegularExpression(pattern: #"\d"#)
-        else {
+        guard !byID.isEmpty else {
             return sanitized
         }
+        let sentenceRegex = Self.sentenceRegex
+        let locatorRegex = Self.locatorRegex
+        let hasDigitRegex = Self.hasDigitRegex
         let matches = sentenceRegex.matches(in: sanitized, range: NSRange(sanitized.startIndex..., in: sanitized))
         var result = sanitized
         for sentenceMatch in matches.reversed() {

@@ -23,19 +23,40 @@ public enum AgentContextCompactor {
         var personalIncluded = !personalContext.isEmpty
         // Tool schemas travel with every request and count against the provider's context window.
         let budget = max(1, maxContextBytes - max(0, reservedBytes))
+        let encoder = JSONEncoder()
 
-        func sizedCurrent() -> [AgentMessage] {
-            guard personalIncluded else { return current }
-            return applyingPersonalContext(personalContext, to: current)
+        func encodedBytes(_ message: AgentMessage) throws -> Int {
+            try encoder.encode(message).count
         }
 
-        func byteCount() throws -> Int {
-            var messages = [system] + prior.flatMap { $0 } + sizedCurrent()
-            if let trailing { messages.append(trailing) }
-            return try JSONEncoder().encode(messages).count
+        let systemBytes = try encodedBytes(system)
+        let trailingBytes = try trailing.map(encodedBytes) ?? 0
+        var priorBytes: [[Int]] = try prior.map { try $0.map(encodedBytes) }
+        var priorTurnTotals: [Int] = priorBytes.map { $0.reduce(0, +) }
+        var priorTotalBytes = priorTurnTotals.reduce(0, +)
+        var priorMessageCount = prior.reduce(0) { $0 + $1.count }
+
+        var currentBytes: [Int] = try current.map(encodedBytes)
+        var currentTotalBytes = currentBytes.reduce(0, +)
+
+        let personalTargetIndex = current.lastIndex(where: { $0.role == "user" })
+        let personalDeltaBytes: Int
+        if personalIncluded, let idx = personalTargetIndex {
+            var decorated = current[idx]
+            decorated.content = personalContext + "\n本轮问题：\n" + (decorated.content ?? "")
+            personalDeltaBytes = try encodedBytes(decorated) - currentBytes[idx]
+        } else {
+            personalDeltaBytes = 0
         }
 
-        if try byteCount() <= budget {
+        func byteCount() -> Int {
+            let messageCount = 1 + priorMessageCount + current.count + (trailing == nil ? 0 : 1)
+            let arrayOverhead = 2 + max(0, messageCount - 1)
+            let personalExtra = personalIncluded ? personalDeltaBytes : 0
+            return arrayOverhead + systemBytes + priorTotalBytes + currentTotalBytes + personalExtra + trailingBytes
+        }
+
+        if byteCount() <= budget {
             return Fitted(
                 prior: prior, current: current, finalReason: nil, compacted: false,
                 includedPersonalContext: personalIncluded)
@@ -45,11 +66,18 @@ public enum AgentContextCompactor {
         for turnIndex in prior.indices {
             var changed = false
             for messageIndex in prior[turnIndex].indices {
-                changed = compact(&prior[turnIndex][messageIndex]) || changed
+                if compact(&prior[turnIndex][messageIndex]) {
+                    let nextBytes = try encodedBytes(prior[turnIndex][messageIndex])
+                    let delta = nextBytes - priorBytes[turnIndex][messageIndex]
+                    priorBytes[turnIndex][messageIndex] = nextBytes
+                    priorTurnTotals[turnIndex] += delta
+                    priorTotalBytes += delta
+                    changed = true
+                }
             }
             if changed {
                 compacted = true
-                if try byteCount() <= budget {
+                if byteCount() <= budget {
                     return Fitted(
                         prior: prior, current: current, finalReason: nil, compacted: true,
                         includedPersonalContext: personalIncluded)
@@ -61,8 +89,12 @@ public enum AgentContextCompactor {
         let lastGroup = current.lastIndex(where: { $0.toolCalls?.isEmpty == false })
         for messageIndex in current.indices where lastGroup.map({ messageIndex < $0 }) ?? true {
             if compact(&current[messageIndex]) {
+                let nextBytes = try encodedBytes(current[messageIndex])
+                let delta = nextBytes - currentBytes[messageIndex]
+                currentBytes[messageIndex] = nextBytes
+                currentTotalBytes += delta
                 compacted = true
-                if try byteCount() <= budget {
+                if byteCount() <= budget {
                     return Fitted(
                         prior: prior, current: current, finalReason: nil, compacted: true,
                         includedPersonalContext: personalIncluded)
@@ -71,10 +103,14 @@ public enum AgentContextCompactor {
         }
 
         // Phase 3: Drop oldest `prior` turns one by one. Personal context survives history.
-        while !prior.isEmpty, try byteCount() > budget {
+        while !prior.isEmpty, byteCount() > budget {
+            priorMessageCount -= prior[0].count
+            priorTotalBytes -= priorTurnTotals[0]
             prior.removeFirst()
+            priorBytes.removeFirst()
+            priorTurnTotals.removeFirst()
         }
-        if try byteCount() <= budget {
+        if byteCount() <= budget {
             return Fitted(
                 prior: prior, current: current, finalReason: nil, compacted: compacted,
                 includedPersonalContext: personalIncluded)
@@ -84,7 +120,7 @@ public enum AgentContextCompactor {
         // context. The caller can then still answer from the current evidence.
         if personalIncluded {
             personalIncluded = false
-            if try byteCount() <= budget {
+            if byteCount() <= budget {
                 return Fitted(
                     prior: prior, current: current, finalReason: nil, compacted: compacted,
                     includedPersonalContext: false)

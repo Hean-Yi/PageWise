@@ -72,7 +72,7 @@ private func searchTurn(_ payload: String) -> [AgentMessage] {
             AgentMessage(role: "assistant", content: String(repeating: "history \(index) ", count: 80)),
         ]
     }
-    var current = [AgentMessage(role: "user", content: "current question")]
+    let current = [AgentMessage(role: "user", content: "current question")]
     let personal = "读者偏好：先用结论，再给证据。"
     let trailing = AgentMessage(role: "user", content: "（系统状态）剩余 2 轮")
     func encoded(prior: [[AgentMessage]], includePersonal: Bool) throws -> Int {

@@ -320,30 +320,34 @@ final class NoteReviewSession {
             .map { $0 }
     }
 
+    private static let explicitContradictionRegex = try! NSRegularExpression(
+        pattern: #"(?i)相反|矛盾|笔误|更正|推翻|未能复现|不成立|contradicts?|fails? to reproduce|refutes?|erratum"#)
+    private static let metaGapsRegex = try! NSRegularExpression(
+        pattern:
+            #"(?i)(?:未|没有|不)(?:提供|讨论|报告|说明|测试|调优|调参|给出|开源|包含)[^。.!！；;\n]{0,24}|(?:did not|do not|does not|never|without)\s+(?:report|discuss|provide|tune|test|include|release|mention)[^.!?;,\n]{0,36}"#
+    )
+    private static let negationRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:not|no|never|without)\b|不|没有|未|并非|无法"#)
+
     static func relationKind(_ lhs: String, _ rhs: String) -> NoteRelation.Kind {
         // Numbers alone do not establish a conflict, and incidental meta-negations (e.g.
         // "we did not tune batch size", "未提供源码") do not contradict an empirical claim.
         // Require explicit contradiction/correction markers or opposite polarity over shared
         // substantive terms after stripping non-contradictory gap statements.
-        let explicitContradiction =
-            #"(?i)相反|矛盾|笔误|更正|推翻|未能复现|不成立|contradicts?|fails? to reproduce|refutes?|erratum"#
-        if lhs.range(of: explicitContradiction, options: .regularExpression) != nil
-            || rhs.range(of: explicitContradiction, options: .regularExpression) != nil
+        if explicitContradictionRegex.firstMatch(in: lhs, range: NSRange(lhs.startIndex..., in: lhs)) != nil
+            || explicitContradictionRegex.firstMatch(in: rhs, range: NSRange(rhs.startIndex..., in: rhs)) != nil
         {
             return .conflict
         }
-        let stripMetaGaps = { (text: String) -> String in
-            text.replacingOccurrences(
-                of:
-                    #"(?i)(?:未|没有|不)(?:提供|讨论|报告|说明|测试|调优|调参|给出|开源|包含)[^。.!！；;\n]{0,24}|(?:did not|do not|does not|never|without)\s+(?:report|discuss|provide|tune|test|include|release|mention)[^.!?;,\n]{0,36}"#,
-                with: " ", options: .regularExpression)
-        }
-        let cleanLHS = stripMetaGaps(lhs)
-        let cleanRHS = stripMetaGaps(rhs)
-        let negated = { (text: String) -> Bool in
-            text.range(of: #"(?i)\b(?:not|no|never|without)\b|不|没有|未|并非|无法"#, options: .regularExpression) != nil
-        }
-        guard negated(cleanLHS) != negated(cleanRHS) else { return .similar }
+        let cleanLHS = metaGapsRegex.stringByReplacingMatches(
+            in: lhs, range: NSRange(lhs.startIndex..., in: lhs), withTemplate: " ")
+        let cleanRHS = metaGapsRegex.stringByReplacingMatches(
+            in: rhs, range: NSRange(rhs.startIndex..., in: rhs), withTemplate: " ")
+        let negatedLHS =
+            negationRegex.firstMatch(in: cleanLHS, range: NSRange(cleanLHS.startIndex..., in: cleanLHS)) != nil
+        let negatedRHS =
+            negationRegex.firstMatch(in: cleanRHS, range: NSRange(cleanRHS.startIndex..., in: cleanRHS)) != nil
+        guard negatedLHS != negatedRHS else { return .similar }
         let shared = Retriever.expandedTokens(cleanLHS).intersection(Retriever.expandedTokens(cleanRHS))
             .filter { $0.count >= 2 }
         return shared.count >= 2 ? .conflict : .similar

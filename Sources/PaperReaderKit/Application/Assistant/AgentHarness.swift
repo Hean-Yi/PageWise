@@ -98,6 +98,8 @@ public struct AgentProfile: Sendable {
 }
 
 /// Shared concurrent/sequential batch dispatcher used by all Agent profiles.
+/// Runs read-only calls concurrently even in mixed batches, then runs write calls sequentially,
+/// always preserving the original call order in the returned outcomes.
 @MainActor
 public enum AgentBatchDispatcher {
     public static func dispatch<Outcome: Sendable>(
@@ -105,24 +107,41 @@ public enum AgentBatchDispatcher {
         canRunConcurrently: Bool,
         run: @escaping @MainActor @Sendable (_ index: Int, _ call: AgentToolCall) async throws -> Outcome
     ) async throws -> [Outcome] {
-        if canRunConcurrently && AgentToolConcurrency.canRunConcurrently(calls) {
-            let tasks = calls.enumerated().map { index, call in
-                Task { @MainActor in
-                    try await run(index, call)
-                }
+        guard calls.count > 1 else {
+            guard let first = calls.first else { return [] }
+            try Task.checkCancellation()
+            return [try await run(0, first)]
+        }
+        let readOnlyIndices = calls.indices.filter {
+            AgentToolConcurrency.readOnlyTools.contains(calls[$0].function.name)
+        }
+        if canRunConcurrently && readOnlyIndices.count > 1 {
+            let serialIndices = calls.indices.filter {
+                !AgentToolConcurrency.readOnlyTools.contains(calls[$0].function.name)
             }
-            let results = try await withTaskCancellationHandler {
-                var ordered: [Outcome] = []
-                ordered.reserveCapacity(tasks.count)
-                for task in tasks {
-                    ordered.append(try await task.value)
+            var ordered = [Outcome?](repeating: nil, count: calls.count)
+            let tasks = readOnlyIndices.map { index in
+                let call = calls[index]
+                return (
+                    index,
+                    Task { @MainActor in
+                        try await run(index, call)
+                    }
+                )
+            }
+            try await withTaskCancellationHandler {
+                for (index, task) in tasks {
+                    ordered[index] = try await task.value
                 }
-                return ordered
             } onCancel: {
-                for task in tasks { task.cancel() }
+                for (_, task) in tasks { task.cancel() }
+            }
+            for index in serialIndices {
+                try Task.checkCancellation()
+                ordered[index] = try await run(index, calls[index])
             }
             try Task.checkCancellation()
-            return results
+            return ordered.compactMap { $0 }
         }
         var sequential: [Outcome] = []
         sequential.reserveCapacity(calls.count)

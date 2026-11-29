@@ -150,24 +150,37 @@ public struct AgentClient: AgentCompleting {
         guard let decoded = try? JSONDecoder().decode(Response.self, from: data), decoded.choices.count == 1,
             let choice = decoded.choices.first, choice.message.role == "assistant", choice.message.toolCallID == nil
         else { throw ReaderError.message("模型工具响应格式不兼容，请检查模型是否支持工具调用。") }
-        let message = choice.message
+        var message = choice.message
         switch choice.finishReason {
         case "stop":
             guard message.toolCalls?.isEmpty != false,
                 let text = message.content?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
             else { throw ReaderError.message("模型未返回完整回答，结果未保存。") }
         case "tool_calls":
-            guard let calls = message.toolCalls, !calls.isEmpty else { throw ReaderError.message("模型工具调用为空。") }
+            guard var calls = message.toolCalls, !calls.isEmpty else { throw ReaderError.message("模型工具调用为空。") }
             guard calls.count <= limits.maxToolCalls else { throw AgentToolBudgetError.batchExceedsRemainingCalls }
             let priorIDs = Set(messages.flatMap { $0.toolCalls ?? [] }.map(\.id))
-            var ids = priorIDs
-            for call in calls {
+            var batchIDs = Set<String>()
+            var allIDs = priorIDs
+            for index in calls.indices {
+                let call = calls[index]
                 guard call.type == "function", !call.id.isEmpty, call.id.utf8.count <= 128,
-                    !call.id.contains(where: \.isWhitespace), ids.insert(call.id).inserted,
+                    !call.id.contains(where: \.isWhitespace), batchIDs.insert(call.id).inserted,
                     !call.function.name.isEmpty, call.function.name.utf8.count <= 128,
                     call.function.arguments.utf8.count <= limits.maxArgumentBytes
                 else { throw ReaderError.message("模型工具调用标识、类型或参数长度无效。") }
+                if !allIDs.insert(call.id).inserted {
+                    var salt = 2
+                    let base = String(call.id.prefix(112))
+                    var candidate = "\(base)__r\(salt)"
+                    while !allIDs.insert(candidate).inserted {
+                        salt += 1
+                        candidate = "\(base)__r\(salt)"
+                    }
+                    calls[index].id = candidate
+                }
             }
+            message.toolCalls = calls
         case "length": throw Self.incompleteReply(.outputLimit)
         case "content_filter": throw Self.incompleteReply(.contentFilter)
         default: throw Self.incompleteReply(.unexpectedFinish)
