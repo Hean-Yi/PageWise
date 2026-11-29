@@ -472,12 +472,12 @@ public final class LibraryAgent {
         var versions = ChatSourceVersions()
         for preference in preferences { versions.include(preference) }
         updateTurn(turnID) { $0.suppliedPreferences = ChatSourceVersions() }
-        var personalContext = reader.preferencePrompt(preferences)
+        let shelfID = paperID.flatMap { reader.state.paperShelfIDs[$0.uuidString] } ?? reader.activeShelfID
+        var effectiveMemory: EffectiveResearchMemory?
         if useMemory, organization.isEmpty,
             reader.state.memories.contains(where: { !$0.deleted && !$0.isResponsePreference }),
             !ResearchQuestionProposal.isOperational(ownQuestion)
         {
-            let shelfID = paperID.flatMap { reader.state.paperShelfIDs[$0.uuidString] } ?? reader.activeShelfID
             let found = try await reader.researchMemory.relevant(
                 to: ownQuestion, paperID: paperID, shelfID: shelfID, state: reader.state,
                 excluding: reader.pendingImportIDs,
@@ -487,19 +487,12 @@ public final class LibraryAgent {
                 question: ownQuestion, paperID: paperID, recalled: found)
             if !effective.sources.isEmpty { versions.sleepRevision = reader.memorySleep.edition.revision }
             for source in effective.sources { versions.include(source) }
-            if !effective.text.isEmpty { personalContext += "\n个人研究背景（仅供参考）：\n" + effective.text }
-            let memoryIDs = effective.sources.prefix(5).map {
-                "\($0.id.uuidString) (revision=\($0.revisionFingerprint))"
-            }
-            if !memoryIDs.isEmpty {
-                personalContext +=
-                    "\n可用研究记忆 ID（可直接用于 revise_memory/forget_memory，建议附带 expected_revision；正文见上方背景）：\n"
-                    + memoryIDs.joined(separator: "\n")
-            }
-            if let hint = reader.proceduralProfile.runtimeHint(shelfID: shelfID) {
-                personalContext += (personalContext.isEmpty ? "" : "\n") + hint
-            }
+            effectiveMemory = effective
         }
+        let personalContext = reader.composePersonalContext(
+            style: preferences, effective: effectiveMemory, shelfID: shelfID,
+            useMemory: useMemory && organization.isEmpty,
+            memoryHeader: "个人研究背景（仅供参考）：\n")
         var instructions = Self.instructions
         if !ReaderPreference.declaredClauses(in: ownQuestion).isEmpty {
             instructions += "\n读者明确表达长期回答偏好时，可用 remember_preference 原样引用本轮声明，随后继续回答；本轮任务与工具权限仍由当前请求决定。"

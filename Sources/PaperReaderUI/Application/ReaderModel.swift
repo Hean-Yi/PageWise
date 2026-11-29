@@ -24,6 +24,44 @@ public struct PaperAssistantFailure: Equatable, Sendable {
 public final class ReaderModel {
     public var state = LibraryState() { didSet { stateRevision &+= 1 } }
     @ObservationIgnored private(set) var stateRevision: UInt64 = 0
+    @ObservationIgnored private var paperIndexCache: (revision: UInt64, byID: [UUID: Paper])?
+
+    func paper(byID id: UUID) -> Paper? {
+        if let cache = paperIndexCache, cache.revision == stateRevision {
+            return cache.byID[id]
+        }
+        let map = Dictionary(uniqueKeysWithValues: state.papers.map { ($0.id, $0) })
+        paperIndexCache = (stateRevision, map)
+        return map[id]
+    }
+
+    /// Shared personal-context composer used by both Paper Assistant and Library Agent to avoid
+    /// duplicating preference, research-memory ID, and procedural-hint assembly.
+    func composePersonalContext(
+        style: [MemoryItem], effective: EffectiveResearchMemory?, shelfID: UUID?, useMemory: Bool,
+        memoryHeader: String
+    ) -> String {
+        var sections: [String] = []
+        let stylePrompt = preferencePrompt(style)
+        if !stylePrompt.isEmpty { sections.append(stylePrompt) }
+        if let effective {
+            if !effective.text.isEmpty {
+                sections.append(memoryHeader + effective.text)
+            }
+            let memoryIDs = effective.sources.prefix(5).map {
+                "\($0.id.uuidString) (revision=\($0.revisionFingerprint))"
+            }
+            if !memoryIDs.isEmpty {
+                sections.append(
+                    "可用研究记忆 ID（可直接用于 revise_memory/forget_memory，建议附带 expected_revision）：\n"
+                        + memoryIDs.joined(separator: "\n"))
+            }
+        }
+        if useMemory, let hint = proceduralProfile.runtimeHint(shelfID: shelfID) {
+            sections.append(hint)
+        }
+        return sections.joined(separator: "\n")
+    }
     public var selectedPaperID: UUID?
     public var selectedSection = "library"
     var activeShelfID: UUID?
@@ -202,7 +240,7 @@ public final class ReaderModel {
 
     var currentEdition: Paper? {
         guard let id = selectedPaperID else { return nil }
-        return state.papers.first { $0.id == id }
+        return paper(byID: id)
     }
     public var paper: Paper? {
         guard let current = currentEdition else { return nil }

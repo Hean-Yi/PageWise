@@ -18,10 +18,7 @@ public actor PDFImporter {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         try Task.checkCancellation()
         guard url.isFileURL else { throw ReaderError.message("请选择本地 PDF 文件。") }
-        let data = try Data(contentsOf: url)
-        guard data.prefix(1_024).range(of: Data("%PDF-".utf8)) != nil,
-            let document = PDFDocument(data: data), document.pageCount > 0, !document.isLocked
-        else { throw ReaderError.message("无法读取 PDF，请先确认文件完整且已解锁。") }
+        let digest = try Self.streamPDFDigest(at: url)
         let id = UUID()
         let directory = root.appendingPathComponent("Papers", isDirectory: true)
         let staging = directory.appendingPathComponent(".import-\(id.uuidString)", isDirectory: true)
@@ -30,16 +27,51 @@ public actor PDFImporter {
         defer { try? FileManager.default.removeItem(at: staging) }
         guard let lock = try ImportDirectoryLock(staging) else { throw ReaderError.message("导入目录正在使用中。") }
         try Data().write(to: PendingPDFImport.marker(in: staging, id: id), options: .withoutOverwriting)
-        try data.write(to: staging.appendingPathComponent("original.pdf"), options: .withoutOverwriting)
+        let stagedPDF = staging.appendingPathComponent("original.pdf")
+        try FileManager.default.copyItem(at: url, to: stagedPDF)
         try Task.checkCancellation()
+        guard let document = PDFDocument(url: stagedPDF), document.pageCount > 0, !document.isLocked else {
+            throw ReaderError.message("无法读取 PDF，请先确认文件完整且已解锁。")
+        }
         try FileManager.default.moveItem(at: staging, to: destination)
         let metadata = (document.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let paper = Paper(
             id: id, title: metadata.flatMap { $0.isEmpty ? nil : $0 } ?? url.deletingPathExtension().lastPathComponent,
-            digest: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+            digest: digest,
             originalPath: "Papers/\(id.uuidString)/original.pdf", pageCount: document.pageCount,
             blocks: [], warnings: [], canReflow: false)
         return PendingPDFImport(paper: paper, directory: destination, lock: lock)
+    }
+
+    /// Streams the PDF in 256 KiB chunks to validate the `%PDF-` header and compute SHA-256
+    /// without loading large textbooks or monographs entirely into memory.
+    private static func streamPDFDigest(at url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var headerChecked = false
+        var headerBuffer = Data()
+        let chunkSize = 256 * 1024
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
+            if !headerChecked {
+                headerBuffer.append(chunk.prefix(1_024 - headerBuffer.count))
+                if headerBuffer.count >= 1_024 {
+                    guard headerBuffer.range(of: Data("%PDF-".utf8)) != nil else {
+                        throw ReaderError.message("无法读取 PDF，请先确认文件完整且已解锁。")
+                    }
+                    headerChecked = true
+                }
+            }
+            hasher.update(data: chunk)
+        }
+        if !headerChecked {
+            guard headerBuffer.range(of: Data("%PDF-".utf8)) != nil else {
+                throw ReaderError.message("无法读取 PDF，请先确认文件完整且已解锁。")
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

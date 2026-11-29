@@ -3,9 +3,40 @@ import CryptoKit
 import Foundation
 
 public actor LibraryStore {
+    private final class ConnectionHandle: @unchecked Sendable {
+        let pointer: OpaquePointer
+        init(_ pointer: OpaquePointer) { self.pointer = pointer }
+        deinit { sqlite3_close(pointer) }
+    }
+
     public nonisolated let directory: URL
     private let databaseURL: URL
     private var baseline: (state: LibraryState, revision: Int64)?
+    private var connection: ConnectionHandle?
+
+    private func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        let db: OpaquePointer
+        if let existing = connection {
+            db = existing.pointer
+        } else {
+            var pointer: OpaquePointer?
+            guard
+                sqlite3_open_v2(
+                    databaseURL.path, &pointer,
+                    SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+                let opened = pointer
+            else {
+                if let pointer { sqlite3_close(pointer) }
+                throw ReaderError.message("无法打开本地书库。")
+            }
+            sqlite3_busy_timeout(opened, 5000)
+            _ = try? Self.execute(opened, "PRAGMA temp_store=MEMORY")
+            _ = try? Self.execute(opened, "PRAGMA synchronous=NORMAL")
+            connection = ConnectionHandle(opened)
+            db = opened
+        }
+        return try body(db)
+    }
 
     public init(directory: URL) throws {
         self.directory = directory
@@ -30,7 +61,7 @@ public actor LibraryStore {
 
     public func load() throws -> LibraryState {
         baseline = nil
-        let loaded = try Self.database(at: databaseURL) { db in
+        let loaded = try withDatabase { db in
             try Self.transaction(db) { () -> (state: LibraryState, revision: Int64) in
                 if try Self.integer(db, "PRAGMA user_version") == 1 {
                     try Self.execute(
@@ -126,7 +157,7 @@ public actor LibraryStore {
             try state.validateShelves()
             try state.validateOrdering()
         }
-        let (revision, sourcesChanged) = try Self.database(at: databaseURL) { db in
+        let (revision, sourcesChanged) = try withDatabase { db in
             try Self.transaction(db) {
                 guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == previous.revision
                 else { throw ReaderError.message("书库已由另一个实例更新，请重新打开书库后保存。") }
@@ -205,7 +236,7 @@ public actor LibraryStore {
     /// instance may have finished an import between this instance's load and startup recovery.
     public func recoverManagedFiles() throws {
         guard let previous = baseline else { throw ReaderError.message("请先读取书库再清理文件。") }
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             try Self.transaction(db) {
                 guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == previous.revision
                 else { return }
@@ -223,7 +254,7 @@ public actor LibraryStore {
         pendingLimit: Int = 256
     ) throws -> ResearchMaintenanceSnapshot? {
         guard let baseline else { return nil }
-        return try Self.database(at: databaseURL) { db in
+        return try withDatabase { db in
             let researchRevision = try Self.integer(db, "SELECT revision FROM research_generation WHERE id=1")
             let pending = try Self.readPendingResearchEvents(db, limit: pendingLimit)
             return ResearchMaintenanceSnapshot(
@@ -245,7 +276,7 @@ public actor LibraryStore {
         let day = Calendar(identifier: .gregorian).startOfDay(for: date)
         let dayKey = String(Int(day.timeIntervalSince1970))
         let revision = engagement.rawValue + "-" + dayKey
-        return try Self.database(at: databaseURL) { db in
+        return try withDatabase { db in
             try Self.transaction(db) {
                 let inserted: Bool = try LibraryRecords.statement(
                     db,
@@ -277,18 +308,18 @@ public actor LibraryStore {
     }
 
     func researchIndexState() throws -> ResearchIndexState? {
-        try Self.database(at: databaseURL) { db in try Self.readResearchIndexState(db) }
+        try withDatabase { db in try Self.readResearchIndexState(db) }
     }
 
     func pendingResearchEvents(limit: Int = 256) throws -> [StoredResearchEvent] {
         guard limit > 0 else { return [] }
-        return try Self.database(at: databaseURL) { db in
+        return try withDatabase { db in
             try Self.readPendingResearchEvents(db, limit: limit)
         }
     }
 
     func researchEventCounts() throws -> (total: Int, pending: Int) {
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             let total = try Self.integer(db, "SELECT count(*) FROM research_events")
             let pending = try Self.integer(
                 db, "SELECT count(*) FROM research_events WHERE processed_research_revision IS NULL")
@@ -297,7 +328,7 @@ public actor LibraryStore {
     }
 
     func researchGeneration() throws -> Int64 {
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             try Self.integer(db, "SELECT revision FROM research_generation WHERE id=1")
         }
     }
@@ -307,7 +338,7 @@ public actor LibraryStore {
     func acquireResearchLease(owner: UUID, now: Date = Date(), duration: TimeInterval = 300) throws -> Bool {
         guard duration > 0 else { return false }
         let expires = now.addingTimeInterval(duration).timeIntervalSinceReferenceDate
-        return try Self.database(at: databaseURL) { db in
+        return try withDatabase { db in
             try Self.transaction(db) {
                 let current: (owner: String, expires: Double)? =
                     try LibraryRecords.statement(
@@ -338,7 +369,7 @@ public actor LibraryStore {
     func renewResearchLease(owner: UUID, now: Date = Date(), duration: TimeInterval = 300) throws -> Bool {
         guard duration > 0 else { return false }
         let expires = now.addingTimeInterval(duration).timeIntervalSinceReferenceDate
-        return try Self.database(at: databaseURL) { db in
+        return try withDatabase { db in
             try LibraryRecords.statement(
                 db, "UPDATE research_maintenance_lease SET expires_at=? WHERE id=1 AND owner=?"
             ) { stmt in
@@ -351,7 +382,7 @@ public actor LibraryStore {
     }
 
     func releaseResearchLease(owner: UUID) throws {
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             try LibraryRecords.statement(
                 db, "DELETE FROM research_maintenance_lease WHERE id=1 AND owner=?"
             ) { stmt in
@@ -369,7 +400,7 @@ public actor LibraryStore {
         lastEventSequence: Int64, auditedAt: Date?
     ) throws -> Bool {
         guard data.count <= 32 * 1024 * 1024 else { return false }
-        return try Self.database(at: databaseURL) { db in
+        return try withDatabase { db in
             try Self.transaction(db) {
                 guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == libraryRevision,
                     try Self.integer(db, "SELECT revision FROM research_generation WHERE id=1") == researchRevision
@@ -515,7 +546,7 @@ public actor LibraryStore {
             changedIndices.append(index)
         }
         guard !changedIndices.isEmpty else { return }
-        let updated = try Self.database(at: databaseURL) { db -> Bool in
+        let updated = try withDatabase { db -> Bool in
             try Self.transaction(db) {
                 guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == current.revision
                 else { return false }
@@ -533,7 +564,7 @@ public actor LibraryStore {
 
     public func recordMemoryAudit(memoryID: UUID, action: String, trigger: String) throws {
         let hash = SHA256.hash(data: Data(trigger.utf8)).map { String(format: "%02x", $0) }.joined()
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             try LibraryRecords.statement(
                 db,
                 "INSERT INTO memory_audit(memory_id,action,trigger_hash,occurred_at) VALUES(?,?,?,?)"
@@ -548,7 +579,7 @@ public actor LibraryStore {
     }
 
     func memoryAuditCount() throws -> Int {
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             Int(try Self.integer(db, "SELECT count(*) FROM memory_audit"))
         }
     }
@@ -557,7 +588,7 @@ public actor LibraryStore {
     /// are checked by the caller before using an edge. The authoritative notes remain in
     /// `library_records`.
     public func noteRelations(sourceID: UUID, sourceModifiedAt: Date) throws -> [NoteRelation]? {
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             try LibraryRecords.statement(
                 db, "SELECT source_modified,payload FROM note_relations WHERE source_id=?"
             ) { stmt in
@@ -577,7 +608,7 @@ public actor LibraryStore {
     public func saveNoteRelations(_ relations: [NoteRelation], sourceID: UUID, sourceModifiedAt: Date) throws {
         let data = try JSONEncoder().encode(relations)
         guard data.count <= 256 * 1024 else { return }
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             try LibraryRecords.statement(
                 db, "INSERT OR REPLACE INTO note_relations(source_id,source_modified,payload) VALUES(?,?,?)"
             ) { stmt in
@@ -676,7 +707,7 @@ public actor LibraryStore {
 
     public func saveNoteReviewCursor(_ data: Data) throws {
         guard data.count <= 256 * 1024 else { return }
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             try Self.transaction(db) {
                 try Self.execute(
                     db,
@@ -688,7 +719,7 @@ public actor LibraryStore {
     }
 
     func readResearchCheckpoint(_ table: ResearchTable = .brief) throws -> Data? {
-        try Self.database(at: databaseURL) { db in try Self.checkpoint(db, table) }
+        try withDatabase { db in try Self.checkpoint(db, table) }
     }
 
     private static func checkpoint(_ db: OpaquePointer, _ table: ResearchTable) throws -> Data? {
@@ -716,7 +747,7 @@ public actor LibraryStore {
         _ data: Data, revision: Int64, table: ResearchTable = .brief, previousPayload: Data? = nil
     ) throws -> Bool {
         guard data.count <= 32 * 1024 * 1024 else { return false }
-        return try Self.database(at: databaseURL) { db in
+        return try withDatabase { db in
             try Self.transaction(db) {
                 guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == revision else {
                     return false
@@ -736,7 +767,7 @@ public actor LibraryStore {
     }
 
     public func compact() throws {
-        try Self.database(at: databaseURL) { db in
+        try withDatabase { db in
             try Self.execute(db, "VACUUM")
             try Self.execute(db, "PRAGMA wal_checkpoint(TRUNCATE)")
         }

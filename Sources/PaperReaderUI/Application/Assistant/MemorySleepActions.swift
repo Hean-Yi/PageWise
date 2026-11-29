@@ -188,19 +188,6 @@ extension ReaderModel {
         return !state.memories.contains { ids.contains($0.id) && !$0.isResponsePreference }
     }
 
-    private func memoryScopeIncludes(_ scope: ResearchBrief.Scope, origin: ResearchMemoryOrigins.Origin) -> Bool {
-        switch (scope, origin) {
-        case (.library, _), (_, .reader):
-            return true
-        case (.paper(let target), .paper(let paperID)):
-            return target == paperID
-        case (.shelf(let target), .paper(let paperID)):
-            return state.paperShelfIDs[paperID.uuidString] == target
-        default:
-            return false
-        }
-    }
-
     /// Replace ranked automatic entries with the current consolidated representation before prompting.
     /// User-authored preferences remain separately available through the explicit preference channel.
     func effectiveSleepMemory(
@@ -212,7 +199,7 @@ extension ReaderModel {
         let allowed = state.memories.filter { item in
             guard let origin = guardedOrigins.resolve(item) else { return false }
             return item.preference?.applies(paperID: paperID, shelfID: shelf) != false
-                && memoryScopeIncludes(scope, origin: origin)
+                && ResearchMemory.scopeIncludes(scope, origin: origin, state: state)
         }
         let raw = recalled.filter { !$0.isResponsePreference && allowed.contains($0) }
         let edition = memorySleep.edition

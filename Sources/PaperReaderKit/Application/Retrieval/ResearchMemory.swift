@@ -215,7 +215,7 @@ public actor ResearchMemory {
         return ordered.prefix(5).compactMap { byID[$0] }
     }
 
-    private static func scopeIncludes(
+    public static func scopeIncludes(
         _ scope: ResearchBrief.Scope, origin: ResearchMemoryOrigins.Origin, state: LibraryState
     ) -> Bool {
         switch (scope, origin) {

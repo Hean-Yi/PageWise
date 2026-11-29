@@ -244,8 +244,10 @@ extension ReaderModel {
             for memory in effective.sources + style { personalSources.include(memory) }
             try validateAssistantBackground(sources, paperID: paper.id)
             try validateAssistantBackground(personalSources, paperID: paper.id)
-            let memory = effective.text
             let declarations = ReaderPreference.declaredClauses(in: question)
+            let personalContext = composePersonalContext(
+                style: style, effective: effective, shelfID: shelfID, useMemory: useMemory,
+                memoryHeader: "读者背景（非学术证据）：")
             let canProposeMemory =
                 useMemory && declarations.isEmpty && ReaderPreference.permitsExtraction(question)
                 && !ResearchQuestionProposal.isRecallRequest(question)
@@ -286,19 +288,6 @@ extension ReaderModel {
                 + (canMutateMemory
                     ? "；读者明确要求更正或忘掉已有研究记忆时，可用 revise_memory / forget_memory 静默维护（附带 expected_revision）" : "")
                 + "，工具返回的新编号 [S数字] 同样必须带方括号引用。只根据提供的文字，不声称看过图像或完整论文。讨论记录仅作背景，仅使用本轮证据编号。普通问答没有写入笔记权限，不得声称已经标画或保存。先就读者所选命题作答，指出最关键的原句或对照，并解释它如何支持判断。存在同样符合数据的解释时，点出二者预期在哪项观察上分歧。背景仅在切题时使用，推测不代表读者本人。默认用中文。已核实的读者偏好只调整表述；当轮语言、深浅和格式要求优先。"
-            let stylePrompt = preferencePrompt(style)
-            let memoryPrompt = memory.isEmpty ? "" : "读者背景（非学术证据）：\(memory)"
-            let memoryIDs = effective.sources.prefix(5).map {
-                "\($0.id.uuidString) (revision=\($0.revisionFingerprint))"
-            }
-            let memoryIDPrompt =
-                memoryIDs.isEmpty
-                ? ""
-                : "可用研究记忆 ID（可直接用于 revise_memory/forget_memory，建议附带 expected_revision）：\n"
-                    + memoryIDs.joined(separator: "\n")
-            let proceduralHint = useMemory ? (proceduralProfile.runtimeHint(shelfID: shelfID) ?? "") : ""
-            let personalContext = [stylePrompt, memoryPrompt, memoryIDPrompt, proceduralHint]
-                .filter { !$0.isEmpty }.joined(separator: "\n")
             let toolReserve = AgentClient.toolPayloadBytes(for: allowedTools)
             let pinnedComparePapers = paperAssistantPinnedPaperIDs.compactMap { id in
                 id == paper.id || pendingImportIDs.contains(id) ? nil : state.papers.first { $0.id == id }
