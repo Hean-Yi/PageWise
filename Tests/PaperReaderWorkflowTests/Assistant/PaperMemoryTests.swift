@@ -301,6 +301,17 @@ private final class NoteReviewProbe {
     var editedLater = note
     editedLater.modifiedAt = startedAt.addingTimeInterval(1)
     #expect(cursor.needsReview(editedLater, at: NoteReviewCursor.stamp(editedLater)))
+    // A note stamped exactly at the run start must not be rescheduled on the next session.
+    var sameInstant = note
+    sameInstant.modifiedAt = startedAt
+    sameInstant.createdAt = startedAt
+    let sameTarget = NoteReviewInput.Target(
+        noteID: sameInstant.id, title: "Paper", modifiedAt: startedAt, markdown: sameInstant.markdown,
+        relations: [])
+    let completed = NoteReviewCursor.advanced(
+        NoteReviewCursor(date: base.addingTimeInterval(-1)), processed: [sameTarget], startedAt: startedAt,
+        hasMore: false)
+    #expect(!completed.needsReview(sameInstant, at: NoteReviewCursor.stamp(sameInstant)))
 }
 
 @Test @MainActor func noteRevisionUsesARealDiffInsteadOfMatchingPrefixes() {

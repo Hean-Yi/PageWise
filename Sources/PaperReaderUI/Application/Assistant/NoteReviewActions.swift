@@ -19,12 +19,18 @@ struct NoteReviewCursor: Codable, Equatable, Sendable {
     static func advanced(
         _ cursor: NoteReviewCursor, processed: [NoteReviewInput.Target], startedAt: Date, hasMore: Bool
     ) -> NoteReviewCursor {
-        guard hasMore,
-            let boundary = processed.map(\.modifiedAt).max()
-        else { return NoteReviewCursor(date: startedAt) }
-        let ids = Set(
-            processed.filter { abs($0.modifiedAt.timeIntervalSince(boundary)) <= 0.001 }.map(\.noteID))
-        return NoteReviewCursor(date: max(cursor.date, boundary), processedIDs: ids)
+        if hasMore, let boundary = processed.map(\.modifiedAt).max() {
+            let ids = Set(
+                processed.filter { abs($0.modifiedAt.timeIntervalSince(boundary)) <= 0.001 }.map(\.noteID))
+            return NoteReviewCursor(date: max(cursor.date, boundary), processedIDs: ids)
+        }
+        // A complete pass advances to the run start. Notes stamped at that exact instant were
+        // already included, so record their IDs too; otherwise the 1 ms equality window would
+        // schedule them again on the next session.
+        let completedAt = startedAt
+        let sameInstant = Set(
+            processed.filter { abs($0.modifiedAt.timeIntervalSince(completedAt)) <= 0.001 }.map(\.noteID))
+        return NoteReviewCursor(date: completedAt, processedIDs: sameInstant)
     }
 }
 
