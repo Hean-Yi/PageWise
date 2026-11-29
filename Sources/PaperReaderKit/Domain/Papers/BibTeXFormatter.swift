@@ -1,7 +1,103 @@
 import Foundation
 
-/// Pure BibTeX citation formatter and scholarly identifier extractor for local papers.
+/// Citation export style for single or batch paper references.
+public enum CitationStyle: String, CaseIterable, Sendable {
+    case bibTeX = "BibTeX"
+    case apa = "APA"
+    case ieee = "IEEE"
+    case gb7714 = "GB/T 7714"
+}
+
+/// Pure BibTeX & academic citation formatter and scholarly identifier extractor for local papers.
 public enum BibTeXFormatter {
+    public static func citation(for paper: Paper, style: CitationStyle, tags: [String] = []) -> String {
+        switch style {
+        case .bibTeX:
+            return entry(for: paper, tags: tags)
+        case .apa:
+            return formatAPA(paper)
+        case .ieee:
+            return formatIEEE(paper)
+        case .gb7714:
+            return formatGB7714(paper)
+        }
+    }
+
+    public static func citations(
+        for papers: [Paper], style: CitationStyle, tagsByPaper: [String: [String]] = [:]
+    ) -> String {
+        papers.map { paper in
+            citation(for: paper, style: style, tags: tagsByPaper[paper.id.uuidString] ?? [])
+        }.joined(separator: style == .bibTeX ? "\n\n" : "\n")
+    }
+
+    private static func resolvedYear(for paper: Paper) -> String {
+        let meta = paper.bibliographic
+        let arxivID =
+            meta?.arxivID
+            ?? extractArxivID(from: paper.onlineSource?.candidateID)
+            ?? extractArxivID(from: paper.sourceURL)
+        return meta?.year.map(String.init)
+            ?? extractYear(from: arxivID)
+            ?? String(Calendar(identifier: .gregorian).component(.year, from: paper.addedAt))
+    }
+
+    private static func formatAPA(_ paper: Paper) -> String {
+        let meta = paper.bibliographic
+        let authors = (meta?.authors ?? []).filter { !$0.isEmpty }
+        let authorText = authors.isEmpty ? "Unknown Author" : authors.joined(separator: ", ")
+        let year = resolvedYear(for: paper)
+        let title = paper.displayTitle
+        var parts = ["\(authorText) (\(year)). \(title)."]
+        if let venue = meta?.venue, !venue.isEmpty { parts.append("\(venue).") }
+        if let doi = meta?.doi ?? extractDOI(from: paper.sourceURL) {
+            parts.append("https://doi.org/\(doi)")
+        } else if let url = paper.sourceURL, !url.isEmpty {
+            parts.append(url)
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private static func formatIEEE(_ paper: Paper) -> String {
+        let meta = paper.bibliographic
+        let authors = (meta?.authors ?? []).filter { !$0.isEmpty }
+        let authorText = authors.isEmpty ? "Unknown Author" : authors.joined(separator: ", ")
+        let year = resolvedYear(for: paper)
+        let title = paper.displayTitle
+        var parts = ["\(authorText), \"\(title),\""]
+        if let venue = meta?.venue, !venue.isEmpty { parts.append("\(venue),") }
+        parts.append("\(year).")
+        if let doi = meta?.doi ?? extractDOI(from: paper.sourceURL) {
+            parts.append("doi: \(doi).")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private static func formatGB7714(_ paper: Paper) -> String {
+        let meta = paper.bibliographic
+        let authors = (meta?.authors ?? []).filter { !$0.isEmpty }
+        let authorText: String
+        if authors.isEmpty {
+            authorText = "佚名"
+        } else if authors.count > 3 {
+            authorText = authors.prefix(3).joined(separator: ", ") + ", et al"
+        } else {
+            authorText = authors.joined(separator: ", ")
+        }
+        let year = resolvedYear(for: paper)
+        let typeCode = (meta?.itemType == .inproceedings) ? "C" : "J"
+        let title = paper.displayTitle
+        var text = "\(authorText). \(title)[\(typeCode)]. "
+        if let venue = meta?.venue, !venue.isEmpty {
+            text += "\(venue), \(year)."
+        } else {
+            text += "\(year)."
+        }
+        if let doi = meta?.doi ?? extractDOI(from: paper.sourceURL) {
+            text += " DOI:\(doi)."
+        }
+        return text
+    }
     public static func entry(for paper: Paper, tags: [String] = []) -> String {
         let meta = paper.bibliographic
         let title = escape(paper.displayTitle)

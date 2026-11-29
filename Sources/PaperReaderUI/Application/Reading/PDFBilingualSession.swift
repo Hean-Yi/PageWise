@@ -284,7 +284,8 @@ final class PDFBilingualSession {
                 index: index, sentences: [], translations: [:], illustrations: [], notice: nil)
             do {
                 let extraction = Task.detached(priority: priority) {
-                    try PDFSentenceExtractor.extractPage(url: url, pageIndex: index, includingIllustrations: true)
+                    try PDFSentenceExtractor.extractPage(
+                        url: url, pageIndex: index, includingIllustrations: true, allowOCR: true)
                 }
                 let page = try await withTaskCancellationHandler {
                     try await extraction.value

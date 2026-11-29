@@ -89,7 +89,8 @@ extension ReaderModel {
         }
     }
 
-    /// Handles `pagewise://open?paper=<uuid>&page=<1-based>&note=<uuid>` deep links (e.g. from Obsidian).
+    /// Handles `pagewise://open?paper=<uuid>&page=<1-based>&note=<uuid>` and
+    /// `pagewise://import?query=<arXiv/DOI/URL>` (also accepts `url`, `arxiv`, or `doi`).
     @discardableResult
     public func handleDeepLink(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "pagewise",
@@ -99,6 +100,19 @@ extension ReaderModel {
             uniqueKeysWithValues: (components.queryItems ?? []).compactMap { item in
                 item.value.map { (item.name.lowercased(), $0) }
             })
+        if url.host?.lowercased() == "import" {
+            let rawQuery = items["query"] ?? items["url"] ?? items["arxiv"] ?? items["doi"] ?? ""
+            let cleaned =
+                BibTeXFormatter.extractOnlineQuery(from: rawQuery)
+                ?? rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return false }
+            select(nil)
+            selectedSection = "library"
+            Task { @MainActor [weak self] in
+                await self?.importFromDeepLinkQuery(cleaned)
+            }
+            return true
+        }
         guard let rawPaper = items["paper"], let paperID = UUID(uuidString: rawPaper),
             let paper = state.papers.first(where: { $0.id == paperID })
         else { return false }
@@ -113,6 +127,26 @@ extension ReaderModel {
             navigateToPage(oneBased - 1)
         }
         return true
+    }
+
+    private func importFromDeepLinkQuery(
+        _ query: String, discovery: any PaperDiscovery = FederatedPaperDiscovery.shared
+    ) async {
+        status = "正在从链接抓取论文：\(query)"
+        do {
+            let result = try await discovery.discover(query, scope: .all, limit: 3) { _ in }
+            guard let candidate = result.candidates.compactMap(\.verified).first else {
+                status = "未找到匹配论文：\(query)"
+                return
+            }
+            let downloaded = try await discovery.download(candidate)
+            defer { try? FileManager.default.removeItem(at: downloaded) }
+            _ = await importURLs(
+                [downloaded], selectAfterImport: true, metadata: candidate, shelfID: activeShelfID)
+        } catch is CancellationError {
+        } catch {
+            status = "链接抓取失败：\(error.localizedDescription)"
+        }
     }
 
     /// Manually edits a paper's display title and/or source URL (e.g. DOI / arXiv link).

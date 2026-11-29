@@ -49,7 +49,7 @@ struct LibraryAgentView: View {
             if !isConfigured {
                 HStack(spacing: 8) {
                     Image(systemName: "slider.horizontal.3").foregroundStyle(ReaderTheme.accent)
-                    Text("配置模型服务后即可使用书库助理").font(.caption).foregroundStyle(ReaderTheme.muted)
+                    Text("配置模型服务后即可使用科研助理").font(.caption).foregroundStyle(ReaderTheme.muted)
                     Spacer(minLength: 4)
                     Button("去设置", action: openSettings)
                         .buttonStyle(.borderless).font(.caption.weight(.medium))
@@ -104,6 +104,26 @@ struct LibraryAgentView: View {
             PinnedPaperChips(
                 pinnedIDs: agent.pinnedPaperIDs, papers: model.state.papers,
                 onRemove: { agent.togglePinnedPaper($0) })
+            if agent.pinnedPaperIDs.count >= 2 && !agent.isRunning {
+                Button {
+                    guard isConfigured else {
+                        openSettings()
+                        return
+                    }
+                    agent.send(
+                        "请基于我通过 @ 选定的这几篇论文，分别核对原文后生成一张结构化 Markdown 对比矩阵表，列明：研究问题、核心方法、数据集与实验设置、关键量化指标、主要局限与适用边界，最后总结它们之间的联系与分歧。"
+                    )
+                } label: {
+                    Label("生成多篇对比矩阵", systemImage: "tablecells")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ReaderTheme.accent)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(ReaderTheme.accent.opacity(0.1), in: Capsule())
+                        .overlay(Capsule().strokeBorder(ReaderTheme.accent.opacity(0.35)))
+                }
+                .buttonStyle(.plain)
+                .help("基于已选中的多篇论文生成结构化 Markdown 对比表")
+            }
             if let source = agent.followUpCard {
                 HStack(spacing: 6) {
                     Image(systemName: "text.quote").foregroundStyle(ReaderTheme.accent).accessibilityHidden(true)

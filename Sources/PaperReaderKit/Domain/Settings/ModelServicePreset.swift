@@ -54,6 +54,22 @@ public enum ModelServicePreset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    public var defaultFastModel: String {
+        switch self {
+        case .openAI: "gpt-5.4-nano"
+        case .anthropic: "claude-haiku-4-5"
+        case .gemini: "gemini-2.5-flash"
+        case .deepSeek: "deepseek-chat"
+        case .qwen: "qwen-turbo"
+        case .kimi: "kimi-k2-turbo-preview"
+        case .glm: "glm-4.5-air"
+        case .doubao: "doubao-seed-1-6-flash"
+        case .grok: "grok-3-mini"
+        case .mistral: "mistral-small-latest"
+        case .custom: ""
+        }
+    }
+
     public static func matching(_ settings: ModelSettings) -> Self {
         guard let address = try? settings.endpointURL().absoluteString else { return .custom }
         if address == Self.deepSeek.baseURL + "/v1/chat/completions" { return .deepSeek }

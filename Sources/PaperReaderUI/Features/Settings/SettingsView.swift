@@ -295,7 +295,9 @@ struct SettingsView: View {
             }
             input("轻量模型 ID（可选 · 翻译与后台整理）", field: .fastModel) {
                 TextField(
-                    "留空则沿用主模型（如 flash / mini）",
+                    provider.defaultFastModel.isEmpty
+                        ? "留空则沿用主模型（如 flash / mini）"
+                        : "推荐：\(provider.defaultFastModel)（留空沿用主模型）",
                     text: Binding(
                         get: { draft.fastModel ?? "" },
                         set: { draft.fastModel = $0.isEmpty ? nil : $0 }
@@ -491,7 +493,9 @@ struct SettingsView: View {
         } else {
             draft.baseURL = value.baseURL
             draft.model = value.defaultModel
-            draft.fastModel = nil
+            draft.fastModel =
+                (!value.defaultFastModel.isEmpty && value.defaultFastModel != value.defaultModel)
+                ? value.defaultFastModel : nil
         }
         key = ""
         removeKey = false

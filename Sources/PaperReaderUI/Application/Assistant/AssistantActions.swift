@@ -630,7 +630,7 @@ extension ReaderModel {
         if passages.isEmpty {
             let url = root.appendingPathComponent(paper.originalPath)
             let sentences = await Task.detached(priority: .userInitiated) {
-                (try? PDFSentenceExtractor.extractPage(url: url, pageIndex: page - 1))?.sentences ?? []
+                (try? PDFSentenceExtractor.extractPage(url: url, pageIndex: page - 1, allowOCR: true))?.sentences ?? []
             }.value
             try Task.checkCancellation()
             var prior: String?
@@ -920,7 +920,8 @@ extension ReaderModel {
         guard (0..<paper.pageCount).contains(page) else { return [] }
         let text: String
         if selection.isEmpty {
-            guard let extraction = try? PDFSentenceExtractor.extractPage(url: url, pageIndex: page) else { return [] }
+            guard let extraction = try? PDFSentenceExtractor.extractPage(url: url, pageIndex: page, allowOCR: true)
+            else { return [] }
             text = extraction.sentences.map(\.text).joined(separator: " ")
         } else {
             // The PDF canvas captures only the ranges on selectionPage, even for a multi-page gesture.

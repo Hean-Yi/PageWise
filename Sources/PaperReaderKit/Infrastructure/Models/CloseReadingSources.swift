@@ -134,7 +134,7 @@ struct CloseReadingCorpus {
             try autoreleasepool {
                 guard let page = doc.page(at: pageIndex) else { return }
                 do {
-                    let text = try PDFSentenceExtractor.extractPage(url: url, pageIndex: pageIndex)
+                    let text = try PDFSentenceExtractor.extractPage(url: url, pageIndex: pageIndex, allowOCR: true)
                     let regions = try PDFCaptionRegionDetector.regions(on: page)
                     var captionIDs = Set<String>()
                     for region in regions {

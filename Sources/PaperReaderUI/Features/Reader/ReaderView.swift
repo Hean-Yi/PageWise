@@ -218,7 +218,10 @@ struct ReaderView: View {
             }
         }
         items.append(.divider)
-        items.append(.action("复制 BibTeX", icon: .citation) { model.copyBibTeX(for: paper) })
+        items.append(.action("复制 BibTeX", icon: .citation) { model.copyCitation(for: paper, style: .bibTeX) })
+        items.append(.action("复制 APA", icon: .citation) { model.copyCitation(for: paper, style: .apa) })
+        items.append(.action("复制 IEEE", icon: .citation) { model.copyCitation(for: paper, style: .ieee) })
+        items.append(.action("复制 GB/T 7714", icon: .citation) { model.copyCitation(for: paper, style: .gb7714) })
         if let requestPaperDeletion {
             items.append(.divider)
             items.append(

@@ -100,6 +100,9 @@ public enum CloseReadingEngine {
         guard !corpus.windows.isEmpty else { throw ReaderError.message("这篇论文缺少可定位的本地原文，无法精读。") }
         let name = String(paper.title.prefix(360))
         let focus = String(focus.prefix(1_600))
+        let openingExcerpts = (corpus.windows.first ?? []).prefix(8).map(\.evidence.text)
+        let genre = inferPaperGenre(title: name, excerpts: openingExcerpts)
+        let activeWindowPrompt = windowPrompt(for: genre)
         let resumable =
             checkpoint.flatMap { saved in
                 saved.version == version && saved.focus == focus
@@ -144,7 +147,7 @@ public enum CloseReadingEngine {
             let batch: Batch
             do {
                 batch = try await request(
-                    prompt: windowPrompt, input: try json(input), progress: progress,
+                    prompt: activeWindowPrompt, input: try json(input), progress: progress,
                     retryLabel: "正在重新核对第 \(index + 1) 组的返回格式", complete: complete,
                     accept: { (batch: Batch) in
                         let records = (batch.annotations?.count ?? 0) + (batch.outline?.count ?? 0)

@@ -82,8 +82,10 @@ public actor PDFDocumentTranslationQueue {
             try Task.checkCancellation()
             // Capture only the sentence anchors. Release PDFKit objects and all rendered crops before awaiting I/O.
             let sentences = try autoreleasepool {
-                try PDFSentenceExtractor.extractPage(url: url, pageIndex: index, illustrations: .translation)
-                    .paragraphSentences
+                try PDFSentenceExtractor.extractPage(
+                    url: url, pageIndex: index, illustrations: .translation, allowOCR: true
+                )
+                .paragraphSentences
             }
             do {
                 try await store.translate(

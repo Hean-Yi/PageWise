@@ -1,9 +1,13 @@
 import SwiftUI
 
 enum AssistantTab: String, CaseIterable {
-    case paper = "论文助读"
+    case paper = "科研助理"
     case notes = "笔记"
-    case library = "书库助理"
+    case library = "全库助理"
+
+    /// Tabs visible while reading a paper. Library/paper scope switches implicitly without
+    /// exposing a separate scope switcher in the tab bar.
+    static var readingTabs: [AssistantTab] { [.paper, .notes] }
 
     var icon: ReaderIcon.Glyph {
         switch self {
@@ -35,9 +39,9 @@ struct WorkspaceAssistantSidebar: View {
                     tabBar
                 } else {
                     Label {
-                        Text(AssistantTab.library.rawValue)
+                        Text(AssistantTab.paper.rawValue)
                     } icon: {
-                        ReaderIcon(.library, size: 18)
+                        ReaderIcon(.discussion, size: 18)
                     }
                     .font(.headline).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
@@ -73,11 +77,12 @@ struct WorkspaceAssistantSidebar: View {
     }
 
     private var tabBar: some View {
-        HStack(spacing: 0) {
-            ForEach(AssistantTab.allCases, id: \.self) { item in
-                let selected = tab == item
+        let activeTab: AssistantTab = (tab == .notes) ? .notes : .paper
+        return HStack(spacing: 0) {
+            ForEach(AssistantTab.readingTabs, id: \.self) { item in
+                let selected = activeTab == item
                 Button {
-                    if !selected { select(item) }
+                    if !selected || tab == .library { select(item) }
                 } label: {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 5) {
@@ -104,7 +109,7 @@ struct WorkspaceAssistantSidebar: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .sidebarSelectionIndicator(for: tab, in: Capsule(), reduceMotion: reduceMotion)
+        .sidebarSelectionIndicator(for: activeTab, in: Capsule(), reduceMotion: reduceMotion)
     }
 
     private func tabIcon(_ item: AssistantTab) -> some View {
