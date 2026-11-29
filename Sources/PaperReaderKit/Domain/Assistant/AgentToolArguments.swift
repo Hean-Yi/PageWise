@@ -28,14 +28,16 @@ public enum AgentToolArguments: Sendable, Equatable {
     case searchLibrary(String)
     case searchReadingNotes(String)
     case searchOnline(String, limit: Int? = nil, scope: PaperSearchScope = .all)
+    case searchWeb(String, scope: AcademicWebSearchScope = .all, limit: Int? = nil)
     case recommendRelated(limit: Int?)
     case presentResults(AgentPresentedResult.Purpose, [Selection])
     case readPaper(id: String, sourcePage: Int)
-    case prepareImport(String)
+    case prepareImport(candidateIDs: [String], autoStart: Bool = false, shelfID: UUID? = nil)
     case openPaper(id: String, sourcePage: Int?)
 
     public static func parse(name: String, json: String, limits: AgentLimits) throws -> Self {
-        guard json.utf8.count <= limits.maxArgumentBytes,
+        let maxBytes = limits.maxArgumentBytes(for: name)
+        guard json.utf8.count <= maxBytes,
             let values = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
         else { throw ReaderError.message("工具参数必须是长度受限的 JSON 对象。") }
         func keys(_ allowed: Set<String>, required: Set<String>) throws {
@@ -175,7 +177,7 @@ public enum AgentToolArguments: Sendable, Equatable {
             return .closeReadPaper(try string("paper_id", max: 128))
         case "create_reading_note":
             try keys(["markdown", "sources", "citations", "dimension"], required: ["markdown", "sources"])
-            let markdown = try string("markdown", max: limits.maxArgumentBytes)
+            let markdown = try string("markdown", max: maxBytes)
             guard let rows = values["sources"] as? [[String: Any]], (1...8).contains(rows.count) else {
                 throw ReaderError.message("阅读笔记需要一至八处原文。")
             }
@@ -240,6 +242,13 @@ public enum AgentToolArguments: Sendable, Equatable {
             let raw = values["source"] == nil ? "all" : try string("source", max: 24)
             guard let scope = PaperSearchScope(rawValue: raw) else { throw ReaderError.message("检索来源无效。") }
             return .searchOnline(try string("query", max: 512), limit: try searchLimit(), scope: scope)
+        case "search_web":
+            try keys(["query", "source", "limit"], required: ["query"])
+            let raw = values["source"] == nil ? "all" : try string("source", max: 24)
+            guard let scope = AcademicWebSearchScope(rawValue: raw) else {
+                throw ReaderError.message("外部学术来源仅支持 all、github 或 openreview。")
+            }
+            return .searchWeb(try string("query", max: 512), scope: scope, limit: try searchLimit())
         case "recommend_related":
             try keys(["limit"], required: [])
             return .recommendRelated(limit: try searchLimit())
@@ -247,8 +256,42 @@ public enum AgentToolArguments: Sendable, Equatable {
             try keys(["paper_id", "source_page"], required: ["paper_id", "source_page"])
             return .readPaper(id: try string("paper_id", max: 128), sourcePage: try page())
         case "prepare_import":
-            try keys(["candidate_id"], required: ["candidate_id"])
-            return .prepareImport(try string("candidate_id", max: 128))
+            try keys(["candidate_id", "candidate_ids", "auto_start", "shelf_id"], required: [])
+            var ids: [String] = []
+            if values["candidate_id"] != nil {
+                ids.append(try string("candidate_id", max: 128))
+            }
+            if let list = values["candidate_ids"] {
+                guard let rawIDs = list as? [String], (1...12).contains(rawIDs.count) else {
+                    throw ReaderError.message("批量导入需要一至十二个已登记的 candidate_id。")
+                }
+                for item in rawIDs {
+                    let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, trimmed.utf8.count <= 128 else {
+                        throw ReaderError.message("candidate_id 格式无效。")
+                    }
+                    if !ids.contains(trimmed) { ids.append(trimmed) }
+                }
+            }
+            guard !ids.isEmpty else {
+                throw ReaderError.message("请提供 candidate_id 或 candidate_ids。")
+            }
+            var autoStart = false
+            if let flag = values["auto_start"] {
+                guard let boolValue = flag as? Bool else {
+                    throw ReaderError.message("auto_start 必须是布尔值。")
+                }
+                autoStart = boolValue
+            }
+            var shelfID: UUID?
+            if values["shelf_id"] != nil {
+                let rawShelf = try string("shelf_id", max: 128)
+                guard let parsed = UUID(uuidString: rawShelf) else {
+                    throw ReaderError.message("shelf_id 格式无效。")
+                }
+                shelfID = parsed
+            }
+            return .prepareImport(candidateIDs: ids, autoStart: autoStart, shelfID: shelfID)
         case "open_paper":
             try keys(["paper_id", "source_page"], required: ["paper_id"])
             return .openPaper(

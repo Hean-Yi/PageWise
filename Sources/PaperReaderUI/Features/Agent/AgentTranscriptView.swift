@@ -6,6 +6,7 @@ private struct TranscriptRow: Identifiable {
     enum Part: Hashable {
         case question, process, answer
         case result(UUID)
+        case batchActions
         case clarification, status
     }
 
@@ -29,6 +30,9 @@ private struct TranscriptRow: Identifiable {
             if !turn.answer.isEmpty { append(.answer) }
             for (index, result) in turn.presentedResults.enumerated() {
                 append(.result(result.id), spacing: index == 0 ? 16 : 8)
+            }
+            if !turn.presentedResults.isEmpty {
+                append(.batchActions, spacing: 10)
             }
             if turn.clarification != nil, turn.id != activeQuestion { append(.clarification) }
             if turn.error != nil || (turn.isCancelled && turn.activities.last?.status != .cancelled) { append(.status) }
@@ -99,6 +103,8 @@ struct AgentTranscriptView: View {
             {
                 AgentResultCard(result: result, group: card, agent: agent, didNavigate: didNavigate, followUp: followUp)
             }
+        case .batchActions:
+            turnBatchActions(for: turn)
         case .clarification:
             if let clarification = turn.clarification {
                 Label(clarification.question, systemImage: "questionmark.bubble")
@@ -114,6 +120,85 @@ struct AgentTranscriptView: View {
                 }
             } else {
                 Text("已停止").font(.system(size: 11)).foregroundStyle(ReaderTheme.muted)
+            }
+        }
+    }
+
+    @ViewBuilder private func turnBatchActions(for turn: AgentTurn) -> some View {
+        let presentedCards = turn.presentedResults.compactMap { item -> AgentCard? in
+            guard let raw = turn.cards.first(where: { $0.id == item.id }) else { return nil }
+            return agent.currentImportCard(raw)
+        }
+        let importableIDs = presentedCards.compactMap { card -> UUID? in
+            guard card.kind == .onlineCandidate, card.canAttemptDownload,
+                [.unprepared, .ready, .failed, .cancelled].contains(card.importState)
+            else { return nil }
+            return card.id
+        }
+        let activeImportIDs = presentedCards.compactMap { card -> UUID? in
+            guard card.kind == .onlineCandidate,
+                [.queued, .downloading, .importing].contains(card.importState)
+            else { return nil }
+            return card.id
+        }
+        let importedPaperIDs = Array(
+            Set(
+                presentedCards.compactMap { card -> UUID? in
+                    guard let id = card.paperID,
+                        card.kind != .onlineCandidate || card.importState == .imported
+                    else { return nil }
+                    return id
+                }))
+        let currentReadingID = agent.reader.selectedPaperID
+        let comparePaperIDs: [UUID] = {
+            var ids = importedPaperIDs
+            if let currentReadingID, !ids.contains(currentReadingID) {
+                ids.insert(currentReadingID, at: 0)
+            }
+            return Array(ids.prefix(6))
+        }()
+        if importableIDs.count >= 2 || !activeImportIDs.isEmpty || (comparePaperIDs.count >= 2 && !agent.isRunning) {
+            HStack(spacing: 8) {
+                if !activeImportIDs.isEmpty {
+                    Button {
+                        agent.cancelBatchImport(cardIDs: activeImportIDs)
+                    } label: {
+                        Label("取消导入（\(activeImportIDs.count)）", systemImage: "xmark.circle")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ReaderTheme.muted)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(ReaderTheme.elevated, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else if importableIDs.count >= 2 {
+                    Button {
+                        _ = agent.batchImport(cardIDs: importableIDs, shelfID: agent.reader.activeShelfID)
+                    } label: {
+                        Label("批量导入（\(importableIDs.count) 篇）", systemImage: "square.and.arrow.down.on.square")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ReaderTheme.accent)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(ReaderTheme.accent.opacity(0.1), in: Capsule())
+                            .overlay(Capsule().strokeBorder(ReaderTheme.accent.opacity(0.35)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("一键排队下载并导入本轮全部未入库候选论文")
+                }
+                if comparePaperIDs.count >= 2 && !agent.isRunning {
+                    Button {
+                        agent.sendComparisonNoteRequest(paperIDs: comparePaperIDs)
+                    } label: {
+                        Label("对比并记笔记（\(comparePaperIDs.count) 篇）", systemImage: "tablecells.badge.ellipsis")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ReaderTheme.ink)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(ReaderTheme.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(ReaderTheme.line))
+                    }
+                    .buttonStyle(.plain)
+                    .help("核对这几篇已入库论文的原文，生成对比矩阵并保存为可定位出处的阅读笔记")
+                }
+                Spacer(minLength: 0)
             }
         }
     }

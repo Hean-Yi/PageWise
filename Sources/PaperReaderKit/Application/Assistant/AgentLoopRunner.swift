@@ -2,7 +2,7 @@ import Foundation
 
 public enum AgentToolConcurrency {
     public static let readOnlyTools: Set<String> = [
-        "search_library", "search_reading_notes", "search_online", "recommend_related",
+        "search_library", "search_reading_notes", "search_online", "search_web", "recommend_related",
         "read_paper", "list_library", "research_overview",
     ]
 
@@ -93,7 +93,7 @@ public enum AgentLoopRunner {
         var seenSearchResultIDs: Set<String> = []
         var consecutiveNoGainReadRounds = 0
         let searchReadTools: Set<String> = [
-            "search_library", "search_reading_notes", "search_online", "recommend_related",
+            "search_library", "search_reading_notes", "search_online", "search_web", "recommend_related",
         ]
 
         toolLoop: while true {

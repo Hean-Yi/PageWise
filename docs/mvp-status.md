@@ -15,22 +15,25 @@
 - **隐式工作流与科研效率增强**：AI 精读新增隐式论文类型自动路由（实证 / 理论 / 综述 / 系统，无需用户选模板）；阅读/翻译/助读链路对扫描页隐式触发设备端 Vision OCR；阅读器与书库统一为「科研助理」隐式范围切换；为各内置服务商预设默认推荐 `defaultFastModel`；新增 APA / IEEE / GB/T 7714 引用复制、`@ 论文` 一键生成多篇对比矩阵与 `pagewise://import` 深链抓取。验证：`Batch4EnhancementTests`、`CloseReadingEngineTests`、`BibTeXFormatterTests`、`SettingsTests`、`PDFBilingualSessionTests` 共 34 项通过；全仓 `swift-format lint --strict` 零警告通过；`ReaderSmoke` 离线端到端冒烟通过。
 - **真实模型专项抽检与 Harness/并发/权限优化（2026-11-29，DeepSeek 隔离库实测）**：
   - **代码审计与修复**：消除并发只读工具（`research_overview` / `search_library` / `search_reading_notes`）在异步挂起期间直接写 `paperRegistry` / `recalledSources` / `lastResearchBrief` 的状态交错风险，改为通过 `AgentToolOutcome` 返回并在 `executeToolBatch` 按原始调用顺序确定性合并；收紧 `availableToolNames` 与运行时权限门控一致（无活跃记忆时不暴露 `revise_memory`、纯检索对比提问不提前暴露 `propose_research_question`、关闭记忆时运行时统一拦断全部记忆读写工具）；补齐 `search_library` / `research_overview` / 论文助读跨篇检索的隐式 RRF 权重传递；过滤非参数校验类权限拒绝，避免污染程序性自省信号。
-  - **真实模型 4 项专项实测全部通过（`LiveHarnessMemorySleepTests`，13.54 s）**：
-    1. **Harness 多轮权限与只读并发**：真实模型连续发出并发只读批次 `["search_library", "search_reading_notes"]` 与 `["read_paper", "read_paper"]`，全轮工具成功率 100%（0 失败），多轮 KV Prompt Cache 前缀逐字节稳定断言通过；隐私轮（“不要使用记忆”）完整剥离全部 5 个记忆工具。
-    2. **Memory 生命周期与手改保护**：`propose_memory` 写入成功，普通学术讨论“修改消融配置”0 覆写 `userEdited` 记忆，自然纠错成功更新至新研究方向（`8.11 s`）。
-    3. **MemorySleep 归纳与零连坐失效**：真实模型合并同义预算记忆为 1 组 `duplicate`，删除同批无关语音记忆后该关联组保持 100% 有效（0% 连坐失效，`1.32 s`）。
-    4. **自进化闭环**：L1→L2→L3 程序性经验晋升后经临时 `personalContext` 注入真实模型请求，静态 System Prompt 保持纯净（`1.88 s`）。
-  - **回归验证**：`LibraryAgentTests` + `AgentTrajectoryEvalTests` 共 83 项离线测试全部通过；`swift-format lint --strict` 通过。
+  - **真实模型 7 项专项实测全部通过（`LiveHarnessMemorySleepTests`，12.66 s）**：
+    1. **Harness 多轮权限与只读并发**：真实模型连续发出并发只读批次 `["search_library", "search_reading_notes"]` 与 `["read_paper", "read_paper"]`，全轮工具成功率 100%（0 失败），多轮 KV Prompt Cache 前缀逐字节稳定断言通过；隐私轮（“不要使用记忆”）完整剥离全部 5 个记忆工具（`11.06 s`）。
+    2. **Memory 生命周期与手改保护**：`propose_memory` 写入成功，普通学术讨论“修改消融配置”0 覆写 `userEdited` 记忆，自然纠错成功更新至新研究方向（`12.66 s`）。
+    3. **MemorySleep 归纳与零连坐失效**：真实模型合并同义预算记忆为 1 组 `duplicate`，删除同批无关语音记忆后该关联组保持 100% 有效（0% 连坐失效，`0.95 s`）。
+    4. **自进化闭环**：L1→L2→L3 程序性经验晋升后经临时 `personalContext` 注入真实模型请求，静态 System Prompt 保持纯净（`2.19 s`）。
+    5. **相关论文本地去重 + 对话直驱批量导入**：本地无 `onlineSource` 的拖入 PDF 通过归一化标题与 DOI 去重，推荐结果优先排布未入库论文；对话直接发出批量导入请求后，真实模型单次调用 `prepare_import(candidate_ids:auto_start:true)` 自动串行下载并入库 2 篇新论文（`8.44 s`）。
+    6. **多篇对比 → 落成可追溯笔记**：实测揪出并修复 `create_reading_note` 4 KiB 参数上限截断中文对比表（放宽至 16 KiB）及 schema 旧文案问题；调优后真实模型 0 失败执行 `["read_paper", "read_paper"] → create_reading_note`，在主论文保存对比矩阵并自动附加可点击 `pagewise://open?paper=<uuid>&page=<1-based>` 跨论文深链（`7.36 s`）。
+    7. **免 Key 学术 Web 扩展（GitHub + OpenReview）按需门控**：常规学术问答下 `search_web` 保持隐藏；询问开源仓库/星标/审稿时自动解锁，精准召回 `Dao-AILab/flash-attention` 并声明非论文原文证据，接口限流时如实说明且不编造数据（`6.05 s`）。
+  - **回归验证**：`AcademicWebSearchAndBatchImportTests`、`AgentTests`、`LibraryAgentTests`、`AgentTrajectoryEvalTests`、`PublisherFileImportTests` 共 114 项离线测试全部通过；全仓 `swift-format lint --strict` 零警告通过。
 - **v16 书目与标签基础设施**：`LibraryState` 升至 v16，新增跨书架多对多 `paperTags` 与可选 `Paper.bibliographic`；提供 BibTeX / CSL-JSON 导入导出、Zotero / Better BibTeX 互通、APA / IEEE / GB/T 7714 引用格式化与 `tag_papers` Agent 工具。验证：`BibliographyInfrastructureTests`（v15→v16 迁移、标签去重、删除清理、BibTeX/CSL 往返）、`Batch4EnhancementTests` 通过。
 - **macOS 界面重构**：统一左右侧栏 `ZStack` 滑入/滑出与单次 inset 重排、原生工具栏左右切换按钮、阅读器与助读侧栏 56 pt 顶栏对齐、书架封面同色阴影底与返回过渡；修复侧栏开合白边与书架列数跳变。验证：`WorkspaceNavigationViewTests`、`ShelfCoverCanvasTests`、`QuickStartNavigationTests`、`ReadingNoteHoverTests`、`PDFMarginNoteTests` 等自动化和 Mac 构建通过；**实窗视觉验收待用户执行**。
 
 ### 回归验证
 - 2026-11-29 全量 **840 项**测试中 **839 项**通过；`libraryTranscriptLoadsRichAnswerOnlyAsItApproachesTheViewport` 在 no-parallel 下偶发滚动时序失败，单独复跑通过；`swift-format lint --strict` 通过；Mac `xcodebuild` 通过。
-- 真实 DeepSeek 隔离库 4 项专项抽检（Harness 多轮权限/只读并发、Memory 生命周期与手改保护、MemorySleep 零连坐、自进化 L1→L2→L3）通过，耗时 13.54 s。
+- 真实 DeepSeek 隔离库 7 项专项抽检（Harness 多轮权限/只读并发、Memory 生命周期与手改保护、MemorySleep 零连坐、自进化 L1→L2→L3、相关论文去重与对话直驱批量导入、多篇对比落笔记与跨论文深链、免 Key GitHub/OpenReview 按需搜索）全部通过，耗时 12.66 s。
 
 ### 未覆盖边界
-- 本版本尚未完成用户主导的 Mac 实窗 Computer Use 视觉验收；0.6.0 DMG 打包与 Release 发布待视觉验收后进行。
-- 未构建或验收 iPadOS（按当前约束暂缓）；真实模型仅覆盖上述 4 项专项，不覆盖所有新 UI、隐式 OCR 与论文体裁路由组合，也未做大书库长测。
+- 本版本尚未完成用户主导的 Mac 实窗 Computer Use 视觉验收（含结果卡新增的「批量导入」「对比并记笔记」按钮实际渲染检查）；0.6.0 DMG 打包与 Release 发布待视觉验收后进行。
+- 未构建或验收 iPadOS（按当前约束暂缓）；真实模型覆盖上述 7 项专项，未做大书库长测，GitHub/OpenReview 免 Key 接口受上游匿名限流影响。
 
 ---
 

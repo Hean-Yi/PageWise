@@ -286,13 +286,30 @@ extension LibraryAgent {
                 }
                 return (evidence, part.quote)
             }
-            guard let evidence = sources.first?.evidence, let paperID = evidence.paperID,
-                sources.allSatisfy({ $0.evidence.paperID == paperID }),
-                request.target == nil || request.target == paperID
-            else { throw ReaderError.message("一条阅读笔记只能标在本轮目标论文上。") }
-            var scope = try request.scope ?? reader.discussionNoteScope(for: paperID)
+            guard let firstPaperID = sources.first?.evidence.paperID else {
+                throw ReaderError.message("一条阅读笔记至少需要一处已登记的论文原文。")
+            }
+            let hostPaperID = request.target ?? request.openedPaper ?? firstPaperID
+            let primarySources = sources.filter { $0.evidence.paperID == hostPaperID }
+            let crossPaperSources = sources.filter { $0.evidence.paperID != hostPaperID }
+            let resolvedHostID = primarySources.isEmpty ? firstPaperID : hostPaperID
+            let hostSources =
+                primarySources.isEmpty
+                ? sources.filter { $0.evidence.paperID == resolvedHostID } : primarySources
+            let otherSources =
+                primarySources.isEmpty
+                ? sources.filter { $0.evidence.paperID != resolvedHostID } : crossPaperSources
+            if otherSources.isEmpty {
+                guard request.target == nil || request.target == resolvedHostID else {
+                    throw ReaderError.message("一条阅读笔记只能标在本轮目标论文上。")
+                }
+            }
+            var scope =
+                try (resolvedHostID == request.target ? request.scope : nil)
+                ?? reader.discussionNoteScope(for: resolvedHostID)
             scope.backgroundSources = recalledSources ?? ChatSourceVersions()
-            onSubject(evidence.displayTitle)
+            let hostTitle = hostSources.first?.evidence.displayTitle ?? "阅读笔记"
+            onSubject(hostTitle)
             let links = try references.map { reference -> NoteLinkRequest in
                 guard useMemory, let registered = card(reference.passage.resultID), registered.kind == .evidence,
                     registered.readingNoteID != nil,
@@ -300,14 +317,31 @@ extension LibraryAgent {
                 else { throw ReaderError.message("请先用 search_reading_notes 检索书库笔记，再引用笔记中的文字。") }
                 return NoteLinkRequest(evidence: evidence, quote: reference.passage.quote, label: reference.label)
             }
-            let linked = try await reader.attachNoteLinks(to: markdown, references: links)
+            var enrichedMarkdown = markdown
+            if !otherSources.isEmpty {
+                var crossLines: [String] = []
+                for item in otherSources {
+                    guard let otherID = item.evidence.paperID else { continue }
+                    let pagePart = item.evidence.sourcePage.map { "&page=\($0 + 1)" } ?? ""
+                    let pageLabel = item.evidence.sourcePage.map { "第 \($0 + 1) 页" } ?? "原文"
+                    let deepLink = "pagewise://open?paper=\(otherID.uuidString)\(pagePart)"
+                    if !enrichedMarkdown.contains(deepLink) {
+                        let snippet = String(item.quote.prefix(160))
+                        crossLines.append("- [《\(item.evidence.displayTitle)》\(pageLabel)](\(deepLink))：\(snippet)")
+                    }
+                }
+                if !crossLines.isEmpty {
+                    enrichedMarkdown += "\n\n### 跨论文依据\n" + crossLines.joined(separator: "\n")
+                }
+            }
+            let linked = try await reader.attachNoteLinks(to: enrichedMarkdown, references: links)
             let note = try await reader.saveDiscussionNote(
-                in: scope, sources: sources, markdown: linked.markdown,
+                in: scope, sources: hostSources, markdown: linked.markdown,
                 requestID: request.id, instruction: request.instruction, citations: linked.citations,
                 dimension: dimension)
-            var item = AgentCard(kind: .navigation, title: evidence.title)
+            var item = AgentCard(kind: .navigation, title: hostSources.first?.evidence.title ?? hostTitle)
             item.readingNoteID = note.id
-            item.paperID = paperID
+            item.paperID = resolvedHostID
             item.excerpt = String(note.anchors.first?.text.prefix(300) ?? "")
             item.sourcePage = note.anchors.first?.readingPageIndex.map { $0 + 1 }
             // The mutation has committed. Its receipt must fit even when the tool's excerpt budget is very small.
@@ -423,6 +457,28 @@ extension LibraryAgent {
             try check(epoch)
             onSubject(query)
             return try onlineResults(report.candidates, query: query, limit: limit, notice: report.notice)
+        case .searchWeb(let query, let scope, let requestedCount):
+            onSubject(query)
+            let limit = min(requestedCount ?? 6, 10)
+            let report = try await webSearch.search(query, scope: scope, limit: limit)
+            try check(epoch)
+            struct WebPayload: Encodable {
+                let ok = true
+                let sourceKind = "external_web"
+                let note = "外部网页扩展结果（GitHub / OpenReview），仅供代码、复现与评审参考，不可当作论文原文证据或写入研究记忆。"
+                let notice: String?
+                let results: [AcademicWebHit]
+
+                enum CodingKeys: String, CodingKey {
+                    case ok, note, notice, results
+                    case sourceKind = "source_kind"
+                }
+            }
+            let payload = WebPayload(notice: report.notice, results: report.hits)
+            let data = try JSONEncoder().encode(payload)
+            return AgentToolOutcome(
+                content: String(decoding: data, as: UTF8.self), cards: [],
+                truncated: false, message: report.notice)
         case .recommendRelated(let requestedCount):
             guard let seed = recommendationSeed else { throw ReaderError.message("请打开一篇论文，或从推荐卡片追问。") }
             let title = PaperTitle.display(seed.title)
@@ -434,28 +490,69 @@ extension LibraryAgent {
             return try onlineResults(
                 found, limit: limit,
                 notice: found.isEmpty ? "Semantic Scholar 未返回《\(String(title.prefix(300)))》的推荐。" : nil)
-        case .prepareImport(let id):
-            guard let candidate = candidates[id] else { throw ReaderError.message("候选ID不属于本次会话，请先在线检索。") }
-            guard candidate.canAttemptDownload else { throw ReaderError.message("请在结果卡查看来源页，取得 PDF 后在同一卡片选择文件导入。") }
-            onSubject(candidate.displayTitle)
-            var card = candidateCard(candidate, id: id)
-            if let reference = turns.last?.referencedCardID.flatMap({ self.card($0) }), reference.candidateID == id {
-                card.searchQuery = reference.searchQuery
+        case .prepareImport(let ids, let autoStart, let shelfID):
+            let shouldAutoStart = autoStart && LibraryAgent.permitsAutoImport(in: activeTurn?.question)
+            if shouldAutoStart {
+                let summary = enqueueCandidateIDs(ids, shelfID: shelfID)
+                var pairs: [(ToolRecord, AgentCard)] = []
+                for id in ids {
+                    guard let candidate = candidates[id] else { continue }
+                    let card = currentImportCard(candidateCard(candidate, id: id), candidate: candidate)
+                    pairs.append((ToolRecord(card: card, authors: candidate.authors, year: candidate.year), card))
+                }
+                guard !pairs.isEmpty else {
+                    throw ReaderError.message("候选ID不属于本次会话，请先在线检索。")
+                }
+                onSubject("批量导入 \(summary.queued) 篇")
+                let message =
+                    "已自动加入下载导入队列 \(summary.queued) 篇"
+                    + (summary.skippedImported > 0 ? "，跳过已在书库 \(summary.skippedImported) 篇" : "")
+                    + (summary.unavailable > 0 ? "，\(summary.unavailable) 篇无公开 PDF 需手动选择" : "") + "。"
+                return try result(pairs, message: message)
             }
-            if card.importState == .unprepared { card.importState = .ready }
+            var pairs: [(ToolRecord, AgentCard)] = []
+            for id in ids {
+                guard let candidate = candidates[id] else {
+                    if ids.count == 1 {
+                        throw ReaderError.message("候选ID不属于本次会话，请先在线检索。")
+                    }
+                    continue
+                }
+                guard candidate.canAttemptDownload else {
+                    if ids.count == 1 {
+                        throw ReaderError.message("请在结果卡查看来源页，取得 PDF 后在同一卡片选择文件导入。")
+                    }
+                    continue
+                }
+                if ids.count == 1 { onSubject(candidate.displayTitle) }
+                var card = candidateCard(candidate, id: id)
+                if let reference = turns.last?.referencedCardID.flatMap({ self.card($0) }),
+                    reference.candidateID == id
+                {
+                    card.searchQuery = reference.searchQuery
+                }
+                if card.importState == .unprepared { card.importState = .ready }
+                pairs.append((ToolRecord(card: card, authors: candidate.authors, year: candidate.year), card))
+            }
+            guard !pairs.isEmpty else {
+                throw ReaderError.message("候选ID不属于本次会话，请先在线检索。")
+            }
+            if ids.count > 1 { onSubject("准备导入 \(pairs.count) 篇论文") }
             let message: String
-            switch card.importState {
-            case .queued: message = "已排队，等待下载。"
-            case .downloading: message = "正在获取全文。"
-            case .importing: message = "正在解析并保存；已有导入任务。"
-            case .imported: message = "候选已在书库，可打开已有论文。"
-            case .failed: message = "上次导入失败，可在卡片重新下载或选择已取得的 PDF 入库。"
-            case .cancelled: message = "上次导入已停止，等待用户点击重试。"
-            case .unprepared, .ready: message = "读者可在卡片点击「下载并导入」。"
+            if pairs.count == 1, let card = pairs.first?.1 {
+                switch card.importState {
+                case .queued: message = "已排队，等待下载。"
+                case .downloading: message = "正在获取全文。"
+                case .importing: message = "正在解析并保存；已有导入任务。"
+                case .imported: message = "候选已在书库，可打开已有论文。"
+                case .failed: message = "上次导入失败，可在卡片重新下载或选择已取得的 PDF 入库。"
+                case .cancelled: message = "上次导入已停止，等待用户点击重试。"
+                case .unprepared, .ready: message = "读者可在卡片点击「下载并导入」。"
+                }
+            } else {
+                message = "已展示 \(pairs.count) 篇待导入论文卡片，读者可点击「批量导入」或逐篇导入。"
             }
-            return try result(
-                [(ToolRecord(card: card, authors: candidate.authors, year: candidate.year), card)],
-                message: message)
+            return try result(pairs, message: message)
         case .openPaper(let id, let page):
             let paper = try registeredPaper(id, page: page)
             onSubject(page.map { "\(paper.displayTitle) · 第 \($0) 页" } ?? paper.displayTitle)
@@ -525,13 +622,18 @@ extension LibraryAgent {
             }
             return (record, card)
         }
-        var outcome = try result(pairs, truncated: found.count > 40 || verified.count > pairs.count, message: notice)
+        // Surface unimported recommendations ahead of papers already in the local library while
+        // keeping already-imported papers registered so the agent can read/compare them directly.
+        let orderedPairs =
+            pairs.filter { $0.1.importState != .imported } + pairs.filter { $0.1.importState == .imported }
+        var outcome = try result(
+            orderedPairs, truncated: found.count > 40 || verified.count > orderedPairs.count, message: notice)
         outcome.versionCards = outcome.cards.flatMap { variants[$0.id] ?? [] }
         for card in outcome.cards + outcome.versionCards {
             if let candidate = records[card.id], let id = card.candidateID {
                 candidates[id] = candidate
                 candidateIDs[candidate.id] = id
-                if let paperID = card.paperID { paperRegistry.insert(paperID) }
+                if let paperID = card.paperID { outcome.registeredPaperIDs.insert(paperID) }
             }
         }
         return outcome

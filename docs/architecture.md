@@ -73,7 +73,7 @@ DesignSystem ──▶ SwiftUI
 | `Infrastructure/PDF/{Display,Navigation}` | 原版展示、目录、逐句提取、图表定位、规则表格提取、英文断词/署名/书目识别 |
 | `Infrastructure/Models/PDFSentenceTranslator` & `Infrastructure/Persistence/PDFSentenceTranslationStore` | 本地 PDF 逐句翻译校验与独立按页原子缓存 |
 | `Application/Reading/PDFDocumentTranslationQueue` & `UI/Application/Reading/PDFDocumentTranslationController` | 当前页优先的后台全文翻译队列与生命周期管理 |
-| `Infrastructure/Discovery/{FederatedPaperDiscovery,ScholarlyIndexes,ArxivClient,OpenAccessPDFDownloader}` | 多源并发检索、DOI 合并、相关推荐与开放全文下载 |
+| `Infrastructure/Discovery/{FederatedPaperDiscovery,ScholarlyIndexes,ArxivClient,OpenAccessPDFDownloader,AcademicWebSearch}` | 多源并发检索、DOI/标题去重、相关推荐、开放全文下载与免 Key GitHub/OpenReview 学术 Web 扩展 |
 | `Infrastructure/TeX` & `Infrastructure/HTML` | 有界静态 TeX/HTML 净化、图片与 KaTeX MathML 本地化、增量只追加 HTML 发布（`HTMLReadingStore`） |
 | `Infrastructure/Models/{AIReflowStream,AIReflowRecovery,ChatCompletionStream,NetworkTransport}` | 流式结构计划/译文校验、有界恢复与 SSE 解码 |
 | `UI/Platform/HTML/{HTMLCanvas,PDFSentenceTextCanvas,HTMLNoteBridge,HTMLNotesScript,HTMLNoteLayoutScript}` | WebKit 连续阅读、按语言独立选区、批注浮层、图片预览与页边笔记卡片 |

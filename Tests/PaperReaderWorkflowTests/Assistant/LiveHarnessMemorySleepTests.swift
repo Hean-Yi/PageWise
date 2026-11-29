@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import PaperReaderTestSupport
 import Testing
@@ -358,4 +359,216 @@ private let liveSuiteEnabled = ProcessInfo.processInfo.environment["PAGEWISE_LIV
     // Static system prompt stays pure; procedural hint rides in ephemeral personalContext on user turn.
     #expect(!systemMsg.contains("隐式执行经验"))
     #expect(userMsg.contains("隐式执行经验"))
+}
+
+/// Live Test 5: On-demand keyless academic `search_web` (GitHub + OpenReview) stays hidden on
+/// normal turns and executes live when the reader asks for code repos or OpenReview discussions.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func liveWebSearchOnDemandGitHubAndOpenReview() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+
+    let observer = LiveObservingAgentClient()
+    let agent = LibraryAgent(reader: reader, client: observer)
+
+    // 5A: Normal question -> `search_web` MUST NOT be advertised.
+    agent.send("用一句话解释 KV Cache 的作用。")
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let normalTools = try #require(observer.recordedRequests.first?.tools)
+    #expect(!normalTools.contains("search_web"))
+
+    // 5B: Explicit GitHub / OpenReview question -> `search_web` unlocks and runs live!
+    observer.resetObservations()
+    agent.send("帮我查一下 FlashAttention 的官方 GitHub 开源代码仓库链接和星标情况，使用 search_web 工具。")
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let turn = try #require(agent.turns.last)
+    let webTools = try #require(observer.recordedRequests.first?.tools)
+    print(
+        "LIVE_WEB_SEARCH",
+        "unlocked=\(webTools.contains("search_web"))",
+        "activities=\(turn.activities.map { "\($0.toolName):\($0.status)" })",
+        "answerPreview=\(String(turn.answer.prefix(120)))")
+    #expect(webTools.contains("search_web"))
+    #expect(turn.error == nil)
+    #expect(turn.activities.contains { $0.toolName == "search_web" && $0.status == .succeeded })
+    #expect(turn.answer.lowercased().contains("github") || turn.answer.lowercased().contains("flash"))
+}
+
+/// Live Test 6: Local dragged-PDF dedup + multi-paper comparison saved directly into a ReadingNote
+/// with clickable cross-paper `pagewise://open` deep links.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func liveMultiPaperComparisonNoteAndLocalDedup() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try AttentionFixture.write(to: root.appendingPathComponent("paper_a.pdf"))
+    try AttentionFixture.write(to: root.appendingPathComponent("paper_b.pdf"))
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+
+    let textA = "FlashAttention uses tiling in SRAM to avoid materializing the N by N attention matrix in HBM."
+    let textB = "PagedAttention partitions KV cache into non-contiguous memory blocks to eliminate fragmentation."
+    let paperA = Paper(
+        title: "FlashAttention: Fast and Memory-Efficient Exact Attention", digest: "local-a",
+        originalPath: "paper_a.pdf", pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: textA)], warnings: [], canReflow: true)
+    let paperB = Paper(
+        title: "PagedAttention: Efficient Memory Management for LLM Serving", digest: "local-b",
+        originalPath: "paper_b.pdf", pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: textB)], warnings: [], canReflow: true)
+    try writeLivePDF(text: textA, to: root.appendingPathComponent("paper_a.pdf"))
+    try writeLivePDF(text: textB, to: root.appendingPathComponent("paper_b.pdf"))
+    reader.state.papers = [paperA, paperB]
+    reader.select(paperA.id)
+    _ = await reader.save()
+
+    // Verify local-dragged PDF dedup matches by normalized title even without onlineSource.
+    let onlineDup = PaperCandidate(
+        id: "https://arxiv.org/abs/2205.14135",
+        title: "flashattention: fast and memory-efficient exact attention",
+        authors: "Tri Dao", year: "2022",
+        pdfURL: URL(string: "https://arxiv.org/pdf/2205.14135.pdf"),
+        source: .arxiv)
+    #expect(reader.importedPaperID(for: onlineDup) == paperA.id)
+
+    let observer = LiveObservingAgentClient()
+    let agent = LibraryAgent(reader: reader, client: observer)
+    agent.sendComparisonNoteRequest(paperIDs: [paperA.id, paperB.id])
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+
+    let turn = try #require(agent.turns.last)
+    let savedNote = reader.state.readingNotes.first { $0.deletedAt == nil }
+    let failedTools =
+        observer.recordedRequests.last?.messages
+        .filter { $0.role == "tool" && ($0.content?.contains(#""ok":false"#) == true) }
+        .compactMap(\.content) ?? []
+    print(
+        "LIVE_COMPARE_NOTE",
+        "activities=\(turn.activities.map { "\($0.toolName):\($0.status)" })",
+        "failedTools=\(failedTools)",
+        "noteSaved=\(savedNote != nil)",
+        "hasCrossLink=\(savedNote?.markdown.contains("pagewise://open") == true)",
+        "error=\(turn.error ?? "none")")
+    #expect(turn.error == nil)
+    #expect(turn.activities.contains { $0.toolName == "create_reading_note" && $0.status == .succeeded })
+    #expect(savedNote != nil)
+    #expect(savedNote?.markdown.contains("pagewise://open?paper=\(paperB.id.uuidString)") == true)
+}
+
+private func writeLivePDF(text: String, to url: URL) throws {
+    var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+    guard let context = CGContext(url as CFURL, mediaBox: &box, nil) else {
+        throw ReaderError.message("无法生成测试 PDF。")
+    }
+    context.beginPDFPage(nil)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+    let attributed = NSAttributedString(
+        string: text,
+        attributes: [.font: NSFont.systemFont(ofSize: 12)])
+    attributed.draw(in: CGRect(x: 48, y: 600, width: 516, height: 140))
+    NSGraphicsContext.restoreGraphicsState()
+    context.endPDFPage()
+    context.closePDF()
+}
+
+private struct LiveFixtureBatchDiscovery: PaperDiscovery {
+    let candidates: [PaperCandidate]
+
+    func search(_ query: String) async throws -> [PaperCandidate] { candidates }
+
+    func related(title: String, sourceID: String?, limit: Int) async throws -> [PaperCandidate] {
+        Array(candidates.prefix(limit))
+    }
+
+    func download(_ candidate: PaperCandidate) async throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let pdf = dir.appendingPathComponent("fixture.pdf")
+        try AttentionFixture.write(to: pdf)
+        var data = try Data(contentsOf: pdf)
+        data.append(Data("\n% \(candidate.id)\n".utf8))
+        try data.write(to: pdf, options: .atomic)
+        return pdf
+    }
+}
+
+/// Live Test 7: Related-paper local dedup + dialogue-driven batch auto-import via real DeepSeek.
+@Test(.enabled(if: LiveDeepSeekConfig.load() != nil))
+@MainActor func liveDialogueDrivenBatchImportAndDedup() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try AttentionFixture.write(to: root.appendingPathComponent("seed.pdf"))
+    try AttentionFixture.write(to: root.appendingPathComponent("ring.pdf"))
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+    let localSeed = Paper(
+        title: "FlashAttention: Fast and Memory-Efficient Exact Attention",
+        digest: "local-seed-dedup", originalPath: "seed.pdf", pageCount: 2,
+        blocks: [TextBlock(sourcePage: 0, text: "FlashAttention uses SRAM tiling.")],
+        warnings: [], canReflow: true)
+    let localExisting = Paper(
+        title: "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+        digest: "local-existing-dedup", originalPath: "ring.pdf", pageCount: 2,
+        blocks: [TextBlock(sourcePage: 0, text: "Ring Attention overlaps communication and attention.")],
+        warnings: [], canReflow: true)
+    reader.state.papers = [localSeed, localExisting]
+    reader.select(localSeed.id)
+    _ = await reader.save()
+
+    let dupCandidate = PaperCandidate(
+        id: "https://arxiv.org/abs/2310.01889",
+        title: "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+        authors: "Hao Liu", year: "2023",
+        pdfURL: URL(string: "https://arxiv.org/pdf/2310.01889.pdf"), source: .arxiv)
+    let newOne = PaperCandidate(
+        id: "https://arxiv.org/abs/2307.08691",
+        title: "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+        authors: "Tri Dao", year: "2023",
+        pdfURL: URL(string: "https://arxiv.org/pdf/2307.08691.pdf"), source: .arxiv)
+    let newTwo = PaperCandidate(
+        id: "https://arxiv.org/abs/2407.08608",
+        title: "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision",
+        authors: "Jay Shah", year: "2024",
+        pdfURL: URL(string: "https://arxiv.org/pdf/2407.08608.pdf"), source: .arxiv)
+    let discovery = LiveFixtureBatchDiscovery(candidates: [dupCandidate, newOne, newTwo])
+    let observer = LiveObservingAgentClient()
+    let agent = LibraryAgent(reader: reader, client: observer, discovery: discovery)
+
+    // Turn 1: Recommend related papers -> should dedup localExisting and put unimported first.
+    agent.send("请为当前这篇论文推荐相关论文。")
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let turn1 = try #require(agent.turns.last)
+    #expect(turn1.error == nil)
+    #expect(turn1.activities.contains { $0.toolName == "recommend_related" && $0.status == .succeeded })
+
+    // Turn 2: Ask agent to batch-import the two unimported papers directly.
+    agent.send("请帮我把那两篇还没入库的 FlashAttention 相关论文全部批量导入书库。")
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    for _ in 0..<120 where !agent.importTasks.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+
+    let turn2 = try #require(agent.turns.last)
+    let importedCount = reader.state.papers.count
+    print(
+        "LIVE_BATCH_IMPORT",
+        "t1=\(turn1.activities.map { "\($0.toolName):\($0.status)" })",
+        "t2=\(turn2.activities.map { "\($0.toolName):\($0.status)" })",
+        "papers=\(importedCount)",
+        "error=\(turn2.error ?? "none")")
+    #expect(turn2.error == nil)
+    #expect(turn2.activities.contains { $0.toolName == "prepare_import" && $0.status == .succeeded })
+    #expect(importedCount >= 3)
 }

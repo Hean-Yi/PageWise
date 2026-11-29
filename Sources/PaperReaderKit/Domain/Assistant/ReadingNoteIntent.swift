@@ -47,7 +47,7 @@ public enum ReadingNoteIntent {
         let command = text.replacingOccurrences(of: prefix, with: "", options: .regularExpression)
         guard !contains(#"^(?:解释|介绍|谈谈|讲讲|告诉我|分析|示范|举例|比较|评价|翻译|复述|检查|模拟|怎么|如何|为什么)"#, in: command)
         else { return false }
-        let target = #"(?:阅读|论文|本地)?笔记(?:里|中)?(?=$|[，,、。.!！；;：:\s吗？?]|并|然后|同时|标|贴|附|在)"#
+        let target = #"(?:阅读|论文|本地|对比|比较)?笔记(?:里|中)?(?=$|[，,、。.!！；;：:\s吗？?]|并|然后|同时|标|贴|附|在)"#
         let writeNote =
             #"(?:写|做|作|记|存|保存|记录|整理|添加|新建|创建|生成|归入)(?:为|成|入|到|下|进|一条|一个|一则|一份|一篇|一下|个|条|上|一|我的|在原文旁|\s)*"# + target
         if contains(#"^(?:写|保存|生成|整理|添加|创建)(?:一篇|一份|一条|个)?(?:全文|全篇|整篇论文|论文)(?:总结|综述|总结性)(?:的)?笔记"#, in: command) {

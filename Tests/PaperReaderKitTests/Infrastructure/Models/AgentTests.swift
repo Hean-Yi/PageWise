@@ -40,7 +40,8 @@ private actor AgentWireTransport: HTTPTransport {
     let definitions = try #require(body["tools"] as? [[String: Any]]).compactMap { $0["function"] as? [String: Any] }
     #expect(
         Set(definitions.compactMap { $0["name"] as? String }) == [
-            "search_library", "read_paper", "search_online", "prepare_import", "open_paper", "present_results",
+            "search_library", "read_paper", "search_online", "search_web", "prepare_import", "open_paper",
+            "present_results",
             "ask_user", "create_reading_note", "close_read_paper", "search_reading_notes", "recommend_related",
             "list_library", "create_shelf", "rename_shelf", "move_papers", "tag_papers", "prepare_local_import",
             "prepare_delete_shelf", "prepare_delete_paper", "research_overview", "propose_research_question",

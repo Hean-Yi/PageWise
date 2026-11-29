@@ -207,6 +207,7 @@ struct AgentProcessView: View {
         case "search_library": "检索书库"
         case "search_reading_notes": "检索笔记"
         case "search_online": "在线检索论文"
+        case "search_web": "检索外部学术扩展（GitHub / OpenReview）"
         case "recommend_related": "检索相关论文"
         case "read_paper": "阅读原文"
         case "prepare_import": "准备导入"

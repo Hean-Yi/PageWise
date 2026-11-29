@@ -6,17 +6,78 @@ struct AgentImportRequest {
     let candidate: PaperCandidate
     /// Present only for a file the reader selected for this specific result.
     let selectedPDF: URL?
+    let shelfID: UUID?
     let requestedAt = Date()
 }
 
 extension LibraryAgent {
     public func confirmImport(cardID: UUID) {
-        enqueueImport(cardID: cardID, selectedPDF: nil)
+        enqueueImport(cardID: cardID, selectedPDF: nil, shelfID: nil)
+    }
+
+    @discardableResult
+    public func batchImport(cardIDs: [UUID], shelfID: UUID? = nil) -> Int {
+        var started = 0
+        for cardID in cardIDs {
+            guard let card = card(cardID), card.kind == .onlineCandidate,
+                card.canAttemptDownload, card.importState != .imported,
+                let id = card.candidateID, importTasks[id] == nil,
+                !queuedImports.contains(where: { $0.id == id })
+            else { continue }
+            enqueueImport(cardID: cardID, selectedPDF: nil, shelfID: shelfID)
+            started += 1
+        }
+        return started
+    }
+
+    public func cancelBatchImport(cardIDs: [UUID]) {
+        for cardID in cardIDs {
+            cancelImport(cardID: cardID)
+        }
+    }
+
+    func enqueueCandidateIDs(_ ids: [String], shelfID: UUID? = nil)
+        -> (queued: Int, skippedImported: Int, unavailable: Int)
+    {
+        var queued = 0
+        var skippedImported = 0
+        var unavailable = 0
+        for id in ids {
+            guard let candidate = candidates[id] else {
+                unavailable += 1
+                continue
+            }
+            if let existingID = importedPapers[id]
+                ?? reader.importedPaperID(for: candidate, includeUserLinked: !candidate.canDownload)
+            {
+                paperRegistry.insert(existingID)
+                updateCandidateCards(id, state: .imported, paperID: existingID)
+                skippedImported += 1
+                continue
+            }
+            guard candidate.canAttemptDownload else {
+                unavailable += 1
+                continue
+            }
+            guard importTasks[id] == nil, !queuedImports.contains(where: { $0.id == id }) else {
+                queued += 1
+                continue
+            }
+            let request = AgentImportRequest(id: id, candidate: candidate, selectedPDF: nil, shelfID: shelfID)
+            if importTasks.isEmpty {
+                startImport(request)
+            } else {
+                queuedImports.append(request)
+                updateCandidateCards(id, state: .queued)
+            }
+            queued += 1
+        }
+        return (queued, skippedImported, unavailable)
     }
 
     func importPublisherPDF(_ url: URL, cardID: UUID) {
         guard url.isFileURL else { return }
-        enqueueImport(cardID: cardID, selectedPDF: url)
+        enqueueImport(cardID: cardID, selectedPDF: url, shelfID: nil)
     }
 
     func publisherFileSelectionFailed(_ error: Error, cardID: UUID) {
@@ -51,7 +112,7 @@ extension LibraryAgent {
         return card
     }
 
-    private func enqueueImport(cardID: UUID, selectedPDF: URL?) {
+    private func enqueueImport(cardID: UUID, selectedPDF: URL?, shelfID: UUID?) {
         guard let card = card(cardID), card.kind == .onlineCandidate,
             let id = card.candidateID, let candidate = candidates[id]
         else { return }
@@ -67,7 +128,7 @@ extension LibraryAgent {
             guard !card.hasDownload || card.importState == .failed else { return }
         }
         guard importTasks[id] == nil, !queuedImports.contains(where: { $0.id == id }) else { return }
-        let request = AgentImportRequest(id: id, candidate: candidate, selectedPDF: selectedPDF)
+        let request = AgentImportRequest(id: id, candidate: candidate, selectedPDF: selectedPDF, shelfID: shelfID)
         guard importTasks.isEmpty else {
             queuedImports.append(request)
             updateCandidateCards(id, state: .queued)
@@ -123,8 +184,8 @@ extension LibraryAgent {
         while reader.isImporting { try await Task.sleep(for: .milliseconds(200)) }
         try checkImport(request.id, token: token, epoch: epoch)
         let paperIDs = await reader.importURLs(
-            [download.pdfURL], selectAfterImport: false, metadata: download.candidate, onlineDownload: download,
-            requestedAt: request.requestedAt)
+            [download.pdfURL], selectAfterImport: false, metadata: download.candidate, shelfID: request.shelfID,
+            onlineDownload: download, requestedAt: request.requestedAt)
         if let paperID = paperIDs.first { return paperID }
         try checkImport(request.id, token: token, epoch: epoch)
         throw ReaderError.message("论文导入未完成；请检查 PDF 或本地存储后重试。")

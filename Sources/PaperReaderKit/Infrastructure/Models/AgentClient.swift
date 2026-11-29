@@ -167,7 +167,7 @@ public struct AgentClient: AgentCompleting {
                 guard call.type == "function", !call.id.isEmpty, call.id.utf8.count <= 128,
                     !call.id.contains(where: \.isWhitespace), batchIDs.insert(call.id).inserted,
                     !call.function.name.isEmpty, call.function.name.utf8.count <= 128,
-                    call.function.arguments.utf8.count <= limits.maxArgumentBytes
+                    call.function.arguments.utf8.count <= limits.maxArgumentBytes(for: call.function.name)
                 else { throw ReaderError.message("模型工具调用标识、类型或参数长度无效。") }
                 if !allIDs.insert(call.id).inserted {
                     var salt = 2
@@ -460,17 +460,39 @@ public struct AgentClient: AgentCompleting {
                         description: "Start with 3 hits for a known title. For discovery, size to the request."),
                 ], ["query"]),
             make(
+                "search_web",
+                "Search external academic web extensions: GitHub repositories (official code/checkpoints/reproductions) and OpenReview (peer reviews/rebuttals). External web results are supplementary references only, never primary paper evidence.",
+                [
+                    "query": .init(
+                        type: "string",
+                        description: "Concise 2-5 keywords (paper title, method, or repo name) for GitHub/OpenReview"),
+                    "source": .init(
+                        type: "string", description: "Default all. Restrict to github or openreview when specified.",
+                        choices: ["all", "github", "openreview"]),
+                    "limit": .init(type: "integer", description: "Number of results (1-10, default 6)"),
+                ], ["query"]),
+            make(
                 "recommend_related",
                 "Find related work on Semantic Scholar using the current paper or reader-selected card. The app supplies the seed.",
                 ["limit": .init(type: "integer", description: "Number of candidates to inspect")], []),
             make(
                 "prepare_import",
-                "Use an existing candidate_id directly to show a download card. On click the app retrieves a public full text if available and imports it.",
+                "Prepare download/import cards for one or more registered candidate_ids. Set auto_start=true ONLY when the reader explicitly instructs you to import/download them now; otherwise show clickable cards.",
                 [
                     "candidate_id": .init(
-                        type: "string", description: "Registered candidate ID from a search or recommendation")
+                        type: "string", description: "Single registered candidate ID from a search or recommendation"),
+                    "candidate_ids": .init(
+                        type: "array",
+                        description: "Up to 12 registered candidate IDs for batch import",
+                        items: .init(type: "string")),
+                    "auto_start": .init(
+                        type: "boolean",
+                        description:
+                            "Set true only when the reader explicitly asked to download/import now; queues serial download automatically."
+                    ),
+                    "shelf_id": shelfID,
                 ],
-                ["candidate_id"]),
+                []),
             make(
                 "open_paper",
                 "Create a clickable navigation card for a registered local paper. Does not change the current reading position.",
@@ -484,7 +506,7 @@ public struct AgentClient: AgentCompleting {
                 ["paper_id": .init(type: "string", description: "Registered local paper ID")], ["paper_id"]),
             make(
                 "create_reading_note",
-                "Save a local reading note and mark its exact supporting passages. Only on the reader's explicit instruction. Call alone, once, for one paper.",
+                "Save a local reading note and mark its exact supporting passages. Supports single-paper and multi-paper comparison notes (passages from other compared papers become clickable deep links automatically). Only on explicit instruction. Call alone, once.",
                 [
                     "markdown": .init(
                         type: "string",
@@ -509,7 +531,7 @@ public struct AgentClient: AgentCompleting {
                     "sources": .init(
                         type: "array",
                         description:
-                            "One to eight exact original passages in the target paper, from read_paper or search_library.",
+                            "One to eight exact original passages from read_paper or search_library. For multi-paper comparisons, include passages from the primary paper and each compared paper.",
                         items: .init(
                             type: "object",
                             properties: [

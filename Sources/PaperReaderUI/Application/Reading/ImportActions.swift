@@ -35,11 +35,14 @@ struct PublicationAbstractFill {
 
 extension ReaderModel {
     /// A downloadable result can require a verified source so a user-linked bibliography entry can still gain one.
+    /// Matches by candidateID/sourceURL, normalized DOI, normalized title (so locally dragged PDFs are detected),
+    /// and optionally user-linked publication URLs.
     public func importedPaperID(
         for candidate: PaperCandidate, includeUserLinked: Bool = true,
         matching isInScope: (Paper) -> Bool = { _ in true }
     ) -> UUID? {
-        guard let id = candidate.verified?.id else { return nil }
+        guard let verified = candidate.verified else { return nil }
+        let id = verified.id
         if let downloaded = state.papers.first(where: {
             ($0.sourceURL == id || $0.onlineSource?.candidateID == id) && !pendingImportIDs.contains($0.id)
                 && isInScope($0)
@@ -47,9 +50,33 @@ extension ReaderModel {
             return downloaded.id
         }
         guard includeUserLinked else { return nil }
-        return state.papers.first {
+        if let linked = state.papers.first(where: {
             $0.linkedPublicationURLs?.contains(id) == true && !pendingImportIDs.contains($0.id) && isInScope($0)
-        }?.id
+        }) {
+            return linked.id
+        }
+        if let candidateDOI = (verified.doi ?? BibTeXFormatter.extractDOI(from: verified.landingURL?.absoluteString))?
+            .lowercased(), !candidateDOI.isEmpty
+        {
+            if let byDOI = state.papers.first(where: { paper in
+                guard !pendingImportIDs.contains(paper.id), isInScope(paper) else { return false }
+                let paperDOI =
+                    (paper.bibliographic?.doi ?? BibTeXFormatter.extractDOI(from: paper.sourceURL))?.lowercased()
+                return paperDOI == candidateDOI
+            }) {
+                return byDOI.id
+            }
+        }
+        let normalizedCandidateTitle = ArxivClient.normalized(verified.title)
+        if normalizedCandidateTitle.count >= 8 {
+            if let byTitle = state.papers.first(where: { paper in
+                guard !pendingImportIDs.contains(paper.id), isInScope(paper) else { return false }
+                return ArxivClient.normalized(paper.title) == normalizedCandidateTitle
+            }) {
+                return byTitle.id
+            }
+        }
+        return nil
     }
 
     @discardableResult public func importPublisherPDF(
