@@ -701,7 +701,10 @@ public final class LibraryAgent {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if error is ReaderError {
+                if error is ReaderError,
+                    let message = (error as? ReaderError)?.localizedDescription,
+                    message.contains("参数") || message.contains("单独调用") || message.contains("未登记")
+                {
                     self.reader.recordProceduralSignal(
                         .toolValidationError, shelfID: self.reader.activeShelfID, target: call.function.name)
                 }
@@ -723,6 +726,15 @@ public final class LibraryAgent {
             switch results[index] {
             case .success(let outcome):
                 do {
+                    if !outcome.registeredPaperIDs.isEmpty {
+                        paperRegistry.formUnion(outcome.registeredPaperIDs)
+                    }
+                    if let recalled = outcome.recalledVersions {
+                        remember(recalled)
+                    }
+                    if let brief = outcome.researchBrief {
+                        lastResearchBrief = brief
+                    }
                     if outcome.changedResearchOverview {
                         changedOverview = true
                         history.removeAll()
@@ -878,10 +890,10 @@ public final class LibraryAgent {
         if let turn = activeTurn, permitsResearchProposal(in: turn) {
             additions.insert("propose_research_question")
         }
+        let hasActiveResearchMemory = reader.state.memories.contains { $0.isActive && !$0.isResponsePreference }
         if let turn = activeTurn, ReaderPreference.permitsRecall(turn.question),
             !ResearchQuestionProposal.isRecallRequest(turn.question),
-            reader.state.memories.contains(where: { $0.isActive && !$0.isResponsePreference })
-                || ReaderModel.hasExplicitForgetIntent(turn.question)
+            hasActiveResearchMemory || ReaderModel.hasExplicitForgetIntent(turn.question)
         {
             additions.insert("forget_memory")
         }
@@ -894,7 +906,10 @@ public final class LibraryAgent {
                 || (!ResearchQuestionProposal.isOperational(turn.question)
                     && ReaderPreference.declaredClauses(in: turn.question).isEmpty)
         {
-            additions.formUnion(["propose_memory", "revise_memory"])
+            additions.insert("propose_memory")
+            if hasActiveResearchMemory || ReaderModel.hasExplicitRevisionIntent(turn.question) {
+                additions.insert("revise_memory")
+            }
         }
         if let noteRequest {
             additions.insert(
@@ -910,6 +925,9 @@ public final class LibraryAgent {
             additions: additions, exclusions: exclusions, hardCap: limits.availableToolNames)
     }
 
+    private static let researchQuestionIntentRegex = try! NSRegularExpression(
+        pattern: #"(?i)研究问题|待查|可追踪|追踪|追问|值得追|research\s+question|open\s+question|research\s+focus"#)
+
     func permitsResearchProposal(in turn: AgentTurn) -> Bool {
         guard ReaderPreference.permitsExtraction(turn.question),
             !ResearchQuestionProposal.isOperational(turn.question),
@@ -921,6 +939,11 @@ public final class LibraryAgent {
         if ReadingNoteIntent.isRequested(turn.question) || CloseReadingIntent.isRequested(turn.question) {
             return false
         }
+        let hasQuestionIntent =
+            ReaderPreference.hasResearchIntentClause(in: turn.question)
+            || Self.researchQuestionIntentRegex.firstMatch(
+                in: turn.question, range: NSRange(turn.question.startIndex..., in: turn.question)) != nil
+        guard hasQuestionIntent else { return false }
         return !turn.activities.contains {
             ["present_results", "research_overview"].contains($0.toolName) && $0.status == .succeeded
         }

@@ -10,6 +10,9 @@ struct AgentToolOutcome: Sendable {
     var presentation: [AgentPresentedResult]?
     var versionCards: [AgentCard] = []
     var changedResearchOverview = false
+    var registeredPaperIDs: Set<UUID> = []
+    var recalledVersions: ChatSourceVersions?
+    var researchBrief: ResearchBrief?
 }
 
 struct AgentRecommendationSeed: Sendable {
@@ -62,7 +65,10 @@ extension LibraryAgent {
         try check(epoch)
         let useMemory = activeTurn.map { ReaderPreference.permitsRecall($0.question) } ?? true
         if !useMemory,
-            ["research_overview", "search_reading_notes", "propose_research_question"].contains(call.function.name)
+            [
+                "research_overview", "search_reading_notes", "propose_research_question",
+                "propose_memory", "revise_memory", "forget_memory",
+            ].contains(call.function.name)
         {
             throw ReaderError.message("本轮已跳过个人记忆。")
         }
@@ -337,7 +343,10 @@ extension LibraryAgent {
             onSubject(query)
             let limit = min(max(0, limits.maxResults), 20)
             let papers = reader.state.papers.filter { !reader.pendingImportIDs.contains($0.id) }
-            let matches = try await reader.paperSearchIndex.search(query, papers: papers, limit: limit + 1)
+            let matches = try await reader.paperSearchIndex.search(
+                query, papers: papers, limit: limit + 1,
+                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier,
+                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier)
             try check(epoch)
             let pageCounts = Dictionary(
                 reader.state.papers.lazy.filter { !self.reader.pendingImportIDs.contains($0.id) }.map {
@@ -359,8 +368,8 @@ extension LibraryAgent {
                     card
                 )
             }
-            let outcome = try result(pairs, truncated: hits.count > limit)
-            paperRegistry.formUnion(outcome.cards.compactMap(\.paperID))
+            var outcome = try result(pairs, truncated: hits.count > limit)
+            outcome.registeredPaperIDs.formUnion(outcome.cards.compactMap(\.paperID))
             return outcome
         case .searchReadingNotes(let query):
             onSubject(query)
@@ -379,8 +388,8 @@ extension LibraryAgent {
                 card.excerpt = hit.text
                 return (ToolRecord(card: card), card)
             }
-            let outcome = try result(pairs, truncated: hits.count > limit)
-            paperRegistry.formUnion(outcome.cards.compactMap(\.paperID))
+            var outcome = try result(pairs, truncated: hits.count > limit)
+            outcome.registeredPaperIDs.formUnion(outcome.cards.compactMap(\.paperID))
             return outcome
         case .readPaper(let id, let page):
             let paper = try registeredPaper(id, page: page)
@@ -719,7 +728,9 @@ extension LibraryAgent {
                 if case .shelf(let id) = scope { id } else { reader.activeShelfID }
             let found = try await reader.researchMemory.relevant(
                 to: query, paperID: scopePaperID, shelfID: scopeShelfID, scope: scope, state: reader.state,
-                excluding: reader.pendingImportIDs)
+                excluding: reader.pendingImportIDs,
+                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier,
+                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier)
             try check(epoch)
             let effective = try await reader.effectiveSleepMemory(
                 question: query, paperID: scopePaperID, recalled: found, scope: scope)
@@ -796,18 +807,19 @@ extension LibraryAgent {
             bytes = try payload()
             shortened = true
         }
+        var recalledVersions: ChatSourceVersions?
+        var registeredIDs: Set<UUID> = []
         if !sources.isEmpty {
             var recalled = ChatSourceVersions()
             recalled.sleepRevision = reader.memorySleep.edition.revision
             for memory in sources { recalled.include(memory) }
-            // Keep the earliest revision when two calls recall the same item in one transcript.
-            remember(recalled)
-            paperRegistry.formUnion(records.compactMap(\.paperID))
+            recalledVersions = recalled
+            registeredIDs.formUnion(records.compactMap(\.paperID))
         }
-        lastResearchBrief = brief
         onSubject(query == nil ? "研究方向锚点" : "长期研究记忆")
         return AgentToolOutcome(
             content: String(decoding: bytes, as: UTF8.self), cards: [],
-            truncated: shortened || overview.shelfCount > overview.topics.count, message: nil)
+            truncated: shortened || overview.shelfCount > overview.topics.count, message: nil,
+            registeredPaperIDs: registeredIDs, recalledVersions: recalledVersions, researchBrief: brief)
     }
 }

@@ -694,7 +694,10 @@ extension ReaderModel {
                 guard useMemory else { throw ReaderError.message("本轮已跳过个人记忆。") }
                 let others = state.papers.filter { $0.id != paper.id && !pendingImportIDs.contains($0.id) }
                 guard !others.isEmpty else { return .searchLibrary([]) }
-                let matches = try await paperSearchIndex.search(query, papers: others, limit: 5)
+                let matches = try await paperSearchIndex.search(
+                    query, papers: others, limit: 5,
+                    lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier,
+                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier)
                 try Task.checkCancellation()
                 let resolved = matches.compactMap { hit -> PaperAssistantToolOutcome.LibraryHit? in
                     guard !hit.excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
