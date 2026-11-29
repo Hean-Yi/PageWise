@@ -50,7 +50,7 @@ DesignSystem ──▶ SwiftUI
 ## 2. 核心子系统与文件映射
 
 ### 持久化与快照迁移（SQLite）
-`LibraryStore` 采用 SQLite 记录表事务存储（论文、笔记、标注、对话、记忆、阅读事件、书签与每篇工作区独立表保存），配合代次校验防止多实例陈旧覆盖。`ReaderModel` 维护串行保存队列，按最新内存状态增量编码变更。
+`LibraryStore` 采用 SQLite 记录表事务存储（论文、笔记、标注、对话、记忆、阅读事件、书签与每篇工作区独立表保存），在 actor 内复用持久长连接（`WAL`、`busy_timeout=5000`、`temp_store=MEMORY`、`synchronous=NORMAL`）并配合代次校验防止多实例陈旧覆盖。`PDFImporter` 采用 256 KiB 分块流式 SHA-256 与 APFS 零拷贝写入。`ReaderModel` 维护串行保存队列及基于 `stateRevision` 的 `papersByID` $O(1)$ 缓存索引，按最新内存状态增量编码变更。
 
 | 快照版本 | 显式迁移内容 |
 | --- | --- |
@@ -83,7 +83,7 @@ DesignSystem ──▶ SwiftUI
 - 原始 PDF 与已发布 HTML 块不可变；旧版本通过 `RetainedReading` 保留读取与定位兼容。
 
 ### Agent 编排、混合检索与研究记忆
-- **统一循环、Harness 与压缩**：`AgentLoopRunner`、`AgentContextCompactor` 与 `AgentHarness`（`AgentProfile` / `AgentToolGroup` / `AgentBatchDispatcher` / `AgentToolCatalogCache`，位于 `PaperReaderKit/Application/Assistant`）由书库助理与论文助读共用，负责声明式模式工具集、工具 Schema 字节缓存、有界多轮工具调用、Prompt Cache 稳定前缀、渐进上下文压缩、同轮只读工具并发与 `propose_memory` 事务提交；两处助理通过 `AgentMemoryToolExecutor` 共用记忆工具回执协议。
+- **统一循环、Harness 与压缩**：`AgentLoopRunner`、`AgentContextCompactor`（$O(N)$ 增量字节预算）与 `AgentHarness`（`AgentProfile` / `AgentToolGroup` / `AgentBatchDispatcher` / `AgentToolCatalogCache`，位于 `PaperReaderKit/Application/Assistant`）由统一科研助理共用，负责声明式模式工具集、工具 Schema 字节缓存、有界多轮工具调用、Prompt Cache 稳定前缀、跨轮重复 `tool_call.id` 兼容加盐、渐进上下文压缩、混合批次只读并发+写操作串行调度与 `propose_memory` 事务提交；两处入口通过 `ReaderModel.composePersonalContext` 与 `AgentMemoryToolExecutor` 共用上下文与记忆回执协议。
 - **模型兼容与思考流**：`ModelCapabilities` 集中管理各模型家族与端点的参数兼容；`ChatCompletionStream` 支持 `reasoning_content` 与全程 `<think>/<thought>/<thinking>` 增量路由。
 - **设备端检索**：`DeviceSemanticEncoder` 优先加载随包内置的 4-bit Core ML 模型；`SemanticPassageIndex` 与紧凑行主序矩阵 `SemanticVectorMatrix`（`vDSP_mmul` 整批打分）负责派生向量与冷启动覆盖度门控，7 类派生向量通过命名空间收敛至单一 `DerivedIndexes/vectors.sqlite`（WAL 模式、rowid 行表 + 16 KiB 页与大命名空间线性表扫描，自动原地迁移旧 `vectors_ns`）；`LibraryFTSIndex` 提供 SQLite `FTS5` BM25 论文检索；`Retriever` 融合词项与语义候选（单篇上限提升至 2,000 段）。
 - **研究记忆与定期整理**：主库事务内写入 `research_events` 并推进 `research_generation`，`ResearchBriefIndex` 按水位增量更新简报；`MemoryItem` 支持双时态窗口、显著性衰减与 `revisionFingerprint` 乐观校验；`MemorySleepSession` 与 `NoteReviewSession` 分别负责空闲记忆整理与定期静默笔记修订。

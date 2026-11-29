@@ -5,7 +5,13 @@ import Foundation
 public actor LibraryStore {
     private final class ConnectionHandle: @unchecked Sendable {
         let pointer: OpaquePointer
-        init(_ pointer: OpaquePointer) { self.pointer = pointer }
+        let device: dev_t
+        let inode: ino_t
+        init(_ pointer: OpaquePointer, device: dev_t, inode: ino_t) {
+            self.pointer = pointer
+            self.device = device
+            self.inode = inode
+        }
         deinit { sqlite3_close(pointer) }
     }
 
@@ -16,9 +22,12 @@ public actor LibraryStore {
 
     private func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
         let db: OpaquePointer
-        if let existing = connection {
+        var info = stat()
+        let existsOnDisk = stat(databaseURL.path, &info) == 0
+        if let existing = connection, existsOnDisk, existing.device == info.st_dev, existing.inode == info.st_ino {
             db = existing.pointer
         } else {
+            connection = nil
             var pointer: OpaquePointer?
             guard
                 sqlite3_open_v2(
@@ -32,7 +41,12 @@ public actor LibraryStore {
             sqlite3_busy_timeout(opened, 5000)
             _ = try? Self.execute(opened, "PRAGMA temp_store=MEMORY")
             _ = try? Self.execute(opened, "PRAGMA synchronous=NORMAL")
-            connection = ConnectionHandle(opened)
+            var openedInfo = stat()
+            if stat(databaseURL.path, &openedInfo) == 0 {
+                connection = ConnectionHandle(opened, device: openedInfo.st_dev, inode: openedInfo.st_ino)
+            } else {
+                connection = ConnectionHandle(opened, device: 0, inode: 0)
+            }
             db = opened
         }
         return try body(db)

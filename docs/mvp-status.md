@@ -4,7 +4,13 @@
 
 ---
 
-## v0.5.0（2026-11-27）Agent 稳定性、阅读交互与检索底座
+## v0.5.0（2026-11-27 ~ 2026-11-29）Agent 稳定性、自我改进、性能与工作流优化
+
+### 2026-11-29 · 自我改进闭环、Harness/存储优化与隐式工作流增强
+- **自我改进与 MemorySleep 精确化**：打通 `ImplicitFeedbackEngine` 检索点击 RRF 权重闭环（30 天指数衰减 + 按书架隔离），新增本地 L1→L2→L3 程序性自省 `AgentProceduralMemory`（捕获笔记回滚与工具校验失败）；修复 `MemorySleep` 整批连坐失效（精确收敛至组内成员与传递依赖）、单条锚点召回防向量平均化稀释，并为 `MemorySleep` / `NoteReview` 补充 Markdown JSON 围栏容错。验证：`SelfImprovementTests`、`MemorySleepTests`、`MemorySleepSuccessionTests`、`AgentTrajectoryEvalTests` 共 36 项通过。
+- **Agent Harness、性能与存储基建**：`AgentBatchDispatcher` 支持混合批次只读并发+写操作串行调度；`AgentContextCompactor` 优化为 $O(N)$ 增量字节估算；`AgentClient` / `AgentLoopRunner` 兼容跨轮重复 `tool_call.id` 自动加盐；预编译热路径正则；`LibraryStore` 复用 SQLite 长连接并结合 `stat()` 设备号+inode 校验防止目录移走后写入陈旧句柄；`PDFImporter` 改为 256 KiB 分块流式 SHA-256 与 APFS 零拷贝；消除 `scopeIncludes` 与 `personalContext` 组装重复逻辑并增加 `ReaderModel` $O(1)$ 论文索引缓存。验证：`AgentHarnessTests`、`AgentContextCompactorTests`、`AgentTests`、`AgentTrajectoryEvalTests` 共 113 项通过；`LibraryStoreTests`、`IncrementalPersistenceTests`、`BatchImportTests`、`PublisherFileImportTests`、`readingNoteSaveFailureRetainsDraftAndCanRetry` 共 47 项通过。
+- **隐式工作流与科研效率增强**：AI 精读新增隐式论文类型自动路由（实证 / 理论 / 综述 / 系统，无需用户选模板）；阅读/翻译/助读链路对扫描页隐式触发设备端 Vision OCR；阅读器与书库统一为「科研助理」隐式范围切换；为各内置服务商预设默认推荐 `defaultFastModel`；新增 APA / IEEE / GB/T 7714 引用复制、`@ 论文` 一键生成多篇对比矩阵与 `pagewise://import` 深链抓取。验证：`Batch4EnhancementTests`、`CloseReadingEngineTests`、`BibTeXFormatterTests`、`SettingsTests`、`PDFBilingualSessionTests` 共 34 项通过；全仓 `swift-format lint --strict` 零警告通过；`ReaderSmoke` 离线端到端冒烟通过。
+- **未覆盖边界**：本次在沙盒环境下未执行依赖系统 `ScopedBookmarksAgent` XPC 的 `NoteWriterTests` / `ObsidianDiscussionTests`、未执行 Mac 实窗 Computer Use 视觉验收，也未构建 iPadOS（已按最新约束暂缓）。
 
 ### 本版本核心验证
 - **P1 · Agent 稳定性与阅读交互**：稳定跨轮 KV Cache 前缀与工具轨迹保真、新增只读零增量停滞熔断、修复 4+ 反引号代码块内 `<think>` 误判、放宽非用户编辑记忆的自然修正识别；新增 `fastModel` 双档模型路由与配置后自动续行；优化阅读器顶栏/宽屏页边布局/右侧栏拖拽调宽、笔记来源分层与历史版本一键回滚；为书库搜索、阅读笔记与研究记忆接入本地混合检索。回归验证：`AgentTrajectoryEvalTests`、`ReadingNoteRevisionTests` 共 37 项通过，`swift-format lint --strict` 通过。
