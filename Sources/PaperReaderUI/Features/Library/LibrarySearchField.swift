@@ -182,13 +182,17 @@ private struct LibrarySearchSuggestions: ViewModifier {
                 }
                 if let model, onOpenEvidence != nil {
                     let papers = state.papers.filter { !model.pendingImportIDs.contains($0.id) }
-                    async let passageHits = try? model.paperSearchIndex.search(request.query, papers: papers, limit: 4)
+                    let lexW = model.implicitFeedbackProfile.lexicalWeightMultiplier
+                    let semW = model.implicitFeedbackProfile.semanticWeightMultiplier
+                    async let passageHits = try? model.paperSearchIndex.search(
+                        request.query, papers: papers, limit: 4, lexicalWeight: lexW, semanticWeight: semW)
                     async let noteHits = try? model.readingNoteEvidence(query: request.query, limit: 4)
                     let passages = (await passageHits ?? []).map { hit in
                         Evidence(
                             id: "passage-\(hit.paperID)-\(hit.sourcePage ?? 0)",
                             title: hit.title, text: hit.excerpt, paperID: hit.paperID,
-                            blockID: hit.blockID, sourcePage: hit.sourcePage.map { $0 - 1 })
+                            blockID: hit.blockID, sourcePage: hit.sourcePage.map { $0 - 1 },
+                            matchedLexical: hit.matchedLexical, matchedSemantic: hit.matchedSemantic)
                     }
                     let notes = await noteHits ?? []
                     guard !Task.isCancelled, focused, query == request.query else { return }
@@ -301,6 +305,8 @@ private struct LibrarySearchSuggestions: ViewModifier {
         let isNote = hit.readingNoteID != nil
         let badge = isNote ? "阅读笔记" : (hit.sourcePage.map { "原文第 \($0 + 1) 页" } ?? "正文段落")
         return Button {
+            model?.recordImplicitRetrievalClick(
+                matchedLexical: hit.matchedLexical, matchedSemantic: hit.matchedSemantic)
             dismiss()
             onOpenEvidence?(hit)
         } label: {

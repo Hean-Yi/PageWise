@@ -98,7 +98,7 @@ extension ReaderModel {
             state.readingNotes[index].markdown = markdown
             state.readingNotes[index].modifiedAt = Date()
             if let dimension = state.readingNotes[index].dimension {
-                recordImplicitDimension(dimension, event: .edited)
+                recordImplicitDimension(dimension, event: .edited, paperID: paper.id)
             }
         } else {
             guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return true }
@@ -144,7 +144,7 @@ extension ReaderModel {
         }
         if presentedSummaryID == id { closeDocumentSummary() }
         if let dimension = state.readingNotes[index].dimension {
-            recordImplicitDimension(dimension, event: .deleted)
+            recordImplicitDimension(dimension, event: .deleted, paperID: state.readingNotes[index].paperID)
         }
         state.readingNotes[index].deletedAt = Date()
         if pdfNoteEditor?.id == id {
@@ -186,7 +186,7 @@ extension ReaderModel {
     public func openReadingNote(_ note: ReadingNote, onOriginalPDF: Bool = false) {
         guard note.paperID == selectedPaperID else { return }
         if let dimension = note.dimension {
-            recordImplicitDimension(dimension, event: .opened)
+            recordImplicitDimension(dimension, event: .opened, paperID: note.paperID)
         }
         if note.isDocumentSummary {
             guard currentReadingNotes.contains(where: { $0.id == note.id && $0.isDocumentSummary }) else { return }

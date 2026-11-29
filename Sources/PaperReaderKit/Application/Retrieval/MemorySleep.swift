@@ -177,12 +177,17 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
             if await semantic.isAvailable() {
                 try? await semantic.prepare(passages)
             }
-            let query = String(changed.map(\.text).joined(separator: " ").prefix(1_600))
-            let matches =
-                (try? await semantic.matches(
-                    query, passages: passages, allowed: Set(earlier.map(\.id)), limit: 16)) ?? []
-            for (rank, match) in matches.enumerated() {
-                semanticScores[match.passage.sourceID] = Double(matches.count - rank) / Double(max(1, matches.count))
+            let allowedEarlier = Set(earlier.map(\.id))
+            // Query per changed item and fuse via RRF so unrelated topics in the same batch do not
+            // smear into a single averaged embedding vector.
+            for item in changed.prefix(12) {
+                let query = String(item.text.prefix(400))
+                let matches =
+                    (try? await semantic.matches(
+                        query, passages: passages, allowed: allowedEarlier, limit: 6)) ?? []
+                for (rank, match) in matches.enumerated() {
+                    semanticScores[match.passage.sourceID, default: 0] += 1.0 / Double(10 + rank)
+                }
             }
         }
         let anchors = Self.anchorOrder(changed: changed, earlier: earlier, semanticScores: semanticScores)
@@ -235,12 +240,41 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
         retryOnce = retries.isEmpty ? nil : retries
     }
 
+    /// Extract a JSON object payload even when a lightweight model wraps it in Markdown code fences
+    /// or adds brief surrounding prose.
+    public static func extractJSONObject(from raw: String) -> Data? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.first == "{" && trimmed.last == "}" {
+            return Data(trimmed.utf8)
+        }
+        var candidate = trimmed
+        if candidate.hasPrefix("```") {
+            if let firstNewline = candidate.firstIndex(of: "\n") {
+                candidate = String(candidate[candidate.index(after: firstNewline)...])
+            }
+            if let closingFence = candidate.range(of: "```", options: .backwards) {
+                candidate = String(candidate[..<closingFence.lowerBound])
+            }
+            candidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.first == "{" && candidate.last == "}" {
+                return Data(candidate.utf8)
+            }
+        }
+        guard let start = candidate.firstIndex(of: "{"), let end = candidate.lastIndex(of: "}"), start < end else {
+            return nil
+        }
+        return Data(candidate[start...end].utf8)
+    }
+
     mutating func accept(_ response: String, batch: [Candidate], prior: [Connection]) {
         struct Report: Decodable {
             let groups: [Connection]
             let retire: [[UUID]]?
         }
-        guard let parsed = try? JSONDecoder().decode(Report.self, from: Data(response.utf8)) else {
+        guard let jsonData = Self.extractJSONObject(from: response),
+            let parsed = try? JSONDecoder().decode(Report.self, from: jsonData)
+        else {
             finishReview(batch, accepted: false)
             return
         }
@@ -251,9 +285,6 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
             prior.contains(entry) && retirements.contains(Set(entry.members))
         }
         var accepted = connections.count != before.count || (parsed.groups.isEmpty && retirements.isEmpty)
-        let inputs = Set(batch.map(\.id) + prior.flatMap { $0.inputs ?? $0.members }).sorted {
-            $0.uuidString < $1.uuidString
-        }
         for group in parsed.groups.prefix(12) {
             let members = Array(Set(group.members)).sorted { $0.uuidString < $1.uuidString }
             guard (group.kind == .refine ? 1...1 : 2...6).contains(members.count),
@@ -283,6 +314,13 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
                     })
                 else { continue }
             }
+            // Scope invalidation strictly to this group's members and any overlapping existing
+            // connections, so editing an unrelated memory in the same batch never invalidates this
+            // group while genuine transitive chains stay protected.
+            let groupInputs = Set(
+                members
+                    + connections.filter { !updated.isDisjoint(with: $0.members) }.flatMap { $0.inputs ?? $0.members }
+            ).sorted { $0.uuidString < $1.uuidString }
             connections.removeAll { existing in
                 if existing.kind == .superseded {
                     return group.kind == .superseded && existing.current == group.current
@@ -292,7 +330,7 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
             }
             connections.append(
                 Connection(
-                    kind: group.kind, members: members, summary: summary, inputs: inputs,
+                    kind: group.kind, members: members, summary: summary, inputs: groupInputs,
                     current: group.current))
             accepted = true
         }

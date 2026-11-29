@@ -78,8 +78,10 @@ extension ReaderModel {
             let key = try await modelKey(for: config)
             let background = CloseReadingBackground()
             let useMemory = ReaderPreference.permitsRecall(focus)
+            let shelfID = state.paperShelfIDs[paperID.uuidString]
             let effectiveFocus =
-                focus.isEmpty && useMemory ? (implicitFeedbackProfile.closeReadingFocusHint() ?? "") : focus
+                focus.isEmpty && useMemory
+                ? (implicitFeedbackProfile.closeReadingFocusHint(shelfID: shelfID) ?? "") : focus
             let analysis = try await CloseReadingEngine.run(
                 paper: document, root: root, focus: effectiveFocus, version: version,
                 checkpoint: priorCheckpoint,

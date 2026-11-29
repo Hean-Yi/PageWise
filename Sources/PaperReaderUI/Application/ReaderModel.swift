@@ -67,6 +67,8 @@ public final class ReaderModel {
     let researchBriefMaintenance: ResearchBriefMaintenance
     let implicitFeedback: ImplicitFeedbackStore
     public private(set) var implicitFeedbackProfile = ImplicitFeedbackProfile()
+    let proceduralMemory: AgentProceduralMemoryStore
+    public private(set) var proceduralProfile = AgentProceduralProfile()
     public var assistantDraft: ChatTurn?
     public var assistantActivityStatus: String?
     public var lastAssistantFailure: PaperAssistantFailure?
@@ -187,6 +189,7 @@ public final class ReaderModel {
         researchBriefMaintenance = ResearchBriefMaintenance(
             store: store, notes: readingNoteIndex, memories: researchMemory)
         implicitFeedback = ImplicitFeedbackStore(root: location)
+        proceduralMemory = AgentProceduralMemoryStore(root: location)
         importer = PDFImporter(root: location)
         vault = VaultService(root: location)
         configurationStore = ModelConfigurationStore(directory: location, credentials: credentials)
@@ -247,18 +250,43 @@ public final class ReaderModel {
     }
 
     public func recordImplicitDimension(
-        _ dimension: CloseReadingDimension, event: ImplicitFeedbackProfile.DimensionEvent
+        _ dimension: CloseReadingDimension, event: ImplicitFeedbackProfile.DimensionEvent, paperID: UUID? = nil
     ) {
-        implicitFeedbackProfile.recordDimension(dimension, event: event)
+        let shelfID = paperID.flatMap { state.paperShelfIDs[$0.uuidString] }
+        implicitFeedbackProfile.recordDimension(dimension, event: event, shelfID: shelfID)
         let snapshot = implicitFeedbackProfile
         let store = implicitFeedback
         Task(priority: .utility) { await store.save(snapshot) }
     }
 
+    public func recordImplicitRetrievalClick(matchedLexical: Bool?, matchedSemantic: Bool?) {
+        guard let matchedLexical, let matchedSemantic, matchedLexical != matchedSemantic else { return }
+        implicitFeedbackProfile.recordRetrievalClick(
+            matchedLexical: matchedLexical, matchedSemantic: matchedSemantic)
+        let snapshot = implicitFeedbackProfile
+        let store = implicitFeedback
+        Task(priority: .utility) { await store.save(snapshot) }
+    }
+
+    public func recordProceduralSignal(
+        _ kind: AgentProceduralProfile.SignalKind, shelfID: UUID? = nil, target: String
+    ) {
+        let scope = shelfID.map { "shelf:" + $0.uuidString } ?? "global"
+        proceduralProfile.record(kind, scopeKey: scope, target: target)
+        let snapshot = proceduralProfile
+        let store = proceduralMemory
+        Task(priority: .utility) { await store.save(snapshot) }
+    }
+
     public func resetImplicitFeedback() {
         implicitFeedbackProfile = ImplicitFeedbackProfile()
-        let store = implicitFeedback
-        Task(priority: .utility) { await store.reset() }
+        proceduralProfile = AgentProceduralProfile()
+        let feedbackStore = implicitFeedback
+        let procStore = proceduralMemory
+        Task(priority: .utility) {
+            await feedbackStore.reset()
+            await procStore.reset()
+        }
         status = "已重置隐式阅读习惯"
     }
 
@@ -273,6 +301,7 @@ public final class ReaderModel {
             }
             if let folder = try? await vault.directory() { vaultName = folder.lastPathComponent }
             implicitFeedbackProfile = await implicitFeedback.load()
+            proceduralProfile = await proceduralMemory.load()
             loaded = true
             await memorySleep.restore()
             await noteReview.restoreCursor()

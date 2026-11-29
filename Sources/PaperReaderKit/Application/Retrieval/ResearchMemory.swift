@@ -132,7 +132,8 @@ public actor ResearchMemory {
 
     public func relevant(
         to query: String, paperID: UUID? = nil, shelfID: UUID? = nil, scope: ResearchBrief.Scope = .library,
-        state: LibraryState, excluding pending: Set<UUID> = [], now: Date = Date()
+        state: LibraryState, excluding pending: Set<UUID> = [], now: Date = Date(),
+        lexicalWeight: Double = 1.0, semanticWeight: Double = 1.0
     )
         async throws -> [MemoryItem]
     {
@@ -198,7 +199,8 @@ public actor ResearchMemory {
         let found = try await semantic.matches(
             query, passages: passages, allowed: Set(passages.map(\.sourceID)), limit: 12)
         let ordered = SemanticPassageIndex.fused(
-            lexical: Array(lexical.prefix(12)).map(\.id), semantic: found.map(\.passage.sourceID))
+            lexical: Array(lexical.prefix(12)).map(\.id), semantic: found.map(\.passage.sourceID),
+            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
         let byID = Dictionary(uniqueKeysWithValues: scopedActive.map { ($0.id, $0) })
         return ordered.prefix(5).compactMap { byID[$0] }
     }

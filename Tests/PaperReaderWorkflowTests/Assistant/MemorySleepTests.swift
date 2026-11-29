@@ -36,6 +36,34 @@ private func sleepSource(_ statement: String) throws -> MemoryItem {
     await reopened.save()
 }
 
+@Test @MainActor func sleepConnectionDoesNotInvalidateWhenUnrelatedBatchMemberChanges() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root)
+    await reader.load()
+    let a = try sleepSource("等计算预算的情况下两个模型谁表现更好？")
+    let b = try sleepSource("匹配训练时长后，方法优势还存在吗？")
+    let unrelated = try sleepSource("完全不相关的语音数据集采样率是多少？")
+    reader.state.memories = [a, b, unrelated]
+    await reader.save()
+    let store = MemorySleepStore(store: reader.store)
+    let edition = try await store.run { _ in
+        """
+        ```json
+        {"groups":[{"kind":"related","members":["\(a.id)","\(b.id)"],"summary":"预算公平性要结合训练耗时核对。"}]}
+        ```
+        """
+    }
+    #expect(edition.connections.count == 1)
+    #expect(Set(edition.connections[0].inputs ?? []) == [a.id, b.id])
+
+    // Deleting an unrelated memory from the same batch must NOT invalidate {a, b}.
+    reader.deleteMemory(unrelated.id)
+    await reader.save()
+    let afterDelete = try await store.load()
+    #expect(afterDelete.liveConnections(for: reader.state.memories).count == 1)
+}
+
 @Test @MainActor func sleepRejectsInvalidModelOperationsAndStalePublication() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }

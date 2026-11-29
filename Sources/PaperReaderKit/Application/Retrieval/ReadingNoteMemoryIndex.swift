@@ -47,7 +47,8 @@ public actor ReadingNoteMemoryIndex {
 
     public func search(
         query: String, state: LibraryState, pending: Set<UUID>, excluding: UUID?, paperID: UUID?,
-        shelfID: UUID? = nil, limit: Int, includeArchived: Bool, mode: RetrievalMode = .hybrid
+        shelfID: UUID? = nil, limit: Int, includeArchived: Bool, mode: RetrievalMode = .hybrid,
+        lexicalWeight: Double = 1.0, semanticWeight: Double = 1.0
     ) async throws -> [Evidence] {
         let withdrawn = ChatSourceVersions.withdrawnNoteIDs(in: state, excluding: pending)
         let unavailable: Set<UUID> = includeArchived ? [] : withdrawn
@@ -62,13 +63,15 @@ public actor ReadingNoteMemoryIndex {
         }
         return try await search(
             query: query, notes: state.readingNotes, paperTitles: titles, excluding: excluding, paperID: paperID,
-            allowedPaperIDs: allowedPaperIDs, limit: limit, unavailable: unavailable, mode: mode, withdrawn: withdrawn)
+            allowedPaperIDs: allowedPaperIDs, limit: limit, unavailable: unavailable, mode: mode, withdrawn: withdrawn,
+            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
     }
 
     public func search(
         query: String, notes: [ReadingNote], paperTitles: [UUID: String], excluding: UUID? = nil,
         paperID: UUID? = nil, allowedPaperIDs: Set<UUID>? = nil, limit: Int = 6, unavailable: Set<UUID> = [],
-        mode: RetrievalMode = .hybrid, withdrawn: Set<UUID> = []
+        mode: RetrievalMode = .hybrid, withdrawn: Set<UUID> = [],
+        lexicalWeight: Double = 1.0, semanticWeight: Double = 1.0
     ) async throws -> [Evidence] {
         let hasModel = usesVectors && mode != .lexical ? await semantic.isAvailable() : false
         let active = notes.filter { $0.deletedAt == nil && paperTitles[$0.paperID] != nil }
@@ -193,9 +196,19 @@ public actor ReadingNoteMemoryIndex {
             mode == .semantic
             ? semanticIDs
             : SemanticPassageIndex.fused(
-                lexical: lexical.compactMap(\.readingNoteID), semantic: semanticIDs, lexicalSupport: lexicalSupport)
+                lexical: lexical.compactMap(\.readingNoteID), semantic: semanticIDs, lexicalSupport: lexicalSupport,
+                lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
+        let lexicalSet = Set(lexical.compactMap(\.readingNoteID))
+        let semanticSet = Set(semanticIDs)
         var evidence = Dictionary(
-            uniqueKeysWithValues: lexical.compactMap { hit in hit.readingNoteID.map { ($0, hit) } })
+            uniqueKeysWithValues: lexical.compactMap { hit in
+                hit.readingNoteID.map { id -> (UUID, Evidence) in
+                    var tagged = hit
+                    tagged.matchedLexical = true
+                    tagged.matchedSemantic = semanticSet.contains(id)
+                    return (id, tagged)
+                }
+            })
         for match in matches {
             let p = match.passage
             guard let note = byID[p.sourceID], let title = paperTitles[note.paperID] else { continue }
@@ -205,7 +218,8 @@ public actor ReadingNoteMemoryIndex {
             }
             evidence[p.sourceID] = Evidence(
                 id: p.sourceID.uuidString, title: title, text: p.text, paperID: note.paperID,
-                sourcePage: note.anchors.first?.readingPageIndex, readingNoteID: p.sourceID)
+                sourcePage: note.anchors.first?.readingPageIndex, readingNoteID: p.sourceID,
+                matchedLexical: lexicalSet.contains(p.sourceID), matchedSemantic: true)
         }
         return ordered.prefix(min(limit, 64)).compactMap { evidence[$0] }
     }

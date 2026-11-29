@@ -1,81 +1,172 @@
 import Foundation
 
 /// Bounded, zero-LLM-cost implicit feedback profile learned strictly from local reader actions
-/// (e.g., editing/deleting close-reading dimensions or clicking lexical vs. semantic hits).
+/// (editing/deleting close-reading dimensions and clicking lexical vs. semantic retrieval hits).
+/// Uses a 30-day exponential decay half-life and optional per-shelf scoping so older habits
+/// fade naturally and do not leak across unrelated research topics.
 /// Stored as a disposable derived file that can be reset at any time without touching the main DB.
 public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
     public enum DimensionEvent: String, Sendable {
         case opened, edited, deleted
     }
 
-    public struct DimensionSignal: Codable, Sendable, Equatable {
-        public var opened = 0
-        public var edited = 0
-        public var deleted = 0
+    public static let halfLifeSeconds: TimeInterval = 30 * 24 * 3600
 
-        public var total: Int { opened + edited + deleted }
+    public struct DimensionSignal: Codable, Sendable, Equatable {
+        public var opened: Double = 0
+        public var edited: Double = 0
+        public var deleted: Double = 0
+        public var lastUpdatedAt: Date?
+
+        public init(opened: Double = 0, edited: Double = 0, deleted: Double = 0, lastUpdatedAt: Date? = nil) {
+            self.opened = opened
+            self.edited = edited
+            self.deleted = deleted
+            self.lastUpdatedAt = lastUpdatedAt
+        }
+
+        public var total: Double { opened + edited + deleted }
+
+        public func decayed(at now: Date) -> DimensionSignal {
+            guard let lastUpdatedAt else { return self }
+            let elapsed = max(0, now.timeIntervalSince(lastUpdatedAt))
+            guard elapsed > 0 else { return self }
+            let factor = pow(0.5, elapsed / ImplicitFeedbackProfile.halfLifeSeconds)
+            return DimensionSignal(
+                opened: opened * factor, edited: edited * factor, deleted: deleted * factor, lastUpdatedAt: now)
+        }
 
         /// Positive engagement score in `[-1.0, 1.0]`. Edits weigh strongest, deletions penalize.
         public var affinity: Double {
             guard total > 0 else { return 0 }
-            let positive = Double(opened) * 0.6 + Double(edited) * 1.4
-            let negative = Double(deleted) * 1.2
-            return max(-1.0, min(1.0, (positive - negative) / Double(total)))
+            let positive = opened * 0.6 + edited * 1.4
+            let negative = deleted * 1.2
+            return max(-1.0, min(1.0, (positive - negative) / total))
         }
     }
 
     public struct RetrievalSignal: Codable, Sendable, Equatable {
-        public var lexicalHits = 0
-        public var semanticHits = 0
-        public var total: Int { lexicalHits + semanticHits }
+        public var lexicalHits: Double = 0
+        public var semanticHits: Double = 0
+        public var lastUpdatedAt: Date?
+
+        public init(lexicalHits: Double = 0, semanticHits: Double = 0, lastUpdatedAt: Date? = nil) {
+            self.lexicalHits = lexicalHits
+            self.semanticHits = semanticHits
+            self.lastUpdatedAt = lastUpdatedAt
+        }
+
+        public var total: Double { lexicalHits + semanticHits }
+
+        public func decayed(at now: Date) -> RetrievalSignal {
+            guard let lastUpdatedAt else { return self }
+            let elapsed = max(0, now.timeIntervalSince(lastUpdatedAt))
+            guard elapsed > 0 else { return self }
+            let factor = pow(0.5, elapsed / ImplicitFeedbackProfile.halfLifeSeconds)
+            return RetrievalSignal(
+                lexicalHits: lexicalHits * factor, semanticHits: semanticHits * factor, lastUpdatedAt: now)
+        }
     }
 
     public var dimensions: [String: DimensionSignal] = [:]
+    public var scopedDimensions: [String: [String: DimensionSignal]] = [:]
     public var retrieval = RetrievalSignal()
 
     public init() {}
 
-    public var totalSignals: Int {
-        dimensions.values.reduce(0) { $0 + $1.total } + retrieval.total
+    private enum CodingKeys: String, CodingKey {
+        case dimensions, scopedDimensions, retrieval
     }
 
-    public mutating func recordDimension(_ dimension: CloseReadingDimension, event: DimensionEvent) {
-        var signal = dimensions[dimension.rawValue] ?? DimensionSignal()
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        dimensions = try container.decodeIfPresent([String: DimensionSignal].self, forKey: .dimensions) ?? [:]
+        scopedDimensions =
+            try container.decodeIfPresent([String: [String: DimensionSignal]].self, forKey: .scopedDimensions) ?? [:]
+        retrieval = try container.decodeIfPresent(RetrievalSignal.self, forKey: .retrieval) ?? RetrievalSignal()
+    }
+
+    public var totalSignals: Int {
+        let dimSum = dimensions.values.reduce(0.0) { $0 + $1.total }
+        return Int((dimSum + retrieval.total).rounded())
+    }
+
+    public mutating func recordDimension(
+        _ dimension: CloseReadingDimension, event: DimensionEvent, shelfID: UUID? = nil, at now: Date = Date()
+    ) {
+        Self.applyDimension(event, to: &dimensions, key: dimension.rawValue, at: now)
+        if let shelfID {
+            var table = scopedDimensions[shelfID.uuidString] ?? [:]
+            Self.applyDimension(event, to: &table, key: dimension.rawValue, at: now)
+            scopedDimensions[shelfID.uuidString] = table
+        }
+    }
+
+    private static func applyDimension(
+        _ event: DimensionEvent, to table: inout [String: DimensionSignal], key: String, at now: Date
+    ) {
+        var signal = (table[key] ?? DimensionSignal()).decayed(at: now)
         switch event {
         case .opened: signal.opened += 1
         case .edited: signal.edited += 1
         case .deleted: signal.deleted += 1
         }
-        dimensions[dimension.rawValue] = signal
+        signal.lastUpdatedAt = now
+        table[key] = signal
     }
 
-    public mutating func recordRetrievalClick(matchedLexical: Bool, matchedSemantic: Bool) {
+    public mutating func recordRetrievalClick(matchedLexical: Bool, matchedSemantic: Bool, at now: Date = Date()) {
         guard matchedLexical != matchedSemantic else { return }
-        if matchedLexical { retrieval.lexicalHits += 1 }
-        if matchedSemantic { retrieval.semanticHits += 1 }
+        var decayed = retrieval.decayed(at: now)
+        if matchedLexical { decayed.lexicalHits += 1 }
+        if matchedSemantic { decayed.semanticHits += 1 }
+        decayed.lastUpdatedAt = now
+        retrieval = decayed
     }
 
     /// Bayesian-smoothed lexical RRF multiplier clamped to `[0.75, 1.35]`.
-    /// Stays at `1.0` until at least 4 discriminative clicks have accumulated.
+    /// Stays at `1.0` until at least 4 decayed discriminative clicks have accumulated.
     public var lexicalWeightMultiplier: Double {
-        guard retrieval.total >= 4 else { return 1.0 }
+        lexicalWeightMultiplier(at: Date())
+    }
+
+    public func lexicalWeightMultiplier(at now: Date) -> Double {
+        let current = retrieval.decayed(at: now)
+        guard current.total >= 4 else { return 1.0 }
         let prior = 4.0
-        let ratio = (Double(retrieval.lexicalHits) + prior) / (Double(retrieval.total) + prior * 2.0)
+        let ratio = (current.lexicalHits + prior) / (current.total + prior * 2.0)
         return max(0.75, min(1.35, 0.5 + ratio))
     }
 
     /// Bayesian-smoothed semantic RRF multiplier clamped to `[0.75, 1.35]`.
     public var semanticWeightMultiplier: Double {
-        guard retrieval.total >= 4 else { return 1.0 }
+        semanticWeightMultiplier(at: Date())
+    }
+
+    public func semanticWeightMultiplier(at now: Date) -> Double {
+        let current = retrieval.decayed(at: now)
+        guard current.total >= 4 else { return 1.0 }
         let prior = 4.0
-        let ratio = (Double(retrieval.semanticHits) + prior) / (Double(retrieval.total) + prior * 2.0)
+        let ratio = (current.semanticHits + prior) / (current.total + prior * 2.0)
         return max(0.75, min(1.35, 0.5 + ratio))
     }
 
-    public func preferredDimensions(limit: Int = 2) -> [CloseReadingDimension] {
-        CloseReadingDimension.allCases
+    private func effectiveDimensions(shelfID: UUID?, at now: Date) -> [String: DimensionSignal] {
+        if let shelfID, let scoped = scopedDimensions[shelfID.uuidString] {
+            let decayedScoped = scoped.mapValues { $0.decayed(at: now) }
+            let scopedTotal = decayedScoped.values.reduce(0.0) { $0 + $1.total }
+            if scopedTotal >= 3 { return decayedScoped }
+        }
+        return dimensions.mapValues { $0.decayed(at: now) }
+    }
+
+    public func preferredDimensions(limit: Int = 2, shelfID: UUID? = nil, at now: Date = Date())
+        -> [CloseReadingDimension]
+    {
+        let table = effectiveDimensions(shelfID: shelfID, at: now)
+        return CloseReadingDimension.allCases
             .compactMap { dim -> (CloseReadingDimension, Double)? in
-                guard let signal = dimensions[dim.rawValue], signal.total >= 3, signal.affinity >= 0.35 else {
+                guard let signal = table[dim.rawValue], signal.total >= 3, signal.affinity >= 0.35 else {
                     return nil
                 }
                 return (dim, signal.affinity)
@@ -85,17 +176,18 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
             .map(\.0)
     }
 
-    public func deprioritizedDimensions() -> [CloseReadingDimension] {
-        CloseReadingDimension.allCases.filter { dim in
-            guard let signal = dimensions[dim.rawValue], signal.total >= 3 else { return false }
-            return Double(signal.deleted) / Double(signal.total) > 0.5
+    public func deprioritizedDimensions(shelfID: UUID? = nil, at now: Date = Date()) -> [CloseReadingDimension] {
+        let table = effectiveDimensions(shelfID: shelfID, at: now)
+        return CloseReadingDimension.allCases.filter { dim in
+            guard let signal = table[dim.rawValue], signal.total >= 3 else { return false }
+            return signal.deleted / signal.total > 0.5
         }
     }
 
     /// Produces a compact implicit focus hint for CloseReading without mutating static system prompts.
-    public func closeReadingFocusHint() -> String? {
-        let preferred = preferredDimensions()
-        let deprioritized = deprioritizedDimensions()
+    public func closeReadingFocusHint(shelfID: UUID? = nil, at now: Date = Date()) -> String? {
+        let preferred = preferredDimensions(shelfID: shelfID, at: now)
+        let deprioritized = deprioritizedDimensions(shelfID: shelfID, at: now)
         var clauses: [String] = []
         if !preferred.isEmpty {
             clauses.append("优先展开" + preferred.map(\.title).joined(separator: "、") + "维度")

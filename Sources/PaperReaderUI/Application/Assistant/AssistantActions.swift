@@ -227,7 +227,9 @@ extension ReaderModel {
                 useMemory
                 ? try await researchMemory.relevant(
                     to: question, paperID: paper.id, shelfID: shelfID,
-                    scope: memoryScope, state: state)
+                    scope: memoryScope, state: state,
+                    lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier,
+                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier)
                 : []
             let style = preferences(for: question, paperID: paper.id, overrides: overrides)
             guard lastPaperDeletion[paper.id] == deletion else { return }
@@ -294,8 +296,9 @@ extension ReaderModel {
                 ? ""
                 : "可用研究记忆 ID（可直接用于 revise_memory/forget_memory，建议附带 expected_revision）：\n"
                     + memoryIDs.joined(separator: "\n")
-            let personalContext = [stylePrompt, memoryPrompt, memoryIDPrompt].filter { !$0.isEmpty }.joined(
-                separator: "\n")
+            let proceduralHint = useMemory ? (proceduralProfile.runtimeHint(shelfID: shelfID) ?? "") : ""
+            let personalContext = [stylePrompt, memoryPrompt, memoryIDPrompt, proceduralHint]
+                .filter { !$0.isEmpty }.joined(separator: "\n")
             let toolReserve = AgentClient.toolPayloadBytes(for: allowedTools)
             let pinnedComparePapers = paperAssistantPinnedPaperIDs.compactMap { id in
                 id == paper.id || pendingImportIDs.contains(id) ? nil : state.papers.first { $0.id == id }

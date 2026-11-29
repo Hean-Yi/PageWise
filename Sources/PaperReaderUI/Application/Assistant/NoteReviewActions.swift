@@ -175,7 +175,8 @@ final class NoteReviewSession {
                     }
                 let decoder = JSONDecoder()
                 decoder.dateDecodingStrategy = .iso8601
-                let report = try decoder.decode(NoteReviewReport.self, from: Data(response.utf8))
+                let jsonData = MemorySleepEdition.extractJSONObject(from: response) ?? Data(response.utf8)
+                let report = try decoder.decode(NoteReviewReport.self, from: jsonData)
                 let changed = try await reader.applyNoteReview(report, contexts: page.targets)
                 await self.advanceCursor(page: page, startedAt: startedAt)
                 if changed > 0 {
@@ -500,8 +501,13 @@ extension ReaderModel {
     public func restoreReadingNoteRevision(noteID: UUID, revisionID: UUID) async -> Bool {
         guard let index = state.readingNotes.firstIndex(where: { $0.id == noteID }) else { return false }
         let previous = state.readingNotes[index]
+        let revertingAIRevision = previous.revisions?.last?.author == .ai
         guard state.readingNotes[index].restoreRevision(revisionID) else { return false }
         if await save() {
+            if revertingAIRevision {
+                let shelfID = state.paperShelfIDs[previous.paperID.uuidString]
+                recordProceduralSignal(.noteRevisionRolledBack, shelfID: shelfID, target: "note_review")
+            }
             noteRevision += 1
             status = "已恢复笔记历史版本"
             return true

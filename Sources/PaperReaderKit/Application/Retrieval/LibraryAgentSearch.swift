@@ -7,6 +7,8 @@ public struct AgentSearchHit: Sendable {
     public var sourcePage: Int?
     public var excerpt: String
     public var score: Int
+    public var matchedLexical: Bool?
+    public var matchedSemantic: Bool?
 }
 
 struct AgentPassageIndex: Codable {
@@ -198,7 +200,10 @@ public actor LibraryAgentSearchIndex {
         }
     }
 
-    public func search(_ query: String, papers: [Paper], limit: Int = 8) async throws -> [AgentSearchHit] {
+    public func search(
+        _ query: String, papers: [Paper], limit: Int = 8,
+        lexicalWeight: Double = 1.0, semanticWeight: Double = 1.0
+    ) async throws -> [AgentSearchHit] {
         let terms = LibraryAgentSearch.terms(PaperCandidate.queryDOI(query) ?? query)
         guard !terms.isEmpty, limit > 0 else { return [] }
         try refresh(papers)
@@ -269,7 +274,15 @@ public actor LibraryAgentSearchIndex {
         guard revision == generation else { throw CancellationError() }
         let hits = try await semantic.matches(query, passages: corpus(), allowed: Set(entries.keys), limit: bounded * 2)
         guard revision == generation else { throw CancellationError() }
-        var byID = Dictionary(uniqueKeysWithValues: lexical.map { ($0.paperID, $0) })
+        let lexicalSet = Set(lexical.map(\.paperID))
+        let semanticSet = Set(hits.map(\.passage.sourceID))
+        var byID = Dictionary(
+            uniqueKeysWithValues: lexical.map { hit -> (UUID, AgentSearchHit) in
+                var tagged = hit
+                tagged.matchedLexical = true
+                tagged.matchedSemantic = semanticSet.contains(hit.paperID)
+                return (hit.paperID, tagged)
+            })
         for hit in hits {
             let key = hit.passage
             guard let entry = entries[key.sourceID], entry.body.passages.indices.contains(key.chunk) else { continue }
@@ -278,10 +291,14 @@ public actor LibraryAgentSearchIndex {
             byID[key.sourceID] = AgentSearchHit(
                 paperID: key.sourceID, title: entry.title, blockID: passage.blockID,
                 sourcePage: passage.sourcePage.map { $0 + 1 }, excerpt: String(passage.text.prefix(1400)),
-                score: byID[key.sourceID]?.score ?? 1)
+                score: byID[key.sourceID]?.score ?? 1,
+                matchedLexical: lexicalSet.contains(key.sourceID), matchedSemantic: true)
         }
-        return SemanticPassageIndex.fused(lexical: lexical.map(\.paperID), semantic: hits.map(\.passage.sourceID))
-            .prefix(bounded).compactMap { byID[$0] }
+        return SemanticPassageIndex.fused(
+            lexical: lexical.map(\.paperID), semantic: hits.map(\.passage.sourceID),
+            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight
+        )
+        .prefix(bounded).compactMap { byID[$0] }
     }
 }
 

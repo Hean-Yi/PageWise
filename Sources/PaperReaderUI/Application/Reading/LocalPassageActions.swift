@@ -244,7 +244,9 @@ extension ReaderModel {
     ) async throws -> [Evidence] {
         let hits = try await readingNoteIndex.search(
             query: query, state: state, pending: pendingImportIDs, excluding: excluding, paperID: paperID,
-            shelfID: shelfID, limit: limit, includeArchived: includeArchived)
+            shelfID: shelfID, limit: limit, includeArchived: includeArchived,
+            lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier,
+            semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier)
         try Task.checkCancellation()
         return hits.filter { referencedReadingNote(for: $0, includeArchived: includeArchived) != nil }
     }

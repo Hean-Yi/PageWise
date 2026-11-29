@@ -480,7 +480,9 @@ public final class LibraryAgent {
             let shelfID = paperID.flatMap { reader.state.paperShelfIDs[$0.uuidString] } ?? reader.activeShelfID
             let found = try await reader.researchMemory.relevant(
                 to: ownQuestion, paperID: paperID, shelfID: shelfID, state: reader.state,
-                excluding: reader.pendingImportIDs)
+                excluding: reader.pendingImportIDs,
+                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier,
+                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier)
             let effective = try await reader.effectiveSleepMemory(
                 question: ownQuestion, paperID: paperID, recalled: found)
             if !effective.sources.isEmpty { versions.sleepRevision = reader.memorySleep.edition.revision }
@@ -493,6 +495,9 @@ public final class LibraryAgent {
                 personalContext +=
                     "\n可用研究记忆 ID（可直接用于 revise_memory/forget_memory，建议附带 expected_revision；正文见上方背景）：\n"
                     + memoryIDs.joined(separator: "\n")
+            }
+            if let hint = reader.proceduralProfile.runtimeHint(shelfID: shelfID) {
+                personalContext += (personalContext.isEmpty ? "" : "\n") + hint
             }
         }
         var instructions = Self.instructions
@@ -703,6 +708,10 @@ public final class LibraryAgent {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if error is ReaderError {
+                    self.reader.recordProceduralSignal(
+                        .toolValidationError, shelfID: self.reader.activeShelfID, target: call.function.name)
+                }
                 return .failure(
                     CallFailure(
                         message: Self.safeError(error, fallback: "工具执行失败，请稍后重试。"),

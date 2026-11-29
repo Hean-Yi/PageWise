@@ -72,11 +72,21 @@ import Testing
     state.memories = originals
     try await store.save(state)
     let sleep = MemorySleepStore(store: store)
+    let earliest = originals[0]
     let recent = Array(originals.suffix(2))
+    // Establish a genuine transitive dependency: earliest -> recent[0] -> recent[1].
+    _ = try await sleep.run { _ in
+        #"{"groups":[{"kind":"related","members":["\#(earliest.id)","\#(recent[0].id)"],"summary":"早期样本与第11组同题。"}]}"#
+    }
+    let bridged = "需要核对另一组样本的预算假设？"
+    state.memories.append(
+        try ResearchQuestionProposal(question: bridged, readerTurnID: UUID(), readerMessage: bridged, quote: bridged)
+            .item)
+    try await store.save(state)
     _ = try await sleep.run { _ in
         #"{"groups":[{"kind":"related","members":["\#(recent[0].id)","\#(recent[1].id)"],"summary":"按样本核对预算。"}]}"#
     }
-    let next = "需要核对另一组样本的预算假设？"
+    let next = "再补一条预算假设核对？"
     state.memories.append(
         try ResearchQuestionProposal(question: next, readerTurnID: UUID(), readerMessage: next, quote: next).item)
     try await store.save(state)
@@ -84,16 +94,25 @@ import Testing
     _ = try await sleep.run { input in
         #expect(input.json.contains("按样本核对预算"))
         #expect(input.isCurrent(in: snapshot))
-        // Only eight previous anchors enter the new request. The earlier batch also saw
-        // these older records, so its visible summary carries their dependencies.
-        let absent = try #require(originals.first { !input.json.contains($0.id.uuidString) })
-        let position = try #require(snapshot.memories.firstIndex { $0.id == absent.id })
+        // `earliest` is outside the 8-anchor window of this request, yet it is a genuine
+        // transitive dependency of the visible summary via `recent[0]`.
+        #expect(!input.json.contains(earliest.id.uuidString))
+        let position = try #require(snapshot.memories.firstIndex { $0.id == earliest.id })
         var corrected = snapshot
         corrected.memories[position].correct(to: "这项样本预算有误。")
         #expect(!input.isCurrent(in: corrected))
         var withdrawn = snapshot
         withdrawn.memories[position].forget()
         #expect(!input.isCurrent(in: withdrawn))
+        // Conversely, an unrelated older memory not in the group must NOT invalidate the request.
+        let unrelated = originals[1]
+        if !input.json.contains(unrelated.id.uuidString),
+            let unrelatedPos = snapshot.memories.firstIndex(where: { $0.id == unrelated.id })
+        {
+            var editedUnrelated = snapshot
+            editedUnrelated.memories[unrelatedPos].correct(to: "修改无关记忆。")
+            #expect(input.isCurrent(in: editedUnrelated))
+        }
         return #"{"groups":[]}"#
     }
 }
