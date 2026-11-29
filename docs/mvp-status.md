@@ -4,12 +4,14 @@
 
 ---
 
-## v0.5.0（2026-11-27 ~ 2026-11-29）Agent 稳定性、自我改进、性能与工作流优化
+## v0.6.0（2026-11-29，待视觉验收）Agent Harness、书目基础设施与工作流增强
+
+### 本版本核心验证
 
 ### 2026-11-29 · 自我改进闭环、Harness/存储优化与隐式工作流增强
 - **NoteReview 游标稳定性**：修复完整一轮在同一时间戳结束时把该笔记再次排期的问题；游标持久化到 SQLite，跨会话恢复时不再重复触发。
 - **自我改进与 MemorySleep 精确化**：打通 `ImplicitFeedbackEngine` 检索点击 RRF 权重闭环（30 天指数衰减 + 按书架隔离），新增本地 L1→L2→L3 程序性自省 `AgentProceduralMemory`（捕获笔记回滚与工具校验失败）；修复 `MemorySleep` 整批连坐失效（精确收敛至组内成员与传递依赖）、单条锚点召回防向量平均化稀释，并为 `MemorySleep` / `NoteReview` 补充 Markdown JSON 围栏容错。验证：`SelfImprovementTests`、`MemorySleepTests`、`MemorySleepSuccessionTests`、`AgentTrajectoryEvalTests` 共 36 项通过。
-- **Agent Harness、性能与存储基建**：`AgentBatchDispatcher` 支持混合批次只读并发+写操作串行调度；`AgentContextCompactor` 优化为 $O(N)$ 增量字节估算；`AgentClient` / `AgentLoopRunner` 兼容跨轮重复 `tool_call.id` 自动加盐；预编译热路径正则；`LibraryStore` 复用 SQLite 长连接并结合 `stat()` 设备号+inode 校验防止目录移走后写入陈旧句柄；`PDFImporter` 改为 256 KiB 分块流式 SHA-256 与 APFS 零拷贝；消除 `scopeIncludes` 与 `personalContext` 组装重复逻辑并增加 `ReaderModel` $O(1)$ 论文索引缓存。验证：`AgentHarnessTests`、`AgentContextCompactorTests`、`AgentTests`、`AgentTrajectoryEvalTests` 共 113 项通过；`LibraryStoreTests`、`IncrementalPersistenceTests`、`BatchImportTests`、`PublisherFileImportTests`、`readingNoteSaveFailureRetainsDraftAndCanRetry` 共 47 项通过。
+- **Agent Harness、性能与存储基建**：`AgentBatchDispatcher` 支持混合批次只读并发+写操作串行调度；`AgentContextCompactor` 优化为 $O(N)$ 增量字节估算；`AgentClient` / `AgentLoopRunner` 兼容跨轮重复 `tool_call.id` 自动加盐；预编译热路径正则；`LibraryStore` 复用 SQLite 长连接并结合 `stat()` 设备号+inode 校验防止目录移走后写入陈旧句柄；`PDFImporter` 改为 256 KiB 分块流式 SHA-256 与系统文件复制；消除 `scopeIncludes` 与 `personalContext` 组装重复逻辑并增加 `ReaderModel` $O(1)$ 论文索引缓存。验证：`AgentHarnessTests`、`AgentContextCompactorTests`、`AgentTests`、`AgentTrajectoryEvalTests` 共 113 项通过；`LibraryStoreTests`、`IncrementalPersistenceTests`、`BatchImportTests`、`PublisherFileImportTests`、`readingNoteSaveFailureRetainsDraftAndCanRetry` 共 47 项通过。
 - **隐式工作流与科研效率增强**：AI 精读新增隐式论文类型自动路由（实证 / 理论 / 综述 / 系统，无需用户选模板）；阅读/翻译/助读链路对扫描页隐式触发设备端 Vision OCR；阅读器与书库统一为「科研助理」隐式范围切换；为各内置服务商预设默认推荐 `defaultFastModel`；新增 APA / IEEE / GB/T 7714 引用复制、`@ 论文` 一键生成多篇对比矩阵与 `pagewise://import` 深链抓取。验证：`Batch4EnhancementTests`、`CloseReadingEngineTests`、`BibTeXFormatterTests`、`SettingsTests`、`PDFBilingualSessionTests` 共 34 项通过；全仓 `swift-format lint --strict` 零警告通过；`ReaderSmoke` 离线端到端冒烟通过。
 - **真实模型专项抽检与 Harness/并发/权限优化（2026-11-29，DeepSeek 隔离库实测）**：
   - **代码审计与修复**：消除并发只读工具（`research_overview` / `search_library` / `search_reading_notes`）在异步挂起期间直接写 `paperRegistry` / `recalledSources` / `lastResearchBrief` 的状态交错风险，改为通过 `AgentToolOutcome` 返回并在 `executeToolBatch` 按原始调用顺序确定性合并；收紧 `availableToolNames` 与运行时权限门控一致（无活跃记忆时不暴露 `revise_memory`、纯检索对比提问不提前暴露 `propose_research_question`、关闭记忆时运行时统一拦断全部记忆读写工具）；补齐 `search_library` / `research_overview` / 论文助读跨篇检索的隐式 RRF 权重传递；过滤非参数校验类权限拒绝，避免污染程序性自省信号。
@@ -19,7 +21,20 @@
     3. **MemorySleep 归纳与零连坐失效**：真实模型合并同义预算记忆为 1 组 `duplicate`，删除同批无关语音记忆后该关联组保持 100% 有效（0% 连坐失效，`1.32 s`）。
     4. **自进化闭环**：L1→L2→L3 程序性经验晋升后经临时 `personalContext` 注入真实模型请求，静态 System Prompt 保持纯净（`1.88 s`）。
   - **回归验证**：`LibraryAgentTests` + `AgentTrajectoryEvalTests` 共 83 项离线测试全部通过；`swift-format lint --strict` 通过。
-- **未覆盖边界**：本次在沙盒环境下未执行依赖系统 `ScopedBookmarksAgent` XPC 的 `NoteWriterTests` / `ObsidianDiscussionTests`、未执行 Mac 实窗 Computer Use 视觉验收，也未构建 iPadOS（已按最新约束暂缓）。
+- **v16 书目与标签基础设施**：`LibraryState` 升至 v16，新增跨书架多对多 `paperTags` 与可选 `Paper.bibliographic`；提供 BibTeX / CSL-JSON 导入导出、Zotero / Better BibTeX 互通、APA / IEEE / GB/T 7714 引用格式化与 `tag_papers` Agent 工具。验证：`BibliographyInfrastructureTests`（v15→v16 迁移、标签去重、删除清理、BibTeX/CSL 往返）、`Batch4EnhancementTests` 通过。
+- **macOS 界面重构**：统一左右侧栏 `ZStack` 滑入/滑出与单次 inset 重排、原生工具栏左右切换按钮、阅读器与助读侧栏 56 pt 顶栏对齐、书架封面同色阴影底与返回过渡；修复侧栏开合白边与书架列数跳变。验证：`WorkspaceNavigationViewTests`、`ShelfCoverCanvasTests`、`QuickStartNavigationTests`、`ReadingNoteHoverTests`、`PDFMarginNoteTests` 等自动化和 Mac 构建通过；**实窗视觉验收待用户执行**。
+
+### 回归验证
+- 2026-11-29 全量 **840 项**测试中 **839 项**通过；`libraryTranscriptLoadsRichAnswerOnlyAsItApproachesTheViewport` 在 no-parallel 下偶发滚动时序失败，单独复跑通过；`swift-format lint --strict` 通过；Mac `xcodebuild` 通过。
+- 真实 DeepSeek 隔离库 4 项专项抽检（Harness 多轮权限/只读并发、Memory 生命周期与手改保护、MemorySleep 零连坐、自进化 L1→L2→L3）通过，耗时 13.54 s。
+
+### 未覆盖边界
+- 本版本尚未完成用户主导的 Mac 实窗 Computer Use 视觉验收；0.6.0 DMG 打包与 Release 发布待视觉验收后进行。
+- 未构建或验收 iPadOS（按当前约束暂缓）；真实模型仅覆盖上述 4 项专项，不覆盖所有新 UI、隐式 OCR 与论文体裁路由组合，也未做大书库长测。
+
+---
+
+## v0.5.0（2026-11-27）Agent 稳定性、阅读交互与检索底座
 
 ### 本版本核心验证
 - **P1 · Agent 稳定性与阅读交互**：稳定跨轮 KV Cache 前缀与工具轨迹保真、新增只读零增量停滞熔断、修复 4+ 反引号代码块内 `<think>` 误判、放宽非用户编辑记忆的自然修正识别；新增 `fastModel` 双档模型路由与配置后自动续行；优化阅读器顶栏/宽屏页边布局/右侧栏拖拽调宽、笔记来源分层与历史版本一键回滚；为书库搜索、阅读笔记与研究记忆接入本地混合检索。回归验证：`AgentTrajectoryEvalTests`、`ReadingNoteRevisionTests` 共 37 项通过，`swift-format lint --strict` 通过。

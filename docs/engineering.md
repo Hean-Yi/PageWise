@@ -6,7 +6,7 @@
 
 ## 1. 工具链与平台兼容
 
-- **语言与平台**：Swift 6 语言模式、SwiftUI 与 Swift Package Manager；最低运行版本为 **macOS 15.0** / 暂定 **iPadOS 18.0**（开发基准 Xcode 26.2 / Swift 6.2.3）。新增系统 API 必须核对最低版本可用性，不得无意抬高 deployment target。
+- **语言与平台**：Swift 6 语言模式、SwiftUI 与 Swift Package Manager；当前聚焦 **macOS 15.0**（开发基准 Xcode 26.2 / Swift 6.2.3），iPadOS 18.0 目标保留但开发与验收暂缓。新增系统 API 必须核对最低版本可用性，不得无意抬高 deployment target。
 - **代码格式与命名**：使用工具链内置 `swift-format`（4 空格缩进，配置见 `.swift-format`）；类型/协议用 `UpperCamelCase`，属性/方法用 `lowerCamelCase`。用户可见报错需清晰易懂，诊断日志不得包含原文或密钥。
 - **依赖管理**：引入新依赖前先核对许可证、维护状态与平台要求，提交 `Package.resolved` 锁定版本。
 
