@@ -203,6 +203,7 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
     var keys: [String] = []
     private var renderedHighlights: [String: [Highlight]] = [:]
     private var highlightInk: [String: [PDFAnnotation]] = [:]
+    private var lastAnnotationStateRevision: UInt64 = .max
     #if os(macOS)
         private var availableInkKeys: Set<String> = []
         private var inkImageCache: [String: NSImage] = [:]
@@ -357,6 +358,7 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
         renderedHighlights = [:]
         highlightInk = [:]
         noteAnnotations = [:]
+        lastAnnotationStateRevision = .max
         #if os(macOS)
             reloadAvailableInkKeys(for: currentPaperID)
         #endif
@@ -371,7 +373,8 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
     private func syncAnnotationsAndNavigation(
         in view: PDFView, urls: [URL], becameVisible: Bool, focus: PDFDisplayContext
     ) {
-        if let document = view.document {
+        if let document = view.document, lastAnnotationStateRevision != model.stateRevision {
+            lastAnnotationStateRevision = model.stateRevision
             updateHighlights(in: document)
             updateNotes(in: document)
         }

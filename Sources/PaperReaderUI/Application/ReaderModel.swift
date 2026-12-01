@@ -24,6 +24,7 @@ public struct PaperAssistantFailure: Equatable, Sendable {
 public final class ReaderModel {
     public var state = LibraryState() { didSet { stateRevision &+= 1 } }
     @ObservationIgnored private(set) var stateRevision: UInt64 = 0
+    @ObservationIgnored var pendingWorkspaceUpdates: [String: PaperWorkspace] = [:]
     @ObservationIgnored private var paperIndexCache: (revision: UInt64, byID: [UUID: Paper])?
 
     func paper(byID id: UUID) -> Paper? {
@@ -494,7 +495,11 @@ public final class ReaderModel {
                 if cancellable { try Task.checkCancellation() }
                 // Take the latest state after preceding writes. Uncommitted imports never enter
                 // public state or unrelated queued snapshots, and are published only after commit.
-                if let deletingPaper, self.readingPaper == deletingPaper { self.endReading() }
+                if let deletingPaper {
+                    self.pendingWorkspaceUpdates.removeValue(forKey: deletingPaper.uuidString)
+                    if self.readingPaper == deletingPaper { self.endReading() }
+                }
+                self.flushPendingWorkspaceUpdates()
                 var snapshot = self.state
                 if let preferenceChange, !preferenceChange.apply(to: &snapshot) { return false }
                 if let bibliographyMutation, !bibliographyMutation.apply(to: &snapshot) { return false }

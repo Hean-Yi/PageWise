@@ -9,7 +9,22 @@ struct OutlineArrival: Equatable {
 
 extension ReaderModel {
     public func workspace(for paperID: UUID) -> PaperWorkspace {
-        state.workspace[paperID.uuidString] ?? PaperWorkspace()
+        pendingWorkspaceUpdates[paperID.uuidString] ?? state.workspace[paperID.uuidString] ?? PaperWorkspace()
+    }
+
+    func flushPendingWorkspaceUpdates() {
+        guard !pendingWorkspaceUpdates.isEmpty else { return }
+        let liveIDs = Set(state.papers.map(\.id.uuidString))
+        var merged = state.workspace
+        var changed = false
+        for (key, value) in pendingWorkspaceUpdates where liveIDs.contains(key) {
+            if merged[key] != value {
+                merged[key] = value
+                changed = true
+            }
+        }
+        pendingWorkspaceUpdates.removeAll()
+        if changed { state.workspace = merged }
     }
 
     public func setReadingStatus(_ status: PaperReadingStatus, for paperID: UUID) {
@@ -19,6 +34,7 @@ extension ReaderModel {
         workspace.status = status
         workspace.status = ReadingProgress.resolve(paper: paper, workspace: workspace).readingStatus
         guard workspace != previous else { return }
+        pendingWorkspaceUpdates.removeValue(forKey: paperID.uuidString)
         state.workspace[paperID.uuidString] = workspace
         workspaceRevision += 1
         scheduleWorkspaceSave(immediately: true)
@@ -28,6 +44,7 @@ extension ReaderModel {
         guard state.papers.contains(where: { $0.id == paperID }) else { return }
         var workspace = workspace(for: paperID)
         workspace.isFavorite.toggle()
+        pendingWorkspaceUpdates.removeValue(forKey: paperID.uuidString)
         state.workspace[paperID.uuidString] = workspace
         workspaceRevision += 1
         scheduleWorkspaceSave(immediately: true)
@@ -363,6 +380,7 @@ extension ReaderModel {
         }
         workspace.position = position
         workspace.status = ReadingProgress.resolve(paper: paper, workspace: workspace).readingStatus
+        pendingWorkspaceUpdates.removeValue(forKey: paper.id.uuidString)
         state.workspace[paper.id.uuidString] = workspace
         workspaceRevision += 1
         if let position {
@@ -386,7 +404,15 @@ extension ReaderModel {
         workspace.position = position
         workspace.status = ReadingProgress.resolve(paper: paper, workspace: workspace).readingStatus
         guard workspace != previous else { return }
-        state.workspace[paper.id.uuidString] = workspace
+        // Buffer pure page-position updates off `@Observable var state` so scrolling does not broadcast
+        // whole-library invalidations; status transitions still publish immediately.
+        let key = paper.id.uuidString
+        if workspace.status != previous.status {
+            pendingWorkspaceUpdates.removeValue(forKey: key)
+            state.workspace[key] = workspace
+        } else {
+            pendingWorkspaceUpdates[key] = workspace
+        }
         workspaceRevision += 1
     }
 
@@ -411,6 +437,7 @@ extension ReaderModel {
     }
 
     private func saveWorkspaceIfNeeded() async {
+        flushPendingWorkspaceUpdates()
         let revision = workspaceRevision
         guard loaded, revision > savedWorkspaceRevision else { return }
         if await save() { savedWorkspaceRevision = max(savedWorkspaceRevision, revision) }

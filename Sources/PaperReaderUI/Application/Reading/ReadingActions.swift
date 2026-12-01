@@ -35,8 +35,11 @@ extension ReaderModel {
         }
     }
     public func endReading() {
-        updateReadingPosition()
-        scheduleWorkspaceSave(immediately: true)
+        if selectedPaperID != nil || !pendingWorkspaceUpdates.isEmpty {
+            updateReadingPosition()
+            flushPendingWorkspaceUpdates()
+            scheduleWorkspaceSave(immediately: true)
+        }
         guard let start = readingStart, let id = readingPaper else { return }
         let end = min(Date(), lastInteraction.addingTimeInterval(300))
         readingStart = nil

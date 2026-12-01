@@ -623,6 +623,30 @@ import Testing
     await model.flushReadingPosition()
 }
 
+@Test @MainActor func scrollingIntermediatePagesBuffersWithoutMutatingObservableState() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let model = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await model.load()
+    let paper = Paper(
+        title: "Long Reading", digest: "scroll-buffer", originalPath: "paper.pdf", pageCount: 6,
+        blocks: [], warnings: [], canReflow: false)
+    model.state.papers = [paper]
+    model.select(paper.id)
+    await model.flushReadingPosition()
+
+    let baselineRevision = model.stateRevision
+    model.recordVisiblePage(1)
+    model.recordVisiblePage(2)
+    model.recordVisiblePage(3)
+    // Pure page scrolling must not mutate `@Observable var state` before debounce/flush.
+    #expect(model.stateRevision == baselineRevision)
+    #expect(model.workspace(for: paper.id).position?.pageIndex == 3)
+
+    await model.flushReadingPosition()
+    #expect(model.state.workspace[paper.id.uuidString]?.position?.pageIndex == 3)
+}
+
 private actor ControlledPageTextLocator: FixedPageTextLocating {
     private var continuation: CheckedContinuation<String?, Never>?
     private var requestObserver: CheckedContinuation<Void, Never>?

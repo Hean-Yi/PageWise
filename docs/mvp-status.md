@@ -61,6 +61,10 @@
   - **M1 后台可取消构建**：将 `PDFDisplayDocument.load(urls:expectedPageCount:)` 升级为 `async throws`，在 `Task.detached(priority: .userInitiated)` 中执行磁盘解析、多文件 `CGContext` 合成与逐字符坐标校验，每页检查 `Task.checkCancellation()` 并通过单向 `LoadedPayload` 移交主线程，避免主线程卡死并消除双入口冗余。
   - **M2 `PDFCoordinator` 异步加载状态机**：引入 `loadTask` 与 `loadGeneration` 代次令牌，切论文或关闭阅读器时自动取消前序解析并清空旧文档；异步返回后校验代次、论文 ID 与页表一致，再统一经 `applyLoadedDocument` / `syncAnnotationsAndNavigation` 挂载滚动监听、批注与页码跳转。
   - **验证**：`swift-format lint --strict` 零警告通过；`PDFDisplayTests`（含取消测试）、`PDFCanvasNavigationTests`、`PDFReadingNoteTests`、`PDFBilingualSessionTests`、`PDFMarginNoteTests`、`PDFStrokeNoteTests`、`WorkspaceWorkflowTests` 共 **48 项**测试全部通过（`3.50 s`）；macOS `xcodebuild` 构建通过（打开大 PDF 时的实窗入场动画流畅度仍待 Mac 实窗验收）。
+- **`ReaderModel.state` 阶段 1 · 热点解耦与修订号短路（2026-12-01）**：
+  - **翻页热点解耦**：在 `ReaderModel` 新增 `@ObservationIgnored pendingWorkspaceUpdates` 缓冲，连续滚页仅更新缓冲与 `visiblePage`，不再触发整库 `@Observable var state` 广播；状态变更立即发布，普通页位变动统一在 450 ms 防抖保存、离页或 `save()` 事务前经 `flushPendingWorkspaceUpdates()` 一次性合并，不引入额外类型或冗余状态。
+  - **定时器短路与 PDF 批注 O(1) 短路**：`endReading()` 在书架静置且无缓冲更新时直接短路；`PDFCoordinator` 复用 `model.stateRevision` 跳过无关 `updateHighlights`/`updateNotes` 重算。
+  - **验证**：`swift-format lint --strict` 零警告通过；`WorkspaceWorkflowTests`（含新增 `scrollingIntermediatePagesBuffersWithoutMutatingObservableState`）、`IncrementalPersistenceTests`、`PaperDeletionWorkflowTests`、`PDFCanvasNavigationTests`、`PDFReadingNoteTests` 共 **37 项**测试全部通过（`4.71 s`）；macOS `xcodebuild` 构建通过。
 - **真实模型专项抽检与 Harness/并发/权限优化（2026-11-29，DeepSeek 隔离库实测）**：
   - **代码审计与修复**：消除并发只读工具（`research_overview` / `search_library` / `search_reading_notes`）在异步挂起期间直接写 `paperRegistry` / `recalledSources` / `lastResearchBrief` 的状态交错风险，改为通过 `AgentToolOutcome` 返回并在 `executeToolBatch` 按原始调用顺序确定性合并；收紧 `availableToolNames` 与运行时权限门控一致（无活跃记忆时不暴露 `revise_memory`、纯检索对比提问不提前暴露 `propose_research_question`、关闭记忆时运行时统一拦断全部记忆读写工具）；补齐 `search_library` / `research_overview` / 论文助读跨篇检索的隐式 RRF 权重传递；过滤非参数校验类权限拒绝，避免污染程序性自省信号。
   - **真实模型 7 项专项实测全部通过（`LiveHarnessMemorySleepTests`，12.66 s）**：
