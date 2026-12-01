@@ -217,11 +217,6 @@ struct BookshelfItem: View {
                         .allowsHitTesting(false)
                 }
             }
-            .onGeometryChange(for: CGRect.self) { geometry in
-                geometry.frame(in: .named(ShelfCoverFlight.coordinateSpace))
-            } action: { frame in
-                recordFrame(frame)
-            }
     }
 
     var body: some View {
@@ -232,6 +227,11 @@ struct BookshelfItem: View {
                 .opacity(previewed ? 0 : 1)
                 .animation(nil, value: previewed)
                 .offset(y: highlighted && !reduceMotion ? -6 : 0)
+                .onGeometryChange(for: CGRect.self) { geometry in
+                    geometry.frame(in: .named(ShelfCoverFlight.coordinateSpace))
+                } action: { frame in
+                    recordFrame(frame)
+                }
                 .opacity(lifted ? 0.28 : 1)
                 .offset(arrangementOffset)
                 .contentShape(Rectangle())

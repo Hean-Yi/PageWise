@@ -371,7 +371,10 @@ private struct ShelfWorkspaceContent: View {
         .accessibilityHidden(preview != nil)
         .overlay {
             if let preview, let paper = model.state.papers.first(where: { $0.id == preview.target.paperID }) {
-                ShelfPaperPreview(paper: paper, model: model, flight: preview.flight) {
+                ShelfPaperPreview(
+                    paper: paper, model: model, flight: preview.flight,
+                    leadingInset: leadingInset, trailingInset: trailingInset
+                ) {
                     if self.preview?.flight == preview.flight, preview.flight.awaitingLift {
                         self.preview?.flight = preview.flight.lifted(at: .now)
                     }
@@ -383,8 +386,6 @@ private struct ShelfWorkspaceContent: View {
                     self.preview = nil
                     model.select(paper.id)
                 }
-                .padding(.leading, leadingInset)
-                .padding(.trailing, trailingInset)
                 .id(paper.id)
                 .transition(.identity)
             }

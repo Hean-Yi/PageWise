@@ -16,6 +16,8 @@ struct ShelfPaperPreview: View {
     let paper: Paper
     let model: ReaderModel
     let flight: ShelfCoverFlight
+    var leadingInset: CGFloat = 0
+    var trailingInset: CGFloat = 0
     let lift: () -> Void
     let dismiss: () -> Void
     let landed: () -> Void
@@ -24,7 +26,8 @@ struct ShelfPaperPreview: View {
     @State private var content: PaperPreviewContent?
     @State private var graphNeighbors: [KnowledgeGraphNeighbor] = []
     @State private var useLiveCover = false
-    @State private var revealProgress: CGFloat = 0
+    @State private var isRevealed = false
+    @State private var revealDuration: TimeInterval = 0.28
 
     @State private var isEditing = false
     @State private var isEnriching = false
@@ -56,7 +59,8 @@ struct ShelfPaperPreview: View {
     var body: some View {
         GeometryReader { viewport in
             let size = viewport.size
-            let panelWidth = min(940, max(0, size.width - (size.width > 650 ? 56 : 24)))
+            let visibleWidth = max(0, size.width - leadingInset - trailingInset)
+            let panelWidth = min(940, max(0, visibleWidth - (visibleWidth > 650 ? 56 : 24)))
             let wide = panelWidth >= 575
             let panelHeight = min(max(0, size.height - 32), wide ? 560 : 720)
             let coverWidth =
@@ -65,19 +69,31 @@ struct ShelfPaperPreview: View {
                 : min(200, panelWidth * 0.52, panelHeight * 0.30)
 
             let panel = CGRect(
-                x: (size.width - panelWidth) / 2, y: (size.height - panelHeight) / 2,
+                x: leadingInset + (visibleWidth - panelWidth) / 2, y: (size.height - panelHeight) / 2,
                 width: panelWidth, height: panelHeight)
             let coverHeight = coverWidth / 0.7
             let destination = CGRect(
                 x: wide ? panel.minX + 26 : panel.midX - coverWidth / 2,
                 y: wide ? panel.midY - coverHeight / 2 : panel.minY + 18, width: coverWidth, height: coverHeight)
+            let moving = !reduceMotion && !useLiveCover
+            let backdropAnimation: Animation? = moving ? .easeOut(duration: revealDuration * 0.75) : nil
+            let panelAnimation: Animation? =
+                moving
+                ? .easeOut(duration: revealDuration * 0.72).delay(isRevealed ? revealDuration * 0.12 : 0)
+                : nil
 
             ZStack {
                 Color.black.opacity(0.22)
-                    .modifier(PreviewFade(progress: revealProgress, range: 0...0.7))
+                    .padding(.leading, leadingInset)
+                    .padding(.trailing, trailingInset)
+                    .opacity(isRevealed ? 1 : 0)
+                    .animation(backdropAnimation, value: isRevealed)
                     .contentShape(Rectangle()).onTapGesture(perform: dismiss).accessibilityHidden(true)
                 previewPanel(wide: wide, size: panel.size, cover: destination.size)
-                    .modifier(PreviewFade(progress: revealProgress, range: 0.13...0.78))
+                    .compositingGroup()
+                    .opacity(isRevealed ? 1 : 0)
+                    .animation(panelAnimation, value: isRevealed)
+                    .position(x: panel.midX, y: panel.midY)
                     .allowsHitTesting(!flight.returning)
                 let reading = ReadingProgress.resolve(paper: currentPaper, workspace: model.workspace(for: paper.id))
                 if reduceMotion || useLiveCover {
@@ -106,22 +122,28 @@ struct ShelfPaperPreview: View {
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape, dismiss)
         .task(id: paper.id) {
-            async let valueTask = model.previewContent(for: paper.id)
-            async let neighborsTask = model.knowledgeGraphNeighbors(for: paper.id, limit: 6)
-            let (value, neighbors) = await (valueTask, neighborsTask)
+            // Read already-warmed graph relations immediately so the opening flight never stalls
+            // waiting on SQLite or structural graph rebuilds.
+            let warmedNeighbors = KnowledgeGraphEngine.neighbors(
+                of: paper.id, in: model.knowledgeGraphSnapshot, limit: 6)
+            if !warmedNeighbors.isEmpty {
+                graphNeighbors = warmedNeighbors
+            }
+            let value = await model.previewContent(for: paper.id)
             guard !Task.isCancelled else { return }
-            withAnimation(ReaderMotion.feedback(reduceMotion)) {
-                content = value
-                graphNeighbors = neighbors
+            content = value
+            if warmedNeighbors.isEmpty {
+                let refreshed = await model.knowledgeGraphNeighbors(for: paper.id, limit: 6)
+                guard !Task.isCancelled else { return }
+                graphNeighbors = refreshed
             }
         }
         .task(id: flight) {
             guard !flight.awaitingLift else { return }
             let remaining = max(0, flight.endsAt.timeIntervalSinceNow)
             let moving = !reduceMotion && !useLiveCover
-            withAnimation(moving ? .linear(duration: remaining) : nil) {
-                revealProgress = flight.returning ? 0 : 1
-            }
+            revealDuration = max(0.12, remaining)
+            isRevealed = !flight.returning
             if flight.returning {
                 if moving { try? await Task.sleep(for: .seconds(remaining)) }
                 guard !Task.isCancelled else { return }
@@ -134,7 +156,7 @@ struct ShelfPaperPreview: View {
         let space = Color.clear.frame(width: cover.width, height: cover.height)
             .accessibilityElement(children: .ignore).accessibilityLabel(currentPaper.displayTitle)
             .accessibilityAddTraits(.isHeader)
-        let text = details.modifier(PreviewFade(progress: revealProgress, range: 0.37...0.93))
+        let text = details
         return Group {
             if wide {
                 HStack(spacing: 0) {
@@ -558,20 +580,5 @@ struct ShelfPaperPreview: View {
             .compactMap(LibraryState.normalizedTag)
         guard !parts.isEmpty else { return }
         Task { _ = await model.addTags(parts, to: [paper.id]) }
-    }
-}
-
-/// The background, panel and text retrace the cover's progress even when Space reverses mid-flight.
-private struct PreviewFade: ViewModifier, Animatable {
-    nonisolated var progress: CGFloat
-    let range: ClosedRange<CGFloat>
-
-    nonisolated var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    func body(content: Content) -> some View {
-        content.opacity(Double(ShelfCoverFlight.ease(progress, from: range.lowerBound, to: range.upperBound)))
     }
 }
