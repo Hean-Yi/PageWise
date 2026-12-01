@@ -358,7 +358,7 @@ struct BookshelfItem: View {
                 Task { _ = await model.enrichBibliographicMetadata(for: paper.id) }
             },
             .action("编辑论文信息…", icon: .annotation) { editingMetadata = true },
-            .action("复制 BibTeX", icon: .citation) { model.copyBibTeX(for: paper) },
+            .submenu("复制引用", icon: .citation, items: model.citationMenuItems(for: paper)),
         ]
         if let moveEarlier { items.append(.action("向前移动") { moveEarlier() }) }
         if let moveLater { items.append(.action("向后移动") { moveLater() }) }

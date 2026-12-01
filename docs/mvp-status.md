@@ -37,6 +37,10 @@
   - **M2 Agent 工具与预览脉络**：新增只读工具 `explore_paper_graph` 注册至 `AgentToolGroup.librarySearch` 与 `AgentToolConcurrency.readOnlyTools`；在 `ShelfPaperPreview` 新增「库内关联脉络」卡片支持点击直跳关联论文。
   - **M3 双时态语义论断层与书架谱系视图**：支持按需由 `fastModel` 从阅读笔记增量抽取强语义学术三元组（`improves_over`/`conflicts_with`/`evaluates_on`/`extends`/`reproduces`）并按 `sourceRevisionHash` 双时态失效；新增按年份分层的 `ShelfKnowledgeGraphView` 书架关联脉络视图并在 `LibraryWorkspaceView` 顶栏提供「脉络」入口。
   - **验证**：`swift-format lint --strict` 零警告通过；`KnowledgeGraphTests`、`AgentHarnessTests`、`AgentTests`、`LibraryAgentTests`、`PaperPreviewTests` 共 **94 项**测试全部通过（`1.59 s`）；macOS `xcodebuild` 构建通过（`ShelfPaperPreview` 与 `ShelfKnowledgeGraphView` 尚未做 Mac 实窗 Computer Use 视觉验收）。
+- **持久化 FTS5、图谱 × E5 深度融合与高频 UX 收口（2026-12-01）**：
+  - **持久化 FTS5 + 三路统一 RRF**：`LibraryFTSIndex` 持久化至 `DerivedIndexes/search.sqlite`（含 `paper_fts_meta` 指纹去重与 `paper_fts_rows` rowid O(1) 删除）；`LibraryAgentSearchIndex.search` 将 FTS5 BM25、4-bit E5 向量与知识图谱 PPR 整合为单一 RRF 管线，消除两套并行检索策略；`KnowledgeGraphEngine.consolidateSemanticEntities` 复用内置 4-bit E5 自动合并语义实体别名，并对纯原版 PDF 尾 3 页做一次性参考文献抽取。
+  - **高频 UX 收口（去重）**：在 `BibTeXActions.citationMenuItems` 统一 5 种引用格式（BibTeX / APA / IEEE / GB/T 7714 / CSL-JSON）并在封面右键、书目预览与阅读器顶栏三处复用；精简阅读器底栏重复的「高亮」按钮；为书库助理新增 `DerivedIndexes/agent_sessions.json` 轻量派生持久化（`LibraryView` 启动自动恢复，`reset()` 清除，隐私轮不落盘）。
+  - **验证**：`swift-format lint --strict` 零警告通过；`KnowledgeGraphTests`、`SemanticPassageIndexTests`、`LibraryPaperSearchTests`、`LibraryAgentTests`、`PaperPreviewTests` 共 **79 项 + 71 项**测试全部通过；macOS `xcodebuild` 构建通过（新增 UI 变动尚未做 Mac 实窗 Computer Use 视觉验收）。
 - **真实模型专项抽检与 Harness/并发/权限优化（2026-11-29，DeepSeek 隔离库实测）**：
   - **代码审计与修复**：消除并发只读工具（`research_overview` / `search_library` / `search_reading_notes`）在异步挂起期间直接写 `paperRegistry` / `recalledSources` / `lastResearchBrief` 的状态交错风险，改为通过 `AgentToolOutcome` 返回并在 `executeToolBatch` 按原始调用顺序确定性合并；收紧 `availableToolNames` 与运行时权限门控一致（无活跃记忆时不暴露 `revise_memory`、纯检索对比提问不提前暴露 `propose_research_question`、关闭记忆时运行时统一拦断全部记忆读写工具）；补齐 `search_library` / `research_overview` / 论文助读跨篇检索的隐式 RRF 权重传递；过滤非参数校验类权限拒绝，避免污染程序性自省信号。
   - **真实模型 7 项专项实测全部通过（`LiveHarnessMemorySleepTests`，12.66 s）**：

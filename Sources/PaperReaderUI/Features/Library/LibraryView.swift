@@ -123,6 +123,7 @@ public struct LibraryView: View {
             .paperDeletionConfirmation()
             .task {
                 await model.load()
+                if model.loaded { agent.restorePersistedTurnsIfEmpty() }
                 guard model.loaded, !completedQuickStart else { return }
                 if model.state.papers.isEmpty { beginGuide() } else { completedQuickStart = true }
             }

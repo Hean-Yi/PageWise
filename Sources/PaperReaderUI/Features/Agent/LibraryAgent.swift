@@ -32,6 +32,14 @@ public final class LibraryAgent {
     @ObservationIgnored private var runTask: Task<Void, Never>?
     @ObservationIgnored private var activeTurnID: UUID?
 
+    private struct PersistedTurn: Codable {
+        let id: UUID
+        let question: String
+        let answer: String
+    }
+
+    @ObservationIgnored private let sessionFileURL: URL
+
     public init(
         reader: ReaderModel, client: any AgentCompleting = AgentClient(),
         discovery: any PaperDiscovery = FederatedPaperDiscovery.shared,
@@ -43,6 +51,40 @@ public final class LibraryAgent {
         self.discovery = discovery
         self.webSearch = webSearch
         self.limits = limits
+        self.sessionFileURL = reader.root
+            .appendingPathComponent("DerivedIndexes", isDirectory: true)
+            .appendingPathComponent("agent_sessions.json")
+    }
+
+    public func restorePersistedTurnsIfEmpty() {
+        guard turns.isEmpty, let data = try? Data(contentsOf: sessionFileURL),
+            let saved = try? JSONDecoder().decode([PersistedTurn].self, from: data),
+            !saved.isEmpty
+        else { return }
+        turns = saved.suffix(20).map { item in
+            var turn = AgentTurn(question: item.question)
+            turn.id = item.id
+            turn.answer = item.answer
+            return turn
+        }
+    }
+
+    private func persistCompletedTurns() {
+        let completed: [PersistedTurn] = turns.suffix(20).compactMap { turn -> PersistedTurn? in
+            let answer = turn.answer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !answer.isEmpty, turn.error == nil, !turn.isCancelled,
+                ReaderPreference.permitsRecall(turn.question),
+                ResearchMemory.permitsConversationHistory(for: turn.question)
+            else { return nil }
+            return PersistedTurn(id: turn.id, question: turn.question, answer: turn.answer)
+        }
+        let dir = sessionFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if completed.isEmpty {
+            try? FileManager.default.removeItem(at: sessionFileURL)
+        } else if let data = try? JSONEncoder().encode(completed) {
+            try? data.write(to: sessionFileURL, options: .atomic)
+        }
     }
 
     var followUpCard: AgentCard? { followUpCardID.flatMap { card($0) } }
@@ -307,6 +349,7 @@ public final class LibraryAgent {
         candidates.removeAll()
         candidateIDs.removeAll()
         importedPapers.removeAll()
+        try? FileManager.default.removeItem(at: sessionFileURL)
     }
 
     public func canOpen(_ card: AgentCard) -> Bool {
@@ -684,6 +727,9 @@ public final class LibraryAgent {
                     } ?? self.reader.activeShelfID
                 self.reader.recordProceduralPositiveOutcome(
                     .assistantRetried, shelfID: scopeShelfID, target: "answer_focus")
+                if useMemory {
+                    self.persistCompletedTurns()
+                }
             })
     }
 

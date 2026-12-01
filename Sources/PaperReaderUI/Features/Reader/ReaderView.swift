@@ -218,10 +218,7 @@ struct ReaderView: View {
             }
         }
         items.append(.divider)
-        items.append(.action("复制 BibTeX", icon: .citation) { model.copyCitation(for: paper, style: .bibTeX) })
-        items.append(.action("复制 APA", icon: .citation) { model.copyCitation(for: paper, style: .apa) })
-        items.append(.action("复制 IEEE", icon: .citation) { model.copyCitation(for: paper, style: .ieee) })
-        items.append(.action("复制 GB/T 7714", icon: .citation) { model.copyCitation(for: paper, style: .gb7714) })
+        items.append(.submenu("复制引用", icon: .citation, items: model.citationMenuItems(for: paper)))
         if let requestPaperDeletion {
             items.append(.divider)
             items.append(
@@ -382,11 +379,6 @@ struct ReaderView: View {
                         model.pdfSelectionSpansPages || model.pdfBilingual.isTranslating
                     )
                     .help(model.pdfSelectionSpansPages ? "跨页选文请逐页翻译" : "只发送所选文字")
-                }
-                if !model.usesHTMLReading {
-                    Button(action: model.highlightSelection) {
-                        Label("高亮", systemImage: "highlighter").labelStyle(ReaderSymbolLabelStyle(motion: .write))
-                    }.readerIconButtonStyle(.borderless)
                 }
             }
             if model.hasPDFNoteSelection {

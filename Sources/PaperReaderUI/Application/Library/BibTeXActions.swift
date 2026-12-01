@@ -46,4 +46,21 @@ extension ReaderModel {
             ? "已复制 \(style.rawValue) 引用"
             : "已复制 \(papers.count) 篇论文的 \(style.rawValue) 引用"
     }
+
+    func citationMenuItems(for paper: Paper) -> [ReaderMenuItem] {
+        [
+            .action("BibTeX", icon: .citation) { self.copyCitation(for: paper, style: .bibTeX) },
+            .action("APA", icon: .citation) { self.copyCitation(for: paper, style: .apa) },
+            .action("IEEE", icon: .citation) { self.copyCitation(for: paper, style: .ieee) },
+            .action("GB/T 7714", icon: .citation) { self.copyCitation(for: paper, style: .gb7714) },
+            .action("CSL-JSON", icon: .citation) {
+                if let data = try? BibliographyCodec.encodeCSLJSON(
+                    papers: [paper], tagsByPaper: self.state.paperTags)
+                {
+                    ReaderClipboard.copy(String(decoding: data, as: UTF8.self))
+                    self.status = "已复制 CSL-JSON 引用"
+                }
+            },
+        ]
+    }
 }

@@ -433,15 +433,12 @@ struct ShelfPaperPreview: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(ReaderTheme.ink)
 
-                Button {
-                    model.copyBibTeX(for: currentPaper)
-                } label: {
-                    Label("BibTeX", systemImage: "quote.opening")
+                ReaderPopupMenu("复制引用", items: model.citationMenuItems(for: currentPaper), width: 150) {
+                    Label("复制引用", systemImage: "quote.opening")
                         .font(.caption.weight(.medium))
+                        .foregroundStyle(ReaderTheme.muted)
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(ReaderTheme.muted)
-                .help("复制 BibTeX 引用")
+                .help("复制 BibTeX / APA / IEEE / GB/T 7714 / CSL-JSON 引用")
             }
         }
     }
