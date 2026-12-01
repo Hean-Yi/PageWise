@@ -492,8 +492,8 @@ func changingAgentServiceOrModelStartsFreshWireHistoryAndKeepsDisplayedTurns(cha
     #expect(agent.turns[0].activities.map(\.toolName) == ["search_online", "prepare_import"])
     let rounds = await model.requestLimits
     let expectedTools: Set<String> = [
-        "search_online", "search_library", "search_reading_notes", "ask_user", "list_library", "research_overview",
-        "open_paper", "read_paper", "present_results", "prepare_import",
+        "search_online", "search_library", "explore_paper_graph", "search_reading_notes", "ask_user", "list_library",
+        "research_overview", "open_paper", "read_paper", "present_results", "prepare_import",
     ]
     #expect(rounds.first?.availableToolNames == expectedTools)
     let afterSearch = try #require(rounds.dropFirst().first?.availableToolNames)

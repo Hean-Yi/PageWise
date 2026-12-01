@@ -164,6 +164,8 @@ public final class ReaderModel {
     public var loadFailure: String?
     public let root: URL
     let store: LibraryStore
+    let knowledgeGraph: KnowledgeGraphStore
+    public var knowledgeGraphSnapshot = KnowledgeGraphSnapshot()
     let importer: PDFImporter
     let client: ModelClient
     let configurationStore: ModelConfigurationStore
@@ -228,6 +230,7 @@ public final class ReaderModel {
             store: store, notes: readingNoteIndex, memories: researchMemory)
         implicitFeedback = ImplicitFeedbackStore(root: location)
         proceduralMemory = AgentProceduralMemoryStore(root: location)
+        knowledgeGraph = KnowledgeGraphStore(root: location)
         importer = PDFImporter(root: location)
         vault = VaultService(root: location)
         configurationStore = ModelConfigurationStore(directory: location, credentials: credentials)

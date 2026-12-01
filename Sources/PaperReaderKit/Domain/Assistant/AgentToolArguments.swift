@@ -26,6 +26,7 @@ public enum AgentToolArguments: Sendable, Equatable {
     case reviseMemory(memoryID: UUID, statement: String, expectedRevision: String? = nil)
     case forgetMemory(memoryID: UUID, expectedRevision: String? = nil)
     case searchLibrary(String)
+    case explorePaperGraph(paperID: UUID?, query: String?, depth: Int, relations: [KnowledgeGraphEdge.Relation]?)
     case searchReadingNotes(String)
     case searchOnline(String, limit: Int? = nil, scope: PaperSearchScope = .all)
     case searchWeb(String, scope: AcademicWebSearchScope = .all, limit: Int? = nil)
@@ -242,6 +243,38 @@ public enum AgentToolArguments: Sendable, Equatable {
         case "search_library":
             try keys(["query"], required: ["query"])
             return .searchLibrary(try string("query", max: 512))
+        case "explore_paper_graph":
+            try keys(["paper_id", "query", "depth", "relations"], required: [])
+            let paperID = values["paper_id"] == nil ? nil : try uuid("paper_id")
+            let query = values["query"] == nil ? nil : try string("query", max: 240)
+            guard paperID != nil || query != nil else {
+                throw ReaderError.toolValidation(.schemaInvalid, "探索知识图谱需要提供 paper_id 或 query。")
+            }
+            var depth = 2
+            if let rawDepth = values["depth"] {
+                guard let number = rawDepth as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                    number.doubleValue.rounded() == number.doubleValue,
+                    (1...2).contains(number.intValue)
+                else {
+                    throw ReaderError.toolValidation(.schemaInvalid, "图谱遍历深度 depth 必须为 1 或 2。")
+                }
+                depth = number.intValue
+            }
+            var relations: [KnowledgeGraphEdge.Relation]?
+            if let rawRelations = values["relations"] {
+                guard let list = rawRelations as? [String], !list.isEmpty, list.count <= 10 else {
+                    throw ReaderError.toolValidation(.schemaInvalid, "relations 须为非空关系名称数组。")
+                }
+                var parsed: [KnowledgeGraphEdge.Relation] = []
+                for item in list {
+                    guard let relation = KnowledgeGraphEdge.Relation(rawValue: item) else {
+                        throw ReaderError.toolValidation(.schemaInvalid, "不支持的关系类型：\(item)")
+                    }
+                    if !parsed.contains(relation) { parsed.append(relation) }
+                }
+                relations = parsed
+            }
+            return .explorePaperGraph(paperID: paperID, query: query, depth: depth, relations: relations)
         case "search_online":
             try keys(["query", "limit", "source"], required: ["query"])
             let raw = values["source"] == nil ? "all" : try string("source", max: 24)

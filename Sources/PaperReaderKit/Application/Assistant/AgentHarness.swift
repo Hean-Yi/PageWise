@@ -75,7 +75,7 @@ public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
         case .reading:
             ["read_paper"]
         case .librarySearch:
-            ["search_library", "search_reading_notes", "list_library", "research_overview"]
+            ["search_library", "search_reading_notes", "list_library", "research_overview", "explore_paper_graph"]
         case .onlineDiscovery:
             ["search_online", "recommend_related", "prepare_import"]
         case .webExtension:

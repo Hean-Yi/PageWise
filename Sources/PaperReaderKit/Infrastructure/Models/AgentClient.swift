@@ -455,6 +455,19 @@ public struct AgentClient: AgentCompleting {
                         description: "One query per topic; combine Chinese and English synonyms with spaces.")
                 ], ["query"]),
             make(
+                "explore_paper_graph",
+                "Explore the local scholarly knowledge graph (citations, bibliographic coupling, cross-paper note links, and extracted semantic relations) via 1-2 hop Personalized PageRank. Returns related local paper_ids and evidence quotes.",
+                [
+                    "paper_id": .init(type: "string", description: "Optional seed paper_id from the local library"),
+                    "query": .init(type: "string", description: "Optional topic or entity keywords to seed the graph"),
+                    "depth": .init(type: "integer", description: "Traversal hops: 1 or 2 (default 2)"),
+                    "relations": .init(
+                        type: "array",
+                        description:
+                            "Optional filter: cites, bib_coupled, note_links, compared_with, shared_author, improves_over, conflicts_with, evaluates_on, extends, reproduces",
+                        items: .init(type: "string")),
+                ], []),
+            make(
                 "search_reading_notes",
                 "Find the reader's saved notes and observations. Returns excerpts and result_id for citations.",
                 [

@@ -3,7 +3,7 @@ import Foundation
 public enum AgentToolConcurrency {
     public static let readOnlyTools: Set<String> = [
         "search_library", "search_reading_notes", "search_online", "search_web", "recommend_related",
-        "read_paper", "list_library", "research_overview",
+        "read_paper", "list_library", "research_overview", "explore_paper_graph",
     ]
 
     public static func canRunConcurrently(_ calls: [AgentToolCall]) -> Bool {

@@ -22,6 +22,7 @@ struct ShelfPaperPreview: View {
     let open: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var content: PaperPreviewContent?
+    @State private var graphNeighbors: [KnowledgeGraphNeighbor] = []
     @State private var useLiveCover = false
     @State private var revealProgress: CGFloat = 0
 
@@ -105,9 +106,14 @@ struct ShelfPaperPreview: View {
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape, dismiss)
         .task(id: paper.id) {
-            let value = await model.previewContent(for: paper.id)
+            async let valueTask = model.previewContent(for: paper.id)
+            async let neighborsTask = model.knowledgeGraphNeighbors(for: paper.id, limit: 6)
+            let (value, neighbors) = await (valueTask, neighborsTask)
             guard !Task.isCancelled else { return }
-            withAnimation(ReaderMotion.feedback(reduceMotion)) { content = value }
+            withAnimation(ReaderMotion.feedback(reduceMotion)) {
+                content = value
+                graphNeighbors = neighbors
+            }
         }
         .task(id: flight) {
             guard !flight.awaitingLift else { return }
@@ -167,6 +173,10 @@ struct ShelfPaperPreview: View {
                         tagsSection
                         Divider().padding(.vertical, 2)
                         summaryAndAbstract
+                        if !graphNeighbors.isEmpty {
+                            Divider().padding(.vertical, 2)
+                            knowledgeGraphSection
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -222,6 +232,61 @@ struct ShelfPaperPreview: View {
             .background(ReaderTheme.elevated.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
             .overlay {
                 RoundedRectangle(cornerRadius: 10).strokeBorder(ReaderTheme.line.opacity(0.7))
+            }
+        }
+    }
+
+    private var knowledgeGraphSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.caption)
+                    .foregroundStyle(ReaderTheme.accent)
+                Text("库内关联脉络")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ReaderTheme.muted)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(graphNeighbors) { item in
+                    Button {
+                        if let targetID = item.node.paperID {
+                            dismiss()
+                            model.select(targetID)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(item.relation.displayTitle)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(ReaderTheme.accent)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(ReaderTheme.accent.opacity(0.1), in: Capsule())
+                                Text(item.node.label)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(ReaderTheme.ink)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if item.node.paperID != nil {
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(ReaderTheme.muted)
+                                }
+                            }
+                            if let quote = item.evidenceQuote, !quote.isEmpty {
+                                Text(quote)
+                                    .font(.caption2)
+                                    .foregroundStyle(ReaderTheme.muted)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(ReaderTheme.elevated.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ReaderTheme.line.opacity(0.6)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(item.node.paperID == nil)
+                }
             }
         }
     }

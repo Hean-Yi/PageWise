@@ -373,6 +373,65 @@ extension LibraryAgent {
             return AgentToolOutcome(
                 content: content, cards: [], truncated: false,
                 clarification: clarification)
+        case .explorePaperGraph(let paperID, let query, let depth, let relations):
+            onSubject(query ?? paperID?.uuidString.prefix(8).description ?? "关联图谱")
+            let exploration = await reader.exploreKnowledgeGraph(
+                paperID: paperID, query: query, depth: depth, relations: relations,
+                limit: min(max(1, limits.maxResults), 12))
+            try check(epoch)
+            var registered: Set<UUID> = Set(exploration.seedPaperIDs)
+            var rows: [[String: Any]] = []
+            var seenPaperIDs = Set<UUID>()
+            for neighbor in exploration.directNeighbors {
+                var row: [String: Any] = [
+                    "result_id": neighbor.id,
+                    "node_kind": neighbor.node.kind.rawValue,
+                    "title": neighbor.node.label,
+                    "relation": neighbor.relation.rawValue,
+                    "relation_label": neighbor.relation.displayTitle,
+                    "direction": neighbor.direction.rawValue,
+                    "hops": 1,
+                ]
+                if let targetPaperID = neighbor.node.paperID {
+                    row["paper_id"] = targetPaperID.uuidString
+                    registered.insert(targetPaperID)
+                    seenPaperIDs.insert(targetPaperID)
+                }
+                if let page = neighbor.evidencePage { row["source_page"] = page }
+                if let quote = neighbor.evidenceQuote { row["evidence"] = quote }
+                rows.append(row)
+            }
+            for hit in exploration.multiHopHits {
+                if let pid = hit.paperID, seenPaperIDs.contains(pid) { continue }
+                var row: [String: Any] = [
+                    "result_id": hit.nodeID,
+                    "title": hit.label,
+                    "hops": hit.hops,
+                    "score": (hit.score * 1000).rounded() / 1000,
+                    "via": hit.viaRelations.map(\.displayTitle).joined(separator: " → "),
+                ]
+                if let pid = hit.paperID {
+                    row["paper_id"] = pid.uuidString
+                    registered.insert(pid)
+                    seenPaperIDs.insert(pid)
+                }
+                rows.append(row)
+            }
+            let payload: [String: Any] = [
+                "ok": true,
+                "data_only": true,
+                "seed_paper_ids": exploration.seedPaperIDs.map(\.uuidString),
+                "results": rows,
+                "message": rows.isEmpty
+                    ? "当前本地图谱中未找到直接或二跳关联论文。"
+                    : "已从本地学术图谱召回 \(rows.count) 条关联线索；引用正文细节前请用 read_paper 核对原文。",
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            return AgentToolOutcome(
+                content: String(decoding: data, as: UTF8.self),
+                cards: [],
+                truncated: false,
+                registeredPaperIDs: registered)
         case .searchLibrary(let query):
             onSubject(query)
             let limit = min(max(0, limits.maxResults), 20)

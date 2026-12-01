@@ -205,6 +205,7 @@ struct AgentProcessView: View {
         case "prepare_delete_paper": "准备删除论文"
         case "prepare_local_import": "准备导入本地 PDF"
         case "search_library": "检索书库"
+        case "explore_paper_graph": "探索关联脉络"
         case "search_reading_notes": "检索笔记"
         case "search_online": "在线检索论文"
         case "search_web": "检索外部学术扩展（GitHub / OpenReview）"

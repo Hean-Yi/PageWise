@@ -180,6 +180,21 @@ import Testing
     let grouped = AgentToolGroup.allCases.reduce(into: Set<String>()) { $0.formUnion($1.toolNames) }
     #expect(grouped == AgentClient.knownToolNames)
     #expect(grouped.contains("search_web"))
+    #expect(grouped.contains("explore_paper_graph"))
+    #expect(AgentToolConcurrency.readOnlyTools.contains("explore_paper_graph"))
+
+    let parsed = try? AgentToolArguments.parse(
+        name: "explore_paper_graph",
+        json: #"{"query":"FlashAttention","depth":2,"relations":["cites","conflicts_with"]}"#,
+        limits: AgentLimits())
+    if case .explorePaperGraph(let paperID, let query, let depth, let relations) = parsed {
+        #expect(paperID == nil)
+        #expect(query == "FlashAttention")
+        #expect(depth == 2)
+        #expect(relations == [.cites, .conflictsWith])
+    } else {
+        Issue.record("Expected explorePaperGraph parsed arguments")
+    }
 
     let mixedMemory = [
         AgentToolCall(id: "c1", name: "search_library", arguments: "{}"),
