@@ -16,6 +16,7 @@
 
 - **依赖由外向内**：`App / Platform UI ──▶ Application Use Cases ──▶ Domain Models & Ports ◀── Infrastructure Adapters`。领域层禁止依赖 SwiftUI、PDFKit、WebKit、数据库或具体模型供应商。
 - **状态与注入**：UI 状态用 `@Observable` 与 `@MainActor` 管理，View 不直接读写数据库或请求外部 API；网络、时钟、ID、文件与存储通过协议注入以便测试替换，避免不可替换的全局单例。
+- **最小化冗余代码（单一事实来源）**：新增功能或工具前优先复用既有领域算法、持久层封装（如 `SQLitePersistentHandle`）、强类型错误（如 `ReaderError.toolValidation`）与共享动作/菜单组件；严禁为同一职责维护并行不互通的重复策略，或拷贝粘贴重复的 JSON 序列化、权限门控、文本清洗与连接样板；每次重构或方案替换必须同步清理废弃分支与无调用方死代码。
 - **结构化并发**：CPU 密集解析（PDF/TeX/索引/向量）不阻塞主线程；跨隔离域数据严格满足 `Sendable`，禁止用 `@unchecked Sendable` 掩盖数据竞争。
 - **任务与网络韧性**：
   - 长任务必须支持取消、进度报告、明确错误与持久化恢复点；前台问答优先于后台翻译与整理。
