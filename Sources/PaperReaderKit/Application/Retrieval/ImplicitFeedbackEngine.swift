@@ -68,15 +68,39 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
         }
     }
 
+    public struct GraphRelationSignal: Codable, Sendable, Equatable {
+        public var clicked: Double = 0
+        public var dismissed: Double = 0
+        public var lastUpdatedAt: Date?
+
+        public init(clicked: Double = 0, dismissed: Double = 0, lastUpdatedAt: Date? = nil) {
+            self.clicked = clicked
+            self.dismissed = dismissed
+            self.lastUpdatedAt = lastUpdatedAt
+        }
+
+        public var total: Double { clicked + dismissed }
+
+        public func decayed(at now: Date) -> GraphRelationSignal {
+            guard let lastUpdatedAt else { return self }
+            let elapsed = max(0, now.timeIntervalSince(lastUpdatedAt))
+            guard elapsed > 0 else { return self }
+            let factor = pow(0.5, elapsed / ImplicitFeedbackProfile.halfLifeSeconds)
+            return GraphRelationSignal(clicked: clicked * factor, dismissed: dismissed * factor, lastUpdatedAt: now)
+        }
+    }
+
     public var dimensions: [String: DimensionSignal] = [:]
     public var scopedDimensions: [String: [String: DimensionSignal]] = [:]
     public var retrieval = RetrievalSignal()
     public var scopedRetrieval: [String: RetrievalSignal] = [:]
+    public var graphRelations: [String: GraphRelationSignal] = [:]
+    public var scopedGraphRelations: [String: [String: GraphRelationSignal]] = [:]
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case dimensions, scopedDimensions, retrieval, scopedRetrieval
+        case dimensions, scopedDimensions, retrieval, scopedRetrieval, graphRelations, scopedGraphRelations
     }
 
     public init(from decoder: any Decoder) throws {
@@ -87,11 +111,17 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
         retrieval = try container.decodeIfPresent(RetrievalSignal.self, forKey: .retrieval) ?? RetrievalSignal()
         scopedRetrieval =
             try container.decodeIfPresent([String: RetrievalSignal].self, forKey: .scopedRetrieval) ?? [:]
+        graphRelations =
+            try container.decodeIfPresent([String: GraphRelationSignal].self, forKey: .graphRelations) ?? [:]
+        scopedGraphRelations =
+            try container.decodeIfPresent([String: [String: GraphRelationSignal]].self, forKey: .scopedGraphRelations)
+            ?? [:]
     }
 
     public var totalSignals: Int {
         let dimSum = dimensions.values.reduce(0.0) { $0 + $1.total }
-        return Int((dimSum + retrieval.total).rounded())
+        let graphSum = graphRelations.values.reduce(0.0) { $0 + $1.total }
+        return Int((dimSum + retrieval.total + graphSum).rounded())
     }
 
     public mutating func recordDimension(
@@ -204,6 +234,52 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
         }
     }
 
+    public mutating func recordGraphRelation(
+        _ relation: KnowledgeGraphEdge.Relation, dismissed: Bool = false, shelfID: UUID? = nil, at now: Date = Date()
+    ) {
+        Self.applyGraphRelation(dismissed: dismissed, to: &graphRelations, key: relation.rawValue, at: now)
+        if let shelfID {
+            var table = scopedGraphRelations[shelfID.uuidString] ?? [:]
+            Self.applyGraphRelation(dismissed: dismissed, to: &table, key: relation.rawValue, at: now)
+            scopedGraphRelations[shelfID.uuidString] = table
+        }
+    }
+
+    private static func applyGraphRelation(
+        dismissed: Bool, to table: inout [String: GraphRelationSignal], key: String, at now: Date
+    ) {
+        var signal = (table[key] ?? GraphRelationSignal()).decayed(at: now)
+        if dismissed {
+            signal.dismissed += 1
+        } else {
+            signal.clicked += 1
+        }
+        signal.lastUpdatedAt = now
+        table[key] = signal
+    }
+
+    /// Shelf-isolated Bayesian-smoothed PPR edge weight multipliers clamped to `[0.75, 1.35]`.
+    public func graphRelationWeightMultipliers(shelfID: UUID? = nil, at now: Date = Date())
+        -> [KnowledgeGraphEdge.Relation: Double]
+    {
+        let rawTable: [String: GraphRelationSignal] =
+            if let shelfID {
+                scopedGraphRelations[shelfID.uuidString] ?? [:]
+            } else {
+                graphRelations
+            }
+        var result: [KnowledgeGraphEdge.Relation: Double] = [:]
+        for relation in KnowledgeGraphEdge.Relation.allCases {
+            guard let raw = rawTable[relation.rawValue] else { continue }
+            let decayed = raw.decayed(at: now)
+            guard decayed.total >= 2 else { continue }
+            let prior = 2.0
+            let ratio = (decayed.clicked + prior) / (decayed.total + prior * 2.0)
+            result[relation] = max(0.75, min(1.35, 0.5 + ratio))
+        }
+        return result
+    }
+
     /// Produces a compact implicit focus hint for CloseReading without mutating static system prompts.
     public func closeReadingFocusHint(shelfID: UUID? = nil, at now: Date = Date()) -> String? {
         let preferred = preferredDimensions(shelfID: shelfID, at: now)
@@ -268,6 +344,17 @@ public actor ImplicitFeedbackStore {
         var current = load()
         current.recordRetrievalClick(
             matchedLexical: matchedLexical, matchedSemantic: matchedSemantic, shelfID: shelfID, at: now)
+        cached = current
+        persist(current)
+        return current
+    }
+
+    @discardableResult
+    public func recordGraphRelation(
+        _ relation: KnowledgeGraphEdge.Relation, dismissed: Bool = false, shelfID: UUID? = nil, at now: Date = Date()
+    ) -> ImplicitFeedbackProfile {
+        var current = load()
+        current.recordGraphRelation(relation, dismissed: dismissed, shelfID: shelfID, at: now)
         cached = current
         persist(current)
         return current

@@ -113,9 +113,29 @@ public actor KnowledgeGraphStore {
         try withDatabase { db in
             let decoder = JSONDecoder()
             var fingerprint = ""
-            try LibraryRecords.statement(db, "SELECT value FROM kg_meta WHERE key='fingerprint'") { stmt in
-                if sqlite3_step(stmt) == SQLITE_ROW, let ptr = sqlite3_column_text(stmt, 0) {
-                    fingerprint = String(cString: ptr)
+            var scannedNoteHashes = Set<String>()
+            var dismissedEdgeIDs = Set<String>()
+            try LibraryRecords.statement(db, "SELECT key, value FROM kg_meta") { stmt in
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let kPtr = sqlite3_column_text(stmt, 0), let vPtr = sqlite3_column_text(stmt, 1) else {
+                        continue
+                    }
+                    let key = String(cString: kPtr)
+                    let value = String(cString: vPtr)
+                    switch key {
+                    case "fingerprint":
+                        fingerprint = value
+                    case "scanned_note_hashes":
+                        if let list = try? decoder.decode([String].self, from: Data(value.utf8)) {
+                            scannedNoteHashes = Set(list)
+                        }
+                    case "dismissed_edge_ids":
+                        if let list = try? decoder.decode([String].self, from: Data(value.utf8)) {
+                            dismissedEdgeIDs = Set(list)
+                        }
+                    default:
+                        break
+                    }
                 }
             }
             var nodes: [KnowledgeGraphNode] = []
@@ -145,7 +165,9 @@ public actor KnowledgeGraphStore {
             return KnowledgeGraphSnapshot(
                 nodes: nodes.sorted { $0.id < $1.id },
                 edges: edges.sorted { $0.id < $1.id },
-                fingerprint: fingerprint)
+                fingerprint: fingerprint,
+                scannedNoteHashes: scannedNoteHashes,
+                dismissedEdgeIDs: dismissedEdgeIDs)
         }
     }
 
@@ -158,48 +180,112 @@ public actor KnowledgeGraphStore {
         now: Date = Date()
     ) throws -> KnowledgeGraphSnapshot {
         let existing = (try? loadSnapshot()) ?? KnowledgeGraphSnapshot()
+        let dismissed = existing.dismissedEdgeIDs
         let preservedSemantic = KnowledgeGraphEngine.invalidateStaleSemanticEdges(
             in: KnowledgeGraphSnapshot(
                 nodes: existing.nodes.filter { $0.kind == .entity },
                 edges: existing.edges.filter { edge in
                     edge.layer == .semantic
+                        && !dismissed.contains(edge.id)
                         && edge.evidencePaperID.map(validPaperIDs.contains) ?? false
-                }),
+                },
+                dismissedEdgeIDs: dismissed),
             validNoteHashes: validNoteHashes,
             at: now)
 
+        // Prune invalidated semantic edges on structural sync so stale claims do not accumulate
+        // unboundedly across rebuilds.
+        let liveSemanticEdges = preservedSemantic.activeEdges
         let activeSemanticNodeIDs = Set(
-            preservedSemantic.activeEdges.flatMap { [$0.sourceID, $0.targetID] })
+            liveSemanticEdges.flatMap { [$0.sourceID, $0.targetID] })
         let liveEntityNodes = preservedSemantic.nodes.filter { activeSemanticNodeIDs.contains($0.id) }
+        let liveNoteHashValues = Set(validNoteHashes.values)
+        let retainedScanned = existing.scannedNoteHashes.intersection(liveNoteHashValues)
 
         let merged = KnowledgeGraphSnapshot(
             nodes: (structural.nodes + liveEntityNodes).sorted { $0.id < $1.id },
-            edges: (structural.edges + preservedSemantic.edges).sorted { $0.id < $1.id },
-            fingerprint: structural.fingerprint)
+            edges: (structural.edges + liveSemanticEdges).sorted { $0.id < $1.id },
+            fingerprint: structural.fingerprint,
+            scannedNoteHashes: retainedScanned,
+            dismissedEdgeIDs: dismissed)
         try persistFullSnapshot(merged)
         return merged
     }
 
-    /// Merges newly extracted semantic entity nodes and edges into the store atomically.
+    /// Merges newly extracted semantic entity nodes and edges into the store atomically,
+    /// respecting user-dismissed edge tombstones and recording scanned note revision hashes.
     public func mergeSemantic(
         nodes newNodes: [KnowledgeGraphNode],
         edges newEdges: [KnowledgeGraphEdge],
         validNoteHashes: [UUID: String],
+        scannedHashes: Set<String> = [],
         at now: Date = Date()
     ) throws -> KnowledgeGraphSnapshot {
         var current = try loadSnapshot()
         current = KnowledgeGraphEngine.invalidateStaleSemanticEdges(
             in: current, validNoteHashes: validNoteHashes, at: now)
+        let dismissed = current.dismissedEdgeIDs
         var nodeMap = Dictionary(uniqueKeysWithValues: current.nodes.map { ($0.id, $0) })
         for node in newNodes { nodeMap[node.id] = node }
-        var edgeMap = Dictionary(uniqueKeysWithValues: current.edges.map { ($0.id, $0) })
-        for edge in newEdges { edgeMap[edge.id] = edge }
+        var edgeMap = Dictionary(
+            uniqueKeysWithValues: current.activeEdges.map { ($0.id, $0) })
+        for edge in newEdges where !dismissed.contains(edge.id) {
+            edgeMap[edge.id] = edge
+        }
+        let activeNodeIDs = Set(edgeMap.values.flatMap { [$0.sourceID, $0.targetID] })
+        let prunedNodes = nodeMap.values.filter { $0.kind != .entity || activeNodeIDs.contains($0.id) }
+        let liveNoteHashValues = Set(validNoteHashes.values)
+        let retainedScanned = current.scannedNoteHashes.union(scannedHashes).intersection(liveNoteHashValues)
         let merged = KnowledgeGraphSnapshot(
-            nodes: nodeMap.values.sorted { $0.id < $1.id },
+            nodes: prunedNodes.sorted { $0.id < $1.id },
             edges: edgeMap.values.sorted { $0.id < $1.id },
-            fingerprint: current.fingerprint)
+            fingerprint: current.fingerprint,
+            scannedNoteHashes: retainedScanned,
+            dismissedEdgeIDs: dismissed)
         try persistFullSnapshot(merged)
         return merged
+    }
+
+    /// Records note revision hashes that were scanned for semantic claims (including empty results)
+    /// so repeated extraction triggers never burn tokens on already-inspected notes.
+    public func recordScannedNoteHashes(
+        _ hashes: Set<String>,
+        validNoteHashes: [UUID: String]
+    ) throws -> KnowledgeGraphSnapshot {
+        guard !hashes.isEmpty else { return try loadSnapshot() }
+        let current = try loadSnapshot()
+        let liveNoteHashValues = Set(validNoteHashes.values)
+        let retainedScanned = current.scannedNoteHashes.union(hashes).intersection(liveNoteHashValues)
+        let updated = KnowledgeGraphSnapshot(
+            nodes: current.nodes,
+            edges: current.edges,
+            fingerprint: current.fingerprint,
+            scannedNoteHashes: retainedScanned,
+            dismissedEdgeIDs: current.dismissedEdgeIDs)
+        try persistFullSnapshot(updated)
+        return updated
+    }
+
+    /// Permanently dismisses a semantic edge via a tombstone ID so it is removed immediately and
+    /// cannot be resurrected by future extraction passes.
+    public func dismissSemanticEdge(id edgeID: String) throws -> KnowledgeGraphSnapshot {
+        let current = try loadSnapshot()
+        var dismissed = current.dismissedEdgeIDs
+        dismissed.insert(edgeID)
+        if dismissed.count > 500 {
+            dismissed = Set(dismissed.sorted().suffix(500))
+        }
+        let remainingEdges = current.edges.filter { $0.id != edgeID }
+        let activeNodeIDs = Set(remainingEdges.filter(\.isActive).flatMap { [$0.sourceID, $0.targetID] })
+        let remainingNodes = current.nodes.filter { $0.kind != .entity || activeNodeIDs.contains($0.id) }
+        let updated = KnowledgeGraphSnapshot(
+            nodes: remainingNodes.sorted { $0.id < $1.id },
+            edges: remainingEdges.sorted { $0.id < $1.id },
+            fingerprint: current.fingerprint,
+            scannedNoteHashes: current.scannedNoteHashes,
+            dismissedEdgeIDs: dismissed)
+        try persistFullSnapshot(updated)
+        return updated
     }
 
     public func reset() {
@@ -220,11 +306,24 @@ public actor KnowledgeGraphStore {
             try LibraryStore.transaction(db) {
                 try LibraryStore.execute(db, "DELETE FROM kg_nodes")
                 try LibraryStore.execute(db, "DELETE FROM kg_edges")
-                try LibraryRecords.statement(db, "INSERT OR REPLACE INTO kg_meta(key, value) VALUES('fingerprint', ?)")
-                {
-                    stmt in
-                    try LibraryRecords.bind(Data(snapshot.fingerprint.utf8), to: 1, in: stmt)
-                    guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                try LibraryRecords.statement(db, "INSERT OR REPLACE INTO kg_meta(key, value) VALUES(?, ?)") { stmt in
+                    let scannedJSON = String(
+                        decoding: (try? encoder.encode(snapshot.scannedNoteHashes.sorted())) ?? Data("[]".utf8),
+                        as: UTF8.self)
+                    let dismissedJSON = String(
+                        decoding: (try? encoder.encode(snapshot.dismissedEdgeIDs.sorted())) ?? Data("[]".utf8),
+                        as: UTF8.self)
+                    let metaPairs: [(String, String)] = [
+                        ("fingerprint", snapshot.fingerprint),
+                        ("scanned_note_hashes", scannedJSON),
+                        ("dismissed_edge_ids", dismissedJSON),
+                    ]
+                    for (k, v) in metaPairs {
+                        try LibraryRecords.bind(Data(k.utf8), to: 1, in: stmt)
+                        try LibraryRecords.bind(Data(v.utf8), to: 2, in: stmt)
+                        guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                        sqlite3_reset(stmt)
+                    }
                 }
                 try LibraryRecords.statement(db, "INSERT INTO kg_nodes(id, payload) VALUES(?, ?)") { stmt in
                     for node in snapshot.nodes {

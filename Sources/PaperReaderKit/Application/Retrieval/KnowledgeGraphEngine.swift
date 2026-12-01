@@ -79,9 +79,18 @@ public enum KnowledgeGraphEngine {
             if let doi = paper.bibliographic?.doi ?? BibTeXFormatter.extractDOI(from: paper.sourceURL) {
                 hasher.update(data: Data(doi.lowercased().utf8))
             }
+            if let arxiv = paper.bibliographic?.arxivID ?? BibTeXFormatter.extractArxivID(from: paper.sourceURL) {
+                hasher.update(data: Data(arxiv.lowercased().utf8))
+            }
             if let year = paper.bibliographic?.year {
                 hasher.update(data: Data(String(year).utf8))
             }
+            for author in (paper.bibliographic?.authors ?? []).map({
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }).sorted() {
+                hasher.update(data: Data(author.utf8))
+            }
+            hasher.update(data: Data("blocks:\(paper.blocks.count)".utf8))
         }
         for note in state.readingNotes.filter({ $0.deletedAt == nil }).sorted(by: {
             $0.id.uuidString < $1.id.uuidString
@@ -292,6 +301,8 @@ public enum KnowledgeGraphEngine {
         iterations: Int = 18,
         maxHops: Int = 2,
         allowedRelations: Set<KnowledgeGraphEdge.Relation>? = nil,
+        relationWeightMultipliers: [KnowledgeGraphEdge.Relation: Double] = [:],
+        preferredShelfID: UUID? = nil,
         limit: Int = 12
     ) -> [KnowledgeGraphPPRHit] {
         let nodeByID = Dictionary(uniqueKeysWithValues: snapshot.nodes.map { ($0.id, $0) })
@@ -306,12 +317,28 @@ public enum KnowledgeGraphEngine {
         var outgoingWeightSum: [String: Double] = [:]
         for edge in snapshot.activeEdges {
             if let allowedRelations, !allowedRelations.contains(edge.relation) { continue }
-            guard nodeByID[edge.sourceID] != nil, nodeByID[edge.targetID] != nil, edge.weight > 0 else { continue }
-            adjacency[edge.sourceID, default: []].append((edge.targetID, edge.weight, edge.relation))
-            outgoingWeightSum[edge.sourceID, default: 0] += edge.weight
-            let reverseWeight = edge.weight * 0.7
-            adjacency[edge.targetID, default: []].append((edge.sourceID, reverseWeight, edge.relation))
-            outgoingWeightSum[edge.targetID, default: 0] += reverseWeight
+            guard let srcNode = nodeByID[edge.sourceID], let tgtNode = nodeByID[edge.targetID], edge.weight > 0
+            else { continue }
+            let relBoost = max(0.5, min(1.5, relationWeightMultipliers[edge.relation] ?? 1.0))
+            let baseWeight = edge.weight * relBoost
+            let fwdShelfFactor: Double =
+                if let preferredShelfID, let tgtShelf = tgtNode.shelfID, tgtShelf != preferredShelfID {
+                    0.35
+                } else {
+                    1.0
+                }
+            let revShelfFactor: Double =
+                if let preferredShelfID, let srcShelf = srcNode.shelfID, srcShelf != preferredShelfID {
+                    0.35
+                } else {
+                    1.0
+                }
+            let fwdWeight = baseWeight * fwdShelfFactor
+            let revWeight = baseWeight * 0.7 * revShelfFactor
+            adjacency[edge.sourceID, default: []].append((edge.targetID, fwdWeight, edge.relation))
+            outgoingWeightSum[edge.sourceID, default: 0] += fwdWeight
+            adjacency[edge.targetID, default: []].append((edge.sourceID, revWeight, edge.relation))
+            outgoingWeightSum[edge.targetID, default: 0] += revWeight
         }
 
         // BFS to record hop distance and strongest connecting relation from seeds within `maxHops`.
@@ -468,6 +495,32 @@ public enum KnowledgeGraphEngine {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Verifies that an LLM-emitted `evidence_quote` is genuinely grounded in the source note body,
+    /// blocking hallucinated quotes from entering the semantic graph layer.
+    public static func isGroundedQuote(_ quote: String, in noteBody: String) -> Bool {
+        let normQuote = canonicalEntityKey(quote)
+        let normBody = canonicalEntityKey(noteBody)
+        guard normQuote.count >= 4, !normBody.isEmpty else { return false }
+        if normBody.contains(normQuote) { return true }
+        let quoteTokens = Retriever.tokens(quote)
+        let bodyTokens = Retriever.tokens(noteBody)
+        if !quoteTokens.isEmpty {
+            let overlap = quoteTokens.intersection(bodyTokens).count
+            if Double(overlap) / Double(quoteTokens.count) >= 0.6 { return true }
+        }
+        // Fallback for CJK phrasing with minor punctuation/wording edits: 2-char shingle overlap.
+        let qChars = Array(normQuote)
+        if qChars.count >= 6 {
+            let qBigrams = Set((0..<(qChars.count - 1)).map { String(qChars[$0...($0 + 1)]) })
+            let bChars = Array(normBody)
+            let bBigrams = Set((0..<max(0, bChars.count - 1)).map { String(bChars[$0...($0 + 1)]) })
+            if !qBigrams.isEmpty, Double(qBigrams.intersection(bBigrams).count) / Double(qBigrams.count) >= 0.55 {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Parses model-emitted semantic academic claims (tolerating Markdown JSON fences) and turns
     /// them into bi-temporal entity nodes & grounded edges tied to a specific reading note revision.
     public static func parseSemanticClaims(
@@ -484,6 +537,7 @@ public enum KnowledgeGraphEngine {
             let envelope = try? JSONDecoder().decode(Envelope.self, from: jsonData)
         else { return ([], []) }
 
+        let noteBody = ReadingNoteMemoryIndex.searchableBody(sourceNote.markdown)
         let revHash = noteRevisionHash(for: sourceNote)
         var nodesByID: [String: KnowledgeGraphNode] = [:]
         var edges: [KnowledgeGraphEdge] = []
@@ -495,10 +549,12 @@ public enum KnowledgeGraphEngine {
             let quote = String(claim.evidenceQuote.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
             let srcKey = canonicalEntityKey(srcLabel)
             let tgtKey = canonicalEntityKey(tgtLabel)
-            guard !srcKey.isEmpty, !tgtKey.isEmpty, srcKey != tgtKey, !quote.isEmpty else { continue }
+            guard !srcKey.isEmpty, !tgtKey.isEmpty, srcKey != tgtKey, !quote.isEmpty,
+                isGroundedQuote(quote, in: noteBody)
+            else { continue }
 
-            let srcNodeID = KnowledgeGraphNode.entityNodeID(srcKey)
-            let tgtNodeID = KnowledgeGraphNode.entityNodeID(tgtKey)
+            let srcNodeID = KnowledgeGraphNode.entityNodeID(srcKey, shelfID: shelfID)
+            let tgtNodeID = KnowledgeGraphNode.entityNodeID(tgtKey, shelfID: shelfID)
             nodesByID[srcNodeID] = KnowledgeGraphNode(
                 id: srcNodeID, kind: .entity, entityType: claim.sourceType, label: srcLabel,
                 paperID: nil, shelfID: shelfID, updatedAt: now)
@@ -514,15 +570,16 @@ public enum KnowledgeGraphEngine {
                     evidencePaperID: sourcePaperID, evidenceNoteID: sourceNote.id,
                     evidenceQuote: quote, validFrom: now, sourceRevisionHash: revHash))
 
-            // Paper -> Entity grounding edges so PPR can bridge papers sharing the same method/dataset
+            // Paper -> Entity grounding edges using dedicated `.mentions` so PPR can bridge papers
+            // sharing the same method/dataset without mislabeling them as `.extends`/`.evaluatesOn`.
             edges.append(
                 KnowledgeGraphEdge(
-                    sourceID: paperNode, targetID: srcNodeID, layer: .semantic, relation: .extends,
-                    weight: 1.0, evidencePaperID: sourcePaperID, evidenceNoteID: sourceNote.id,
+                    sourceID: paperNode, targetID: srcNodeID, layer: .semantic, relation: .mentions,
+                    weight: 0.95, evidencePaperID: sourcePaperID, evidenceNoteID: sourceNote.id,
                     evidenceQuote: quote, validFrom: now, sourceRevisionHash: revHash))
             edges.append(
                 KnowledgeGraphEdge(
-                    sourceID: paperNode, targetID: tgtNodeID, layer: .semantic, relation: .evaluatesOn,
+                    sourceID: paperNode, targetID: tgtNodeID, layer: .semantic, relation: .mentions,
                     weight: 0.9, evidencePaperID: sourcePaperID, evidenceNoteID: sourceNote.id,
                     evidenceQuote: quote, validFrom: now, sourceRevisionHash: revHash))
         }

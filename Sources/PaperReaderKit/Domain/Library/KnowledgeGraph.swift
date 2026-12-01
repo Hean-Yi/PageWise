@@ -40,7 +40,12 @@ public struct KnowledgeGraphNode: Codable, Sendable, Equatable, Hashable, Identi
 
     public static func paperNodeID(_ paperID: UUID) -> String { "paper:" + paperID.uuidString }
     public static func noteNodeID(_ noteID: UUID) -> String { "note:" + noteID.uuidString }
-    public static func entityNodeID(_ canonicalKey: String) -> String { "entity:" + canonicalKey }
+    public static func entityNodeID(_ canonicalKey: String, shelfID: UUID? = nil) -> String {
+        if let shelfID {
+            return "entity:\(shelfID.uuidString):\(canonicalKey)"
+        }
+        return "entity:global:\(canonicalKey)"
+    }
 }
 
 /// A directed, weighted, bi-temporal edge in the local scholarly knowledge graph.
@@ -63,6 +68,7 @@ public struct KnowledgeGraphEdge: Codable, Sendable, Equatable, Hashable, Identi
         case evaluatesOn = "evaluates_on"
         case extends
         case reproduces
+        case mentions
 
         public var displayTitle: String {
             switch self {
@@ -76,6 +82,7 @@ public struct KnowledgeGraphEdge: Codable, Sendable, Equatable, Hashable, Identi
             case .evaluatesOn: "评测于"
             case .extends: "扩展"
             case .reproduces: "复现"
+            case .mentions: "提及实体"
             }
         }
 
@@ -83,7 +90,7 @@ public struct KnowledgeGraphEdge: Codable, Sendable, Equatable, Hashable, Identi
             switch self {
             case .improvesOver, .conflictsWith, .evaluatesOn, .extends, .reproduces:
                 true
-            case .cites, .bibliographicCoupling, .noteLinks, .comparedWith, .sharedAuthor:
+            case .cites, .bibliographicCoupling, .noteLinks, .comparedWith, .sharedAuthor, .mentions:
                 false
             }
         }
@@ -133,15 +140,35 @@ public struct KnowledgeGraphSnapshot: Codable, Sendable, Equatable {
     public var nodes: [KnowledgeGraphNode]
     public var edges: [KnowledgeGraphEdge]
     public var fingerprint: String
+    public var scannedNoteHashes: Set<String>
+    public var dismissedEdgeIDs: Set<String>
 
-    public init(nodes: [KnowledgeGraphNode] = [], edges: [KnowledgeGraphEdge] = [], fingerprint: String = "") {
+    public init(
+        nodes: [KnowledgeGraphNode] = [], edges: [KnowledgeGraphEdge] = [], fingerprint: String = "",
+        scannedNoteHashes: Set<String> = [], dismissedEdgeIDs: Set<String> = []
+    ) {
         self.nodes = nodes
         self.edges = edges
         self.fingerprint = fingerprint
+        self.scannedNoteHashes = scannedNoteHashes
+        self.dismissedEdgeIDs = dismissedEdgeIDs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case nodes, edges, fingerprint, scannedNoteHashes, dismissedEdgeIDs
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        nodes = try container.decodeIfPresent([KnowledgeGraphNode].self, forKey: .nodes) ?? []
+        edges = try container.decodeIfPresent([KnowledgeGraphEdge].self, forKey: .edges) ?? []
+        fingerprint = try container.decodeIfPresent(String.self, forKey: .fingerprint) ?? ""
+        scannedNoteHashes = try container.decodeIfPresent(Set<String>.self, forKey: .scannedNoteHashes) ?? []
+        dismissedEdgeIDs = try container.decodeIfPresent(Set<String>.self, forKey: .dismissedEdgeIDs) ?? []
     }
 
     public var activeEdges: [KnowledgeGraphEdge] {
-        edges.filter(\.isActive)
+        edges.filter { $0.isActive && !dismissedEdgeIDs.contains($0.id) }
     }
 }
 

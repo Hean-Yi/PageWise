@@ -250,6 +250,8 @@ struct ShelfPaperPreview: View {
                 ForEach(graphNeighbors) { item in
                     Button {
                         if let targetID = item.node.paperID {
+                            let shelf = model.state.paperShelfIDs[paper.id.uuidString]
+                            model.recordImplicitGraphRelation(item.relation, dismissed: false, shelfID: shelf)
                             dismiss()
                             model.select(targetID)
                         }

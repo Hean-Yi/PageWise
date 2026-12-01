@@ -245,8 +245,19 @@ struct MemoryView: View {
                             Button("重置") { model.resetImplicitFeedback() }
                                 .buttonStyle(.borderless).font(.caption).foregroundStyle(ReaderTheme.muted)
                         }
-                        .help("仅根据本机编辑、打开或删除精读批注的行为微调精读侧重，不消耗额外模型额度")
+                        .help("仅根据本机编辑、打开、跳转或删除行为微调精读、检索与关联脉络侧重，不消耗额外模型额度")
                     }
+                    Divider()
+                    HStack {
+                        Text("本地知识图谱 · \(model.knowledgeGraphSnapshot.activeEdges.count) 条有效关联")
+                            .font(.caption).foregroundStyle(ReaderTheme.muted)
+                        Spacer(minLength: 6)
+                        Button("重建") {
+                            Task { await model.resetKnowledgeGraph() }
+                        }
+                        .buttonStyle(.borderless).font(.caption).foregroundStyle(ReaderTheme.muted)
+                    }
+                    .help("清空派生知识图谱（含语义提炼缓存与忽略记录）并从主书库重新构建确定性关联")
                 }
                 .padding(14)
             }

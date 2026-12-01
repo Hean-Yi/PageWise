@@ -317,6 +317,19 @@ public final class ReaderModel {
         }
     }
 
+    public func recordImplicitGraphRelation(
+        _ relation: KnowledgeGraphEdge.Relation, dismissed: Bool = false, shelfID: UUID? = nil
+    ) {
+        let resolvedShelf = shelfID ?? activeShelfID
+        let now = Date()
+        implicitFeedbackProfile.recordGraphRelation(
+            relation, dismissed: dismissed, shelfID: resolvedShelf, at: now)
+        let store = implicitFeedback
+        Task(priority: .utility) {
+            await store.recordGraphRelation(relation, dismissed: dismissed, shelfID: resolvedShelf, at: now)
+        }
+    }
+
     public func recordProceduralSignal(
         _ kind: AgentProceduralProfile.SignalKind, shelfID: UUID? = nil, target: String,
         errorKind: AgentToolErrorKind? = nil, turnID: UUID = UUID()

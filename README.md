@@ -65,7 +65,7 @@ bash scripts/package-mac.sh   # 打包通用 Release DMG 与 SHA-256（输出至
 | --- | --- | --- |
 | [阅读指南](docs/reader-guide.md) | 读者 / 使用者 | 导入、双语重排、页边笔记、AI 精读、书库助理与 Obsidian 导出指南 |
 | [产品需求](docs/requirements.md) | 产品 / 开发者 | 按功能域整理的已确认需求、交互细节与产品不变量 |
-| [研究记忆设计](docs/agent-memory.md) | 开发者 / 深度用户 | 长期记忆、空闲整理、静默笔记修订、24 个 Agent 工具与本地语义检索实测 |
+| [研究记忆设计](docs/agent-memory.md) | 开发者 / 深度用户 | 长期记忆、空闲整理、静默笔记修订、27 个 Agent 工具与本地语义检索实测 |
 | [工程结构](docs/architecture.md) | 开发者 | 模块分层、目录归属、数据库迁移与平台桥接说明 |
 | [工程规范](docs/engineering.md) | 开发者 | Swift 6 并发、测试门槛、文档同步与 Git 提交流程 |
 | [技术现状](docs/technology.md) | 开发者 | 实际使用的框架、本地检索底座与尚未接入的能力边界 |

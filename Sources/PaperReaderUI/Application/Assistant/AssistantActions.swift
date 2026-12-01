@@ -266,7 +266,7 @@ extension ReaderModel {
             }
             var paperToolAdditions: Set<String> = []
             if useMemory { paperToolAdditions.insert("search_reading_notes") }
-            if useMemory && hasOtherPapers { paperToolAdditions.insert("search_library") }
+            if useMemory && hasOtherPapers { paperToolAdditions.formUnion(["search_library", "explore_paper_graph"]) }
             if !declarations.isEmpty { paperToolAdditions.insert("remember_preference") }
             if canProposeMemory { paperToolAdditions.insert("propose_memory") }
             if canMutateMemory { paperToolAdditions.formUnion(["revise_memory", "forget_memory"]) }
@@ -684,6 +684,7 @@ extension ReaderModel {
         case readPaper(target: Paper, page: Int, passages: [PaperPagePassage])
         case searchReadingNotes([NoteHit])
         case searchLibrary([LibraryHit])
+        case explorePaperGraph(KnowledgeGraphExplorationResult, shelfID: UUID?)
         case rememberPreference
         case proposeMemory(MemoryStatementProposal)
         case mutateMemory(MemoryRecordMutation)
@@ -734,6 +735,25 @@ extension ReaderModel {
                     return .init(evidence: item)
                 }
                 return .searchLibrary(resolved)
+            case .explorePaperGraph(let requestedPaperID, let query, let depth, let relations):
+                guard useMemory else { throw ReaderError.message("本轮已跳过个人记忆。") }
+                let allowedIDs = Set(([paper] + comparePapers).map(\.id))
+                let effectivePaperID: UUID?
+                if let requestedPaperID {
+                    guard allowedIDs.contains(requestedPaperID) else {
+                        throw ReaderError.toolValidation(
+                            .unregisteredID, "论文助读仅支持以当前论文或本轮 @ 选定对比论文作为图谱起点。")
+                    }
+                    effectivePaperID = requestedPaperID
+                } else {
+                    effectivePaperID = paper.id
+                }
+                let paperShelfID = state.paperShelfIDs[paper.id.uuidString]
+                let exploration = await exploreKnowledgeGraph(
+                    paperID: effectivePaperID, query: query, depth: depth, relations: relations,
+                    shelfID: paperShelfID, limit: 8)
+                try Task.checkCancellation()
+                return .explorePaperGraph(exploration, shelfID: paperShelfID)
             case .rememberPreference(let quote):
                 guard let declared = declarations.first(where: { ReaderPreference.sameStatement($0, quote) }) else {
                     throw ReaderError.message("请仅引用读者本轮明确表达的长期偏好。")
@@ -851,6 +871,80 @@ extension ReaderModel {
                 added.append(row)
             }
             return try Self.encodeBoundedToolResults(added, maxBytes: limits.maxToolResultBytes, evidence: &evidence)
+        case .explorePaperGraph(let exploration, let paperShelfID):
+            let noteByID = Dictionary(
+                uniqueKeysWithValues: state.readingNotes
+                    .filter { $0.deletedAt == nil }
+                    .map { ($0.id, $0) })
+            var rows: [[String: Any]] = []
+            var seenPaperIDs = Set<UUID>()
+            for neighbor in exploration.directNeighbors {
+                var row: [String: Any] = [
+                    "result_id": neighbor.id,
+                    "node_kind": neighbor.node.kind.rawValue,
+                    "title": neighbor.node.label,
+                    "relation": neighbor.relation.rawValue,
+                    "relation_label": neighbor.relation.displayTitle,
+                    "direction": neighbor.direction.rawValue,
+                    "hops": 1,
+                ]
+                if let targetPaperID = neighbor.node.paperID {
+                    row["paper_id"] = targetPaperID.uuidString
+                    seenPaperIDs.insert(targetPaperID)
+                    if let paperShelfID,
+                        let targetShelf = state.paperShelfIDs[targetPaperID.uuidString],
+                        targetShelf != paperShelfID
+                    {
+                        row["cross_shelf"] = true
+                    }
+                }
+                if let noteID = neighbor.evidenceNoteID, let note = noteByID[noteID] {
+                    sources.include(note)
+                }
+                if let page = neighbor.evidencePage { row["source_page"] = page }
+                if let quote = neighbor.evidenceQuote { row["evidence"] = quote }
+                rows.append(row)
+            }
+            for hit in exploration.multiHopHits {
+                if let pid = hit.paperID, seenPaperIDs.contains(pid) { continue }
+                var row: [String: Any] = [
+                    "result_id": hit.nodeID,
+                    "title": hit.label,
+                    "hops": hit.hops,
+                    "score": (hit.score * 1000).rounded() / 1000,
+                    "via": hit.viaRelations.map(\.displayTitle).joined(separator: " → "),
+                ]
+                if let pid = hit.paperID {
+                    row["paper_id"] = pid.uuidString
+                    seenPaperIDs.insert(pid)
+                    if let paperShelfID,
+                        let targetShelf = state.paperShelfIDs[pid.uuidString],
+                        targetShelf != paperShelfID
+                    {
+                        row["cross_shelf"] = true
+                    }
+                }
+                rows.append(row)
+            }
+            var truncated = false
+            func buildPayload(_ currentRows: [[String: Any]]) -> [String: Any] {
+                [
+                    "ok": true,
+                    "data_only": true,
+                    "results": currentRows,
+                    "truncated": truncated,
+                    "message": currentRows.isEmpty
+                        ? "当前本地图谱中未找到直接或二跳关联论文。"
+                        : "已从本地学术图谱召回 \(currentRows.count) 条关联线索；他篇正文细节非当前论文主证据。",
+                ]
+            }
+            var data = try JSONSerialization.data(withJSONObject: buildPayload(rows), options: [.sortedKeys])
+            while data.count > limits.maxToolResultBytes, !rows.isEmpty {
+                rows.removeLast()
+                truncated = true
+                data = try JSONSerialization.data(withJSONObject: buildPayload(rows), options: [.sortedKeys])
+            }
+            return String(decoding: data, as: UTF8.self)
         case .rememberPreference:
             return #"{"ok":true,"status":"pending_turn"}"#
         case .proposeMemory(let proposal):

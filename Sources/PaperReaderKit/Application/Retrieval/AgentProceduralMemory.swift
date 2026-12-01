@@ -20,6 +20,7 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         case noteRevisionRolledBack
         case toolValidationError
         case assistantRetried
+        case semanticGraphDismissed
     }
 
     public struct Lesson: Codable, Sendable, Equatable, Identifiable {
@@ -89,7 +90,7 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
     public static let minDistinctTurns = 2
     public static let maxAuditIDsPerLesson = 8
 
-    public static let allowedInternalTargets: Set<String> = ["note_review", "answer_focus"]
+    public static let allowedInternalTargets: Set<String> = ["note_review", "answer_focus", "semantic_graph"]
 
     /// Validates that a target belongs to the static allowlist (known `AgentClient` tools or fixed
     /// internal identifiers), blocking prompt injection or unknown tool strings from L1/L3.
@@ -101,6 +102,8 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
             return target == "note_review"
         case .assistantRetried:
             return target == "answer_focus" || AgentClient.knownToolNames.contains(target)
+        case .semanticGraphDismissed:
+            return target == "semantic_graph"
         }
     }
 
@@ -283,6 +286,8 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
                 }
             case .assistantRetried:
                 return "回答优先聚焦直接原文证据，先给结论再列可定位出处"
+            case .semanticGraphDismissed:
+                return nil
             }
         }
         var unique: [String] = []
@@ -303,6 +308,17 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         }
         guard hasRollbackLesson else { return nil }
         return "（隐式审阅提示：读者此前撤回过该主题的静默笔记修订，本批请格外保守，仅在存在明确新证据或直接冲突时做极小幅补充，不确定时返回空修订。）"
+    }
+
+    /// Dedicated runtime guidance for `extractSemanticGraphClaims` when prior semantic graph edges
+    /// were dismissed by the reader in this scope or globally.
+    public func semanticGraphHint(shelfID: UUID? = nil, at now: Date = Date()) -> String? {
+        let scope = shelfID.map { "shelf:" + $0.uuidString }
+        let hasDismissalLesson = promotedLessons(scopeKey: scope, at: now).contains {
+            $0.kind == .semanticGraphDismissed && $0.target == "semantic_graph"
+        }
+        guard hasDismissalLesson else { return nil }
+        return "（隐式抽取提示：读者此前驳回过该主题下过于宽泛或不准确的语义关联；本次请格外严格，仅在笔记中明确出现原句对比或冲突论断时才输出 claims，宁缺毋滥。）"
     }
 }
 

@@ -18,7 +18,7 @@ struct ShelfKnowledgeGraphView: View {
             case .all: nil
             case .citations: [.cites, .bibliographicCoupling, .sharedAuthor]
             case .notes: [.noteLinks, .comparedWith]
-            case .semantic: [.improvesOver, .conflictsWith, .evaluatesOn, .extends, .reproduces]
+            case .semantic: [.improvesOver, .conflictsWith, .evaluatesOn, .extends, .reproduces, .mentions]
             }
         }
     }
@@ -67,6 +67,28 @@ struct ShelfKnowledgeGraphView: View {
 
     private var connectedPaperIDs: Set<UUID> {
         Set(selectedNeighbors.compactMap(\.node.paperID))
+    }
+
+    private var neighborCountByPaperID: [UUID: Int] {
+        let allowed = filter.relations
+        let scopedSet = paperIDSet
+        var dedupedByPaper: [UUID: Set<String>] = [:]
+        for edge in snapshot.activeEdges {
+            if let allowed, !allowed.contains(edge.relation) { continue }
+            if edge.sourceID.hasPrefix("paper:"),
+                let srcUUID = UUID(uuidString: String(edge.sourceID.dropFirst(6))),
+                scopedSet.contains(srcUUID)
+            {
+                dedupedByPaper[srcUUID, default: []].insert("\(edge.targetID)|\(edge.relation.rawValue)|out")
+            }
+            if edge.targetID.hasPrefix("paper:"),
+                let tgtUUID = UUID(uuidString: String(edge.targetID.dropFirst(6))),
+                scopedSet.contains(tgtUUID)
+            {
+                dedupedByPaper[tgtUUID, default: []].insert("\(edge.sourceID)|\(edge.relation.rawValue)|in")
+            }
+        }
+        return dedupedByPaper.mapValues(\.count)
     }
 
     private var scopedActiveEdgeCount: Int {
@@ -163,7 +185,8 @@ struct ShelfKnowledgeGraphView: View {
     }
 
     private var timelineCanvas: some View {
-        ScrollView {
+        let counts = neighborCountByPaperID
+        return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if scopedActiveEdgeCount == 0 {
                     HStack(spacing: 10) {
@@ -192,7 +215,7 @@ struct ShelfKnowledgeGraphView: View {
                             alignment: .leading, spacing: 12
                         ) {
                             ForEach(bucket.papers) { paper in
-                                paperNodeCard(paper)
+                                paperNodeCard(paper, neighborCount: counts[paper.id] ?? 0)
                             }
                         }
                     }
@@ -202,12 +225,9 @@ struct ShelfKnowledgeGraphView: View {
         }
     }
 
-    private func paperNodeCard(_ paper: Paper) -> some View {
+    private func paperNodeCard(_ paper: Paper, neighborCount: Int) -> some View {
         let isSelected = selectedPaperID == paper.id
         let isNeighbor = connectedPaperIDs.contains(paper.id)
-        let neighborCount = KnowledgeGraphEngine.neighbors(
-            of: paper.id, in: snapshot, allowedRelations: filter.relations, limit: 30
-        ).count
         return Button {
             selectedPaperID = paper.id
         } label: {
@@ -302,8 +322,21 @@ struct ShelfKnowledgeGraphView: View {
                 Text(neighbor.direction == .outgoing ? "指向" : "来自")
                     .font(.caption2).foregroundStyle(ReaderTheme.muted)
                 Spacer()
+                if neighbor.relation.isSemantic || neighbor.relation == .mentions {
+                    Button("忽略") {
+                        let shelf = selectedPaperID.flatMap { model.state.paperShelfIDs[$0.uuidString] }
+                        Task {
+                            snapshot = await model.dismissSemanticGraphEdge(
+                                id: neighbor.id, relation: neighbor.relation, shelfID: shelf)
+                        }
+                    }
+                    .buttonStyle(.borderless).font(.caption2).foregroundStyle(ReaderTheme.muted)
+                    .help("隐藏此条不准确的语义关联，后续提炼不再重复生成")
+                }
                 if let targetPaperID = neighbor.node.paperID {
                     Button("跳转") {
+                        let shelf = selectedPaperID.flatMap { model.state.paperShelfIDs[$0.uuidString] }
+                        model.recordImplicitGraphRelation(neighbor.relation, dismissed: false, shelfID: shelf)
                         if paperIDSet.contains(targetPaperID) {
                             selectedPaperID = targetPaperID
                         } else {
