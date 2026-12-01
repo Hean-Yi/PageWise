@@ -109,6 +109,7 @@ final class MemorySleepSession {
                 if withModel {
                     await reader.applySleepSupersedence(next)
                 }
+                _ = await reader.refreshKnowledgeGraph()
                 nextCheck = Date().addingTimeInterval(withModel && next.hasPendingReview ? 180 : 6 * 3600)
                 if !automatic { message = "已整理，本轮可见 \(next.connections.count) 组关联" }
             } catch {

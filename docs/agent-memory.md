@@ -50,13 +50,13 @@ PageWise 的研究记忆旨在清晰区分三件事：**「我收集了什么」
 
 ---
 
-## 3. Agent 工具目录（共 26 个）
+## 3. Agent 工具目录（共 27 个）
 
 书库助理与论文助读共用 `PaperReaderKit` 中的 `AgentLoopRunner` 与 `AgentContextCompactor`（默认上限 16 轮 / 48 次调用，同轮只读工具并发执行、写操作串行，首轮即注入预算并在尾部与跨轮历史中保持 Prompt 前缀逐字节稳定以命中服务端缓存；内置精确重复、交替乒乓及连续三轮零新增资料熔断）。每轮仅开放当前可用子集：
 
 | 分类 | 工具名 | 作用与权限约束 |
 | --- | --- | --- |
-| **研究与资料检索** | `research_overview`、`search_reading_notes`、`search_library`、`read_paper` | 按全局/书架/论文范围查询；`research_overview` 默认仅作内部锚点，读者主动要求时才展示来源 |
+| **研究与资料检索** | `research_overview`、`search_reading_notes`、`search_library`、`explore_paper_graph`、`read_paper` | 按全局/书架/论文范围查询；`explore_paper_graph` 基于本地 SQLite 学术图谱执行 1–2 跳 Personalized PageRank 召回引用/文献耦合/笔记关联/语义论断线索（正文细节仍须 `read_paper` 核验）；`research_overview` 默认仅作内部锚点，读者主动要求时才展示来源 |
 | **发现、扩展与呈现** | `search_online`、`search_web`、`recommend_related`、`present_results`、`prepare_import`、`open_paper` | 区分检索失败与零命中；推荐与在线结果自动与本地库去重并优先展示未入库论文；`prepare_import` 支持多篇候选与对话直驱批量导入（受明确意图门控）；`search_web` 仅覆盖免 Key 的 GitHub/OpenReview 且默认隐藏，仅在明确询问代码/复现/审稿/联网进展时解锁，结果标为 `external_web` 不入原文证据与记忆 |
 | **精读与笔记** | `close_read_paper`、`create_reading_note`、`ask_user` | 按本轮委托触发，引文必须通过本地定位校验；`create_reading_note` 支持多篇对比落笔记（主论文为宿主，参数上限 16 KiB，被对比论文自动附加可点击 `pagewise://open` 深链） |
 | **偏好与记忆维护** | `remember_preference`、`propose_memory`、`revise_memory`、`forget_memory`、`propose_research_question` | 受来源、删除墓碑、唯一目标与 `expected_revision` 校验保护；所有静默写入记录本地审计哈希 |

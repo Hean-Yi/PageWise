@@ -88,6 +88,7 @@ DesignSystem ──▶ SwiftUI
 - **扫描页 OCR 与书目**：`PDFScannedPageOCR` 仅在页面无文字层时按需调用设备端 Vision；`BibliographicMetadata` / `BibliographyCodec` / `BibTeXFormatter` 负责 v16 书目、BibTeX/CSL-JSON 与引用格式化，不改变 PDF 字节或已发布页面。
 - **设备端检索**：`DeviceSemanticEncoder` 优先加载随包内置的 4-bit Core ML 模型；`SemanticPassageIndex` 与紧凑行主序矩阵 `SemanticVectorMatrix`（`vDSP_mmul` 整批打分）负责派生向量与冷启动覆盖度门控，7 类派生向量通过命名空间收敛至单一 `DerivedIndexes/vectors.sqlite`（WAL 模式、持久长连接配合 `stat()` inode/设备号校验、64 条批量落盘、rowid 行表 + 16 KiB 页与大命名空间线性表扫描，自动原地迁移旧 `vectors_ns`）；`LibraryFTSIndex` 提供 SQLite `FTS5` BM25 论文检索；`Retriever` 融合词项与语义候选（单篇上限提升至 2,000 段）。
 - **研究记忆与定期整理**：主库事务内写入 `research_events` 并推进 `research_generation`，`ResearchBriefIndex` 按水位增量更新简报；`MemoryItem` 支持双时态窗口、显著性衰减与 `revisionFingerprint` 乐观校验；`MemorySleepSession` 与 `NoteReviewSession` 分别负责空闲记忆整理与定期静默笔记修订。
+- **跨论文知识网络**：`KnowledgeGraph` / `KnowledgeGraphEngine` / `KnowledgeGraphStore`（`DerivedIndexes/knowledge_graph.sqlite`，可随时删库重建）维护双层本地学术图谱——确定性骨架层（零 Token 提取参考文献 `cites` / `bib_coupled`、笔记深链 `note_links` / `compared_with` 与 `shared_author`）与双时态语义论断层（按需由 `fastModel` 从阅读笔记增量抽取 `improves_over` / `conflicts_with` / `evaluates_on` / `extends` / `reproduces`，笔记修改或删除即按 `sourceRevisionHash` 自动失效）；查询侧运行纯 Swift 稀疏矩阵 Personalized PageRank（1–2 跳多跳扩散），通过只读工具 `explore_paper_graph`、`ShelfPaperPreview` 与按年份分层的 `ShelfKnowledgeGraphView` 对外呈现。
 
 ### 书库与界面性能约定
 - `QuickStartOverlay` 仅在引导命中当前步骤时通过环境条件上报 `anchorPreference`，日常使用无偏好树开销。

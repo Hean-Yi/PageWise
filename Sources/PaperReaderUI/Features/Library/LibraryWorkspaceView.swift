@@ -137,6 +137,7 @@ private struct ShelfWorkspaceContent: View {
     @State private var selectionMode = false
     @State private var selectedPaperIDs: Set<UUID> = []
     @State private var showBatchTagSheet = false
+    @State private var showKnowledgeGraph = false
     @State private var batchTagInput = ""
     @State private var batchBusy = false
 
@@ -273,6 +274,7 @@ private struct ShelfWorkspaceContent: View {
                         model: model, selectedShelfID: $selectedShelfID, dragActive: arrangement.sourceID != nil
                     ) {
                         HStack(spacing: 6) {
+                            knowledgeGraphButton
                             batchSelectButton
                             sortMenu
                         }
@@ -280,6 +282,7 @@ private struct ShelfWorkspaceContent: View {
                 } else {
                     HStack(spacing: 8) {
                         Spacer(minLength: 0)
+                        knowledgeGraphButton
                         batchSelectButton
                         sortMenu
                     }.frame(height: 44)
@@ -427,6 +430,19 @@ private struct ShelfWorkspaceContent: View {
                     .padding(.bottom, 18)
                     .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
             }
+        }
+        .sheet(isPresented: $showKnowledgeGraph) {
+            let scopeTitle: String =
+                if collection == .all, let shelfID = selectedShelfID,
+                    let shelf = model.state.shelves.first(where: { $0.id == shelfID })
+                {
+                    shelf.name
+                } else {
+                    collection.title
+                }
+            ShelfKnowledgeGraphView(
+                model: model, scopeTitle: scopeTitle, paperIDs: listing.ids,
+                onOpenPaper: { model.select($0) })
         }
         .sheet(isPresented: $showBatchTagSheet) {
             VStack(alignment: .leading, spacing: 14) {
@@ -636,6 +652,20 @@ private struct ShelfWorkspaceContent: View {
     private var shouldShowFilterBar: Bool {
         !model.state.papers.isEmpty
             && (quickFilter != .all || !selectedTags.isEmpty || !model.state.allTags().isEmpty || selectionMode)
+    }
+
+    @ViewBuilder private var knowledgeGraphButton: some View {
+        if listing.entries.count >= 2 {
+            Button {
+                showKnowledgeGraph = true
+            } label: {
+                Label("脉络", systemImage: "point.3.connected.trianglepath.dotted")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ReaderTheme.muted)
+            }
+            .buttonStyle(.plain)
+            .help("按年份查看当前范围的跨论文关联脉络")
+        }
     }
 
     private var batchSelectButton: some View {
