@@ -35,9 +35,30 @@ public final class PDFDisplayDocument {
         return parts.joined(separator: "\n")
     }
 
-    public static func load(urls: [URL], expectedPageCount: Int) throws -> PDFDisplayDocument {
+    /// One-way ownership transfer box for a freshly built PDFKit document constructed on a
+    /// background task and handed off to `@MainActor` without further background access.
+    private struct LoadedPayload: @unchecked Sendable {
+        let document: PDFDocument
+        let backingDocuments: [PDFDocument]
+        let sourcePages: [PDFPage]?
+    }
+
+    public static func load(urls: [URL], expectedPageCount: Int) async throws -> PDFDisplayDocument {
+        let payload = try await Task.detached(priority: .userInitiated) {
+            try Self.buildPayload(urls: urls, expectedPageCount: expectedPageCount)
+        }.value
+        try Task.checkCancellation()
+        return PDFDisplayDocument(
+            document: payload.document,
+            backingDocuments: payload.backingDocuments,
+            sourcePages: payload.sourcePages)
+    }
+
+    nonisolated private static func buildPayload(urls: [URL], expectedPageCount: Int) throws -> LoadedPayload {
+        try Task.checkCancellation()
         guard !urls.isEmpty else { throw ReaderError.message("没有可显示的 PDF 页面。") }
         let sources = try urls.map { url -> PDFDocument in
+            try Task.checkCancellation()
             guard let document = PDFDocument(url: url), !document.isLocked, document.pageCount > 0 else {
                 throw ReaderError.message("PDF 页面缺失或无法打开，请重新打开论文。原文件未修改。")
             }
@@ -50,10 +71,13 @@ public final class PDFDisplayDocument {
         // A single original is both the display and the selection source.
         if sources.count == 1 {
             let original = sources[0]
-            guard (0..<count).allSatisfy({ original.page(at: $0) != nil }) else {
-                throw ReaderError.message("PDF 页面未能完整加载，已停止显示。")
+            for index in 0..<count {
+                try Task.checkCancellation()
+                guard original.page(at: index) != nil else {
+                    throw ReaderError.message("PDF 页面未能完整加载，已停止显示。")
+                }
             }
-            return PDFDisplayDocument(document: original)
+            return LoadedPayload(document: original, backingDocuments: [], sourcePages: nil)
         }
 
         let data = NSMutableData()
@@ -66,6 +90,10 @@ public final class PDFDisplayDocument {
         var sourcePages: [PDFPage] = []
         for source in sources {
             for index in 0..<source.pageCount {
+                if Task.isCancelled {
+                    context.closePDF()
+                    throw CancellationError()
+                }
                 guard let page = source.page(at: index), let reference = page.pageRef else {
                     context.closePDF()
                     throw ReaderError.message("PDF 页面未能完整加载，已停止显示。")
@@ -84,10 +112,12 @@ public final class PDFDisplayDocument {
             }
         }
         context.closePDF()
+        try Task.checkCancellation()
         guard let document = PDFDocument(data: data as Data), document.pageCount == count else {
             throw ReaderError.message("PDF 页面组合失败，原始页面仍保留。")
         }
         for (index, original) in sourcePages.enumerated() {
+            try Task.checkCancellation()
             guard let page = document.page(at: index) else {
                 throw ReaderError.message("PDF 页面未能完整加载，已停止显示。")
             }
@@ -108,10 +138,10 @@ public final class PDFDisplayDocument {
                 page.addAnnotation(copy)
             }
         }
-        return PDFDisplayDocument(document: document, backingDocuments: sources, sourcePages: sourcePages)
+        return LoadedPayload(document: document, backingDocuments: sources, sourcePages: sourcePages)
     }
 
-    private static func sameBounds(_ first: CGRect, _ second: CGRect) -> Bool {
+    nonisolated private static func sameBounds(_ first: CGRect, _ second: CGRect) -> Bool {
         if first == second { return true }
         return abs(first.minX - second.minX) < 0.01 && abs(first.minY - second.minY) < 0.01
             && abs(first.width - second.width) < 0.01 && abs(first.height - second.height) < 0.01

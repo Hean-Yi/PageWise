@@ -27,6 +27,7 @@
         let original = coordinator.makeView()
         func update() { coordinator.update(original, penEnabled: false, focus: canvas.displayContext) }
         update()
+        for _ in 0..<100 where original.document == nil { try await Task.sleep(for: .milliseconds(10)) }
         #expect(!model.pdfBilingual.isOpen && original.document?.pageCount == paper.pageCount)
 
         // Deliver the extra update that SwiftUI can send to the original representable during the transition.
@@ -70,6 +71,7 @@
             return view.subviews.lazy.compactMap { pdfView(in: $0) }.first
         }
         let original = try #require(pdfView(in: host))
+        for _ in 0..<100 where original.document == nil { try await Task.sleep(for: .milliseconds(10)) }
         let document = try #require(original.document)
         let first = try #require(document.page(at: 0))
         let second = try #require(document.page(at: 1))

@@ -195,6 +195,9 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
     weak var view: PDFView?
     fileprivate var selectionAnchorChanged: ((PDFSelectionToolsAnchor?) -> Void)?
     private var selectionToolsTask: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
+    private var lastFocus = PDFDisplayContext(isVisible: true, illustration: nil)
     var displayedDocument: PDFDisplayDocument?
     var displayedURLs: [URL]?
     var keys: [String] = []
@@ -259,10 +262,14 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
         defer { isUpdating = false }
         let becameVisible = focus.isVisible && !isVisible
         isVisible = focus.isVisible
+        lastFocus = focus
         self.penEnabled = penEnabled
         view.isInMarkupMode = penEnabled
         // SwiftUI can still update this representable while it is being replaced by the loading view.
         guard model.showsPDFCanvas, let currentPaperID = model.selectedPaperID else {
+            loadTask?.cancel()
+            loadTask = nil
+            loadGeneration &+= 1
             view.document = nil
             displayedDocument = nil
             displayedURLs = nil
@@ -283,56 +290,87 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
         let urls = model.pageURLs
         if displayedURLs != urls || paperID != currentPaperID {
             let oldPage = model.visiblePage
+            let expectedKeys = model.pageKeys
             revealedIllustrationID = nil
             displayedURLs = urls
-            keys = model.pageKeys
+            keys = expectedKeys
             paperID = currentPaperID
+            loadTask?.cancel()
+            loadGeneration &+= 1
+            let generation = loadGeneration
+            view.document = nil
+            displayedDocument = nil
+            renderedHighlights = [:]
+            highlightInk = [:]
+            noteAnnotations = [:]
             #if os(iOS)
                 for canvas in canvases.values { toolPicker.removeObserver(canvas) }
                 canvases = [:]
             #endif
-            let document: PDFDocument
-            do {
-                let loaded = try PDFDisplayDocument.load(urls: urls, expectedPageCount: keys.count)
-                displayedDocument = loaded
-                document = loaded.document
-            } catch {
-                view.document = nil
-                displayedDocument = nil
-                renderedHighlights = [:]
-                highlightInk = [:]
-                let message = error.localizedDescription
-                Task { @MainActor [weak model, keys] in
-                    guard let model, model.showsPDFCanvas, model.selectedPaperID == currentPaperID,
-                        model.pageURLs == urls, model.pageKeys == keys
+            loadTask = Task { @MainActor [weak self] in
+                do {
+                    let loaded = try await PDFDisplayDocument.load(urls: urls, expectedPageCount: expectedKeys.count)
+                    guard let self, !Task.isCancelled, self.loadGeneration == generation,
+                        let view = self.view, self.model.showsPDFCanvas,
+                        self.model.selectedPaperID == currentPaperID,
+                        self.model.pageURLs == urls, self.model.pageKeys == expectedKeys
                     else { return }
-                    model.message = message
+                    self.applyLoadedDocument(
+                        loaded, to: view, paperID: currentPaperID, urls: urls, oldPage: oldPage)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard let self, self.loadGeneration == generation,
+                        self.model.showsPDFCanvas, self.model.selectedPaperID == currentPaperID,
+                        self.model.pageURLs == urls, self.model.pageKeys == expectedKeys
+                    else { return }
+                    self.model.message = error.localizedDescription
                 }
-                return
             }
-            view.document = document
-            #if os(macOS)
-                NotificationCenter.default.removeObserver(
-                    self, name: NSScrollView.didLiveScrollNotification, object: nil)
-                if let scroll = view.documentView?.enclosingScrollView {
-                    NotificationCenter.default.addObserver(
-                        self, selector: #selector(originalScrolled), name: NSScrollView.didLiveScrollNotification,
-                        object: scroll)
-                }
-            #else
-                if let scroll = view.documentView?.superview as? UIScrollView {
-                    scroll.panGestureRecognizer.removeTarget(self, action: #selector(originalScrolled))
-                    scroll.panGestureRecognizer.addTarget(self, action: #selector(originalScrolled))
-                }
-            #endif
-            renderedHighlights = [:]
-            highlightInk = [:]
-            noteAnnotations = [:]
-            #if os(macOS)
-                reloadAvailableInkKeys(for: currentPaperID)
-            #endif
-            if let page = document.page(at: min(oldPage, max(0, document.pageCount - 1))) { view.go(to: page) }
+            return
         }
+        syncAnnotationsAndNavigation(in: view, urls: urls, becameVisible: becameVisible, focus: focus)
+    }
+
+    private func applyLoadedDocument(
+        _ loaded: PDFDisplayDocument, to view: PDFView, paperID currentPaperID: UUID, urls: [URL], oldPage: Int
+    ) {
+        isUpdating = true
+        defer { isUpdating = false }
+        let document = loaded.document
+        displayedDocument = loaded
+        view.document = document
+        #if os(macOS)
+            NotificationCenter.default.removeObserver(
+                self, name: NSScrollView.didLiveScrollNotification, object: nil)
+            if let scroll = view.documentView?.enclosingScrollView {
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(originalScrolled), name: NSScrollView.didLiveScrollNotification,
+                    object: scroll)
+            }
+        #else
+            if let scroll = view.documentView?.superview as? UIScrollView {
+                scroll.panGestureRecognizer.removeTarget(self, action: #selector(originalScrolled))
+                scroll.panGestureRecognizer.addTarget(self, action: #selector(originalScrolled))
+            }
+        #endif
+        renderedHighlights = [:]
+        highlightInk = [:]
+        noteAnnotations = [:]
+        #if os(macOS)
+            reloadAvailableInkKeys(for: currentPaperID)
+        #endif
+        if model.jumpPage == nil,
+            let page = document.page(at: min(oldPage, max(0, document.pageCount - 1)))
+        {
+            view.go(to: page)
+        }
+        syncAnnotationsAndNavigation(in: view, urls: urls, becameVisible: true, focus: lastFocus)
+    }
+
+    private func syncAnnotationsAndNavigation(
+        in view: PDFView, urls: [URL], becameVisible: Bool, focus: PDFDisplayContext
+    ) {
         if let document = view.document {
             updateHighlights(in: document)
             updateNotes(in: document)
@@ -641,6 +679,9 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
 
     #if os(macOS)
         func teardown(_ view: PDFView) {
+            loadTask?.cancel()
+            loadTask = nil
+            loadGeneration &+= 1
             detachSelectionTools()
             NotificationCenter.default.removeObserver(self)
             view.document = nil

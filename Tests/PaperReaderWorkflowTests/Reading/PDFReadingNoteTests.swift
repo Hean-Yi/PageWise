@@ -125,6 +125,7 @@ import WebKit
     view.frame = CGRect(x: 0, y: 0, width: 800, height: 900)
     let focus = PDFCanvas(model: reader, penEnabled: false).displayContext
     coordinator.update(view, penEnabled: false, focus: focus)
+    for _ in 0..<100 where view.document == nil { try await Task.sleep(for: .milliseconds(10)) }
     let page = try #require(view.document?.page(at: 0))
     let rect = try #require(
         page.selection(for: NSRange(location: anchor.start, length: quote.utf16.count))?.bounds(for: page))
@@ -160,6 +161,7 @@ func pdfDiscussionNoteKeepsTheColorAndInkOfAnOverlappingManualMark(style: Annota
     let coordinator = PDFCoordinator(model: reader)
     let pdf = coordinator.makeView()
     coordinator.update(pdf, penEnabled: false, focus: canvas.displayContext)
+    for _ in 0..<100 where pdf.document == nil { try await Task.sleep(for: .milliseconds(10)) }
     let page = try #require(pdf.document?.page(at: 1))
     let oldInk = try #require(page.annotations.first)
     #expect(oldInk.type == (style == .underline ? "Underline" : "Highlight"))

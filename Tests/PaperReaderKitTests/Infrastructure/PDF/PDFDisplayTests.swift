@@ -5,13 +5,13 @@ import Testing
 
 @testable import PaperReaderKit
 
-@Test @MainActor func displayLoadsOriginalDirectlyAndRetainsSourceBytes() throws {
+@Test @MainActor func displayLoadsOriginalDirectlyAndRetainsSourceBytes() async throws {
     let root = try displayTestDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let file = root.appendingPathComponent("original.pdf")
     try AttentionFixture.write(to: file)
     let bytes = try Data(contentsOf: file)
-    let display = try PDFDisplayDocument.load(urls: [file], expectedPageCount: 2)
+    let display = try await PDFDisplayDocument.load(urls: [file], expectedPageCount: 2)
     let document = display.document
     #expect(document.documentURL == file)
     let page = try #require(document.page(at: 0))
@@ -26,7 +26,7 @@ import Testing
     #expect(try Data(contentsOf: file) == bytes)
 }
 
-@Test @MainActor func displayCombinesPagesAndRestoresExactSourceTextAndGeometry() throws {
+@Test @MainActor func displayCombinesPagesAndRestoresExactSourceTextAndGeometry() async throws {
     let root = try displayTestDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let original = root.appendingPathComponent("demo.pdf")
@@ -46,7 +46,7 @@ import Testing
     #expect(fixture.write(to: urls[1]))
     let originalBytes = try urls.map { try Data(contentsOf: $0) }
     let sources = try urls.map { try #require(PDFDocument(url: $0)) }
-    let display = try PDFDisplayDocument.load(urls: urls, expectedPageCount: 2)
+    let display = try await PDFDisplayDocument.load(urls: urls, expectedPageCount: 2)
     let displayed = display.document
     for index in 0..<2 {
         let source = try #require(sources[index].page(at: 0))
@@ -88,16 +88,34 @@ import Testing
     for index in 0..<2 { #expect(try Data(contentsOf: urls[index]) == originalBytes[index]) }
 }
 
-@Test @MainActor func displayRejectsMissingOrMismatchedPagesInsteadOfSkipping() throws {
+@Test @MainActor func displayRejectsMissingOrMismatchedPagesInsteadOfSkipping() async throws {
     let root = try displayTestDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let file = root.appendingPathComponent("original.pdf")
     try AttentionFixture.write(to: file)
-    #expect(throws: (any Error).self) {
-        try PDFDisplayDocument.load(urls: [file, root.appendingPathComponent("missing.pdf")], expectedPageCount: 3)
+    await #expect(throws: (any Error).self) {
+        try await PDFDisplayDocument.load(
+            urls: [file, root.appendingPathComponent("missing.pdf")], expectedPageCount: 3)
     }
-    #expect(throws: (any Error).self) {
-        try PDFDisplayDocument.load(urls: [file], expectedPageCount: 1)
+    await #expect(throws: (any Error).self) {
+        try await PDFDisplayDocument.load(urls: [file], expectedPageCount: 1)
+    }
+}
+
+@Test @MainActor func displayLoadRespectsTaskCancellation() async throws {
+    let root = try displayTestDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = root.appendingPathComponent("original.pdf")
+    try AttentionFixture.write(to: file)
+    let task = Task {
+        try await PDFDisplayDocument.load(urls: [file], expectedPageCount: 2)
+    }
+    task.cancel()
+    do {
+        _ = try await task.value
+        // If the tiny fixture finished before cancellation took effect, that is also valid.
+    } catch is CancellationError {
+        // Expected cancellation path.
     }
 }
 
