@@ -57,6 +57,27 @@ struct WorkspaceAssistantSidebar: View {
             .padding(.horizontal, 14)
             .frame(height: 56)
             Divider()
+            if isReading && tab == .library {
+                HStack(spacing: 8) {
+                    Button {
+                        select(.paper)
+                    } label: {
+                        Label("返回当前论文助读", systemImage: "chevron.left")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ReaderTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .help("切回当前论文对话与 AI 精读")
+                    Spacer(minLength: 4)
+                    Text("全库检索模式")
+                        .font(.caption2)
+                        .foregroundStyle(ReaderTheme.muted)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(ReaderTheme.surface)
+                Divider()
+            }
             let index = AssistantTab.allCases.firstIndex(of: tab) ?? 0
             tabContent.modifier(
                 WorkspaceArrival(

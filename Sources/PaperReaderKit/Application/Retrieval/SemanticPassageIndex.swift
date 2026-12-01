@@ -158,6 +158,13 @@ public actor SemanticPassageIndex {
 
     private func fill(_ encoder: any SemanticTextEncoder, generation version: UInt64) async throws {
         let missing = passages.filter { keys[$0].map(vectors.contains) != true }
+        var pendingDiskAdditions: [Data: [Float]] = [:]
+        let diskFlushThreshold = 64
+        defer {
+            if !pendingDiskAdditions.isEmpty {
+                try? disk?.update(adding: pendingDiskAdditions, removing: [], writer: writer)
+            }
+        }
         for start in stride(from: 0, to: missing.count, by: 4) {
             try Task.checkCancellation()
             guard version == generation else { return }
@@ -168,13 +175,16 @@ public actor SemanticPassageIndex {
             let output = try await encoder.encode(batch.map(\.text), as: .passage)
             try Task.checkCancellation()
             guard version == generation, output.count == batch.count else { return }
-            var added: [Data: [Float]] = [:]
             for (passage, raw) in zip(batch, output) {
                 guard let key = keys[passage], let unit = Self.unit(raw), vectors.insert(key, unit) else { continue }
-                added[key] = unit
+                pendingDiskAdditions[key] = unit
             }
             rowsDirty = true
-            try? disk?.update(adding: added, removing: [], writer: writer)
+            if pendingDiskAdditions.count >= diskFlushThreshold {
+                let toWrite = pendingDiskAdditions
+                pendingDiskAdditions.removeAll(keepingCapacity: true)
+                try? disk?.update(adding: toWrite, removing: [], writer: writer)
+            }
             await Task.yield()
         }
     }

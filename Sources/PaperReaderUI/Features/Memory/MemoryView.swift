@@ -16,6 +16,7 @@ struct MemoryView: View {
     @State private var searchQuery = ""
     @State private var semanticMatchIDs: Set<UUID> = []
     @State private var originFilter: OriginFilter = .all
+    @State private var recentlyDeleted: MemoryItem?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var allMemories: [MemoryItem] {
         model.state.memories.filter { $0.isActive && (onlyID == nil || $0.id == onlyID) }
@@ -39,6 +40,29 @@ struct MemoryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if let deleted = recentlyDeleted {
+                HStack(spacing: 10) {
+                    Image(systemName: "trash").foregroundStyle(ReaderTheme.muted)
+                    Text("已删除一条研究记忆")
+                        .font(.caption).foregroundStyle(ReaderTheme.ink)
+                    Spacer(minLength: 4)
+                    Button("撤销") {
+                        model.restoreDeletedMemory(deleted)
+                        recentlyDeleted = nil
+                    }
+                    .buttonStyle(.borderless).font(.caption.weight(.medium)).foregroundStyle(ReaderTheme.accent)
+                    Button {
+                        recentlyDeleted = nil
+                    } label: {
+                        ReaderIcon(.close, size: 11)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(ReaderTheme.muted)
+                    .accessibilityLabel("关闭删除提示")
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(ReaderTheme.surface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ReaderTheme.line))
+            }
             if onlyID == nil {
                 maintenanceDisclosure
                 if !allMemories.isEmpty {
@@ -232,7 +256,12 @@ struct MemoryView: View {
     }
 
     private func memoryCard(_ memory: MemoryItem) -> some View {
-        MemoryCardEditor(model: model, memory: memory, openPaper: openPaper)
+        MemoryCardEditor(
+            model: model, memory: memory, openPaper: openPaper,
+            onDelete: { deleted in
+                recentlyDeleted = deleted
+                model.deleteMemory(deleted.id)
+            })
     }
 }
 
@@ -242,15 +271,20 @@ private struct MemoryCardEditor: View {
     let model: ReaderModel
     let memory: MemoryItem
     let openPaper: (UUID) -> Void
+    let onDelete: (MemoryItem) -> Void
     @State private var draft: String
     @State private var saveTask: Task<Void, Never>?
     @State private var justSaved = false
     @FocusState private var focused: Bool
 
-    init(model: ReaderModel, memory: MemoryItem, openPaper: @escaping (UUID) -> Void) {
+    init(
+        model: ReaderModel, memory: MemoryItem, openPaper: @escaping (UUID) -> Void,
+        onDelete: @escaping (MemoryItem) -> Void
+    ) {
         self.model = model
         self.memory = memory
         self.openPaper = openPaper
+        self.onDelete = onDelete
         _draft = State(initialValue: memory.text)
     }
 
@@ -327,7 +361,7 @@ private struct MemoryCardEditor: View {
                 }
                 Button(role: .destructive) {
                     saveTask?.cancel()
-                    model.deleteMemory(memory.id)
+                    onDelete(memory)
                 } label: {
                     ReaderIcon(.delete, size: 15).readerIconTarget(macOS: 24)
                 }

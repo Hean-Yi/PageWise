@@ -127,6 +127,26 @@ private actor UnavailableEncoder: SemanticTextEncoder {
     #expect(try cache.load().isEmpty)
 }
 
+@Test func persistentVectorCacheReopensCleanlyAfterExternalFileRemoval() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("vectors.sqlite")
+    let cache = SemanticVectorCache(url: url, namespace: "papers")
+    let key1 = Data(repeating: 0x11, count: 32)
+    let key2 = Data(repeating: 0x22, count: 32)
+    _ = try cache.load(writer: "W1")
+    try cache.update(adding: [key1: [1, 0]], removing: [], writer: "W1")
+    #expect(try cache.load()[key1] != nil)
+
+    // Removing the SQLite file underneath the persistent handle must trigger inode detection and clean reopen.
+    try FileManager.default.removeItem(at: url)
+    _ = try cache.load(writer: "W2")
+    try cache.update(adding: [key2: [0, 1]], removing: [], writer: "W2")
+    let reloaded = try cache.load()
+    #expect(reloaded[key1] == nil)
+    #expect(reloaded[key2] != nil)
+}
+
 @Test func aSingleIncidentalTermDoesNotOutrankAValidatedSemanticNote() async throws {
     let index = ReadingNoteMemoryIndex(encoder: FixtureEncoder())
     let paper = UUID()

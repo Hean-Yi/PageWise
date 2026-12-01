@@ -141,3 +141,18 @@ func permanentDeletionIgnoresLateChatOrMemoryAfterReimport(delayMemory: Bool) as
     #expect(reader.state.memories.isEmpty)
     #expect(reader.assistantDraft == nil)
 }
+
+@Test func finishFileRemovalCleansNoteBindingOrphanFile() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try LibraryStore(directory: root)
+    let paperID = UUID()
+    let bindingsDir = root.appendingPathComponent("NoteBindings", isDirectory: true)
+    try FileManager.default.createDirectory(at: bindingsDir, withIntermediateDirectories: true)
+    let bindingFile = bindingsDir.appendingPathComponent(paperID.uuidString + ".json")
+    try Data("[]".utf8).write(to: bindingFile)
+    #expect(FileManager.default.fileExists(atPath: bindingFile.path))
+
+    try await store.finishFileRemoval(id: paperID, digest: "digest-orphan", keepDigest: false, retireMarker: false)
+    #expect(!FileManager.default.fileExists(atPath: bindingFile.path))
+}

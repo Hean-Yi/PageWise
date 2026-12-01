@@ -16,6 +16,7 @@ struct AgentResultCard: View {
     @State private var selectedVersion: UUID?
     @State private var choosingLocalPDFs = false
     @State private var confirmingRemoval = false
+    @State private var pendingShelfRemoval: AgentCard?
 
     private var versions: [AgentCard] {
         [group] + group.alternateVersionIDs.compactMap { agent.card($0) }
@@ -233,7 +234,7 @@ struct AgentResultCard: View {
                 case .paper:
                     requestPaperDeletion?(PaperDeletionRequest(title: card.displayTitle) { await confirmRemoval(card) })
                 case .shelf:
-                    Task { await confirmRemoval(card) }
+                    pendingShelfRemoval = card
                 }
             } label: {
                 Label {
@@ -244,6 +245,23 @@ struct AgentResultCard: View {
             }
             .readerIconButtonStyle(.bordered)
             .accessibilityLabel("\(title)：\(card.displayTitle)")
+            .confirmationDialog(
+                "移除书架“\(pendingShelfRemoval?.displayTitle ?? "")”？",
+                isPresented: Binding(
+                    get: { pendingShelfRemoval != nil },
+                    set: { if !$0 { pendingShelfRemoval = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("移除书架", role: .destructive) {
+                    if let target = pendingShelfRemoval {
+                        pendingShelfRemoval = nil
+                        Task { await confirmRemoval(target) }
+                    }
+                }
+                Button("取消", role: .cancel) { pendingShelfRemoval = nil }
+            } message: {
+                Text("仅移除书架分类，书架内的论文、批注与笔记都会保留在「全部论文」中。")
+            }
         }
     }
 

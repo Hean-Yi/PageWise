@@ -50,8 +50,14 @@ public enum NoteMerger {
 }
 
 public actor VaultService {
+    private struct CachedNote {
+        let size: Int
+        let modifiedAt: Date?
+        let evidence: Evidence
+    }
     private let bookmarkURL: URL
     private let recoveryDirectory: URL
+    private var cachedNotes: [String: CachedNote] = [:]
     public init(root: URL) {
         bookmarkURL = root.appendingPathComponent("vault.bookmark")
         recoveryDirectory = root.appendingPathComponent("NoteBindings")
@@ -151,20 +157,32 @@ public actor VaultService {
         defer { if access { folder.stopAccessingSecurityScopedResource() } }
         guard
             let enumerator = FileManager.default.enumerator(
-                at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles])
+                at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles])
         else { return [] }
         var result: [Evidence] = []
+        var nextCache: [String: CachedNote] = [:]
         for case let file as URL in enumerator {
             guard result.count < 200 else { break }
             guard file.pathExtension.lowercased() == "md",
-                let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 256_000,
-                let content = try? String(contentsOf: file, encoding: .utf8)
+                let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                let size = values.fileSize, size < 256_000
             else { continue }
-            result.append(
-                Evidence(
-                    id: "", title: file.deletingPathExtension().lastPathComponent,
-                    text: String(content.prefix(8000)), notePath: file.path))
+            let path = file.path
+            let modifiedAt = values.contentModificationDate
+            if let hit = cachedNotes[path], hit.size == size, hit.modifiedAt == modifiedAt {
+                nextCache[path] = hit
+                result.append(hit.evidence)
+                continue
+            }
+            guard let content = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            let evidence = Evidence(
+                id: "", title: file.deletingPathExtension().lastPathComponent,
+                text: String(content.prefix(8000)), notePath: path)
+            nextCache[path] = CachedNote(size: size, modifiedAt: modifiedAt, evidence: evidence)
+            result.append(evidence)
         }
+        cachedNotes = nextCache
         return result
     }
 

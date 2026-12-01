@@ -231,6 +231,17 @@ extension ReaderModel {
         }
     }
 
+    public func restoreDeletedMemory(_ previous: MemoryItem) {
+        if let index = state.memories.firstIndex(where: { $0.id == previous.id }) {
+            state.memories[index] = previous
+        } else {
+            state.memories.append(previous)
+        }
+        Task {
+            _ = await save()
+        }
+    }
+
     /// A reading/translation observation creates one paper-grounded memory. The reader can
     /// delete it; a deleted paper memory is a tombstone and must not be recreated.
     func ensurePaperMemory(paperID: UUID) async {

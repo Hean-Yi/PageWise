@@ -28,6 +28,7 @@ extension LibraryStore {
 
     public func finishFileRemoval(id: UUID, digest: String, keepDigest: Bool, retireMarker: Bool = true) throws {
         try removeManagedPath(["Papers", id.uuidString])
+        try removeManagedPath(["NoteBindings", id.uuidString + ".json"])
         if !keepDigest {
             let key = SHA256.hash(data: Data(digest.utf8)).map { String(format: "%02x", $0) }.joined()
             try removeManagedPath(["PDFTranslations", key])
