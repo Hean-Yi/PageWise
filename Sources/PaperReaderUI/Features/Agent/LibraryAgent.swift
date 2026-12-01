@@ -733,6 +733,21 @@ public final class LibraryAgent {
                     self.persistCompletedTurns()
                 }
             })
+        // When a round stops early (e.g. `ask_user`, `create_reading_note`, memory write), close the
+        // checkpointed tool sequence with an assistant turn so strict OpenAI/Anthropic/Gemini gateways
+        // never reject `[..., tool, user]` on the next turn, and persist the completed turn.
+        if let lastIndex = history.indices.last, history[lastIndex].last?.role == "tool" {
+            let fallbackText =
+                turns.last?.answer.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let closing =
+                fallbackText.isEmpty
+                ? (turns.last?.clarification?.question ?? "已完成本轮操作。")
+                : fallbackText
+            history[lastIndex].append(AgentMessage(role: "assistant", content: closing))
+            if useMemory {
+                persistCompletedTurns()
+            }
+        }
     }
 
     private static func mergedReceiptAnswer(status: String, modelText: String) -> String {
@@ -1111,7 +1126,14 @@ public final class LibraryAgent {
 extension AgentTurn {
     fileprivate mutating func upsertStreamingThinking(_ thought: String, at existingIndex: Int?) -> Int? {
         let cleaned = thought.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return existingIndex }
+        guard !cleaned.isEmpty else {
+            if let existingIndex, processNotes.indices.contains(existingIndex),
+                processNotes[existingIndex].kind == .thinking
+            {
+                processNotes.remove(at: existingIndex)
+            }
+            return nil
+        }
         if let existingIndex, processNotes.indices.contains(existingIndex),
             processNotes[existingIndex].kind == .thinking
         {

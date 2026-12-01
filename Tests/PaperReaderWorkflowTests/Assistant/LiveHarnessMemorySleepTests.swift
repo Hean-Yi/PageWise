@@ -341,8 +341,9 @@ private let liveSuiteEnabled = ProcessInfo.processInfo.environment["PAGEWISE_LIV
     reader.recordProceduralSignal(.noteRevisionRolledBack, shelfID: shelf.id, target: "note_review")
 
     let hint = reader.proceduralProfile.runtimeHint(shelfID: shelf.id)
+    let noteHint = reader.proceduralProfile.noteReviewHint(shelfID: shelf.id)
     #expect(hint?.contains("create_reading_note") == true)
-    #expect(hint?.contains("极度保守") == true)
+    #expect(noteHint?.contains("格外保守") == true)
 
     // Verify live model run injects procedural hint into ephemeral user context without mutating system prompt.
     let observer = LiveObservingAgentClient()
@@ -571,4 +572,145 @@ private struct LiveFixtureBatchDiscovery: PaperDiscovery {
     #expect(turn2.error == nil)
     #expect(turn2.activities.contains { $0.toolName == "prepare_import" && $0.status == .succeeded })
     #expect(importedCount >= 3)
+}
+
+/// Live Test 8: End-to-end Knowledge Graph semantic extraction (`fastModel`) + grounded quote check
+/// + `explore_paper_graph` with semantic relation filtering (`.mentions` bridge) on a live model.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func liveKnowledgeGraphSemanticExtractionAndExploreTool() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try AttentionFixture.write(to: root.appendingPathComponent("fa2.pdf"))
+    try AttentionFixture.write(to: root.appendingPathComponent("fa1.pdf"))
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+
+    let shelf = try Shelf(name: "高效注意力")
+    var fa1 = Paper(
+        title: "FlashAttention: Fast and Memory-Efficient Exact Attention", digest: "live-kg-fa1",
+        originalPath: "fa1.pdf", pageCount: 2,
+        blocks: [
+            TextBlock(sourcePage: 0, text: "FlashAttention uses tiling to reduce HBM reads and writes.")
+        ], warnings: [], canReflow: true)
+    fa1.bibliographic = BibliographicMetadata(authors: ["Tri Dao"], year: 2022, arxivID: "2205.14135")
+    var fa2 = Paper(
+        title: "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+        digest: "live-kg-fa2", originalPath: "fa2.pdf", pageCount: 2,
+        blocks: [
+            TextBlock(
+                sourcePage: 0,
+                text:
+                    "FlashAttention-2 reduces non-matmul FLOPs and improves warp partitioning. Reference [1] arXiv:2205.14135."
+            )
+        ], warnings: [], canReflow: true)
+    fa2.bibliographic = BibliographicMetadata(authors: ["Tri Dao"], year: 2023, arxivID: "2307.08691")
+
+    let note = ReadingNote(
+        paperID: fa2.id, contentVersion: fa2.digest,
+        anchors: [NoteAnchor(key: "p0", target: "source", text: "non-matmul FLOPs", start: 0, end: 16)],
+        markdown: "精读结论：FlashAttention-2 相比 FlashAttention-1 显著减少了非矩阵乘法 FLOPs，在 A100 上实现了约 2 倍吞吐提升。")
+    reader.state.shelves = [shelf]
+    reader.state.papers = [fa1, fa2]
+    reader.state.paperShelfIDs[fa1.id.uuidString] = shelf.id
+    reader.state.paperShelfIDs[fa2.id.uuidString] = shelf.id
+    reader.state.readingNotes = [note]
+    reader.activeShelfID = shelf.id
+    _ = await reader.save()
+
+    _ = await reader.refreshKnowledgeGraph(force: true)
+    let addedSemantic = try await reader.extractSemanticGraphClaims(for: fa2.id)
+    let semanticExplore = await reader.exploreKnowledgeGraph(
+        paperID: fa2.id, query: nil, depth: 2, relations: [.improvesOver], shelfID: shelf.id)
+    print(
+        "LIVE_KG_EXTRACT",
+        "addedSemantic=\(addedSemantic)",
+        "semanticNeighbors=\(semanticExplore.directNeighbors.count)",
+        "semanticHops=\(semanticExplore.multiHopHits.count)")
+    #expect(addedSemantic > 0)
+    #expect(!semanticExplore.directNeighbors.isEmpty || !semanticExplore.multiHopHits.isEmpty)
+
+    let observer = LiveObservingAgentClient()
+    let agent = LibraryAgent(reader: reader, client: observer)
+    agent.send("请用 explore_paper_graph 探索我书库里关于 FlashAttention-2 的引用与方法改进脉络，并用两句话总结。")
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+
+    let turn = try #require(agent.turns.last)
+    print(
+        "LIVE_KG_AGENT",
+        "activities=\(turn.activities.map { "\($0.toolName):\($0.status)" })",
+        "answerLen=\(turn.answer.count)",
+        "error=\(turn.error ?? "none")")
+    #expect(turn.error == nil)
+    #expect(!turn.answer.isEmpty)
+    #expect(turn.activities.contains { $0.toolName == "explore_paper_graph" && $0.status == .succeeded })
+}
+
+/// Live Test 9: Paper Assistant concurrent `search_library` + `explore_paper_graph` without
+/// `CancellationError` swallow, plus LibraryAgent persisted session restore follow-up context.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func livePaperAssistantConcurrentToolsAndSessionRestoreFollowUp() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try AttentionFixture.write(to: root.appendingPathComponent("a.pdf"))
+    try AttentionFixture.write(to: root.appendingPathComponent("b.pdf"))
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+
+    var paperA = Paper(
+        title: "PagedAttention for LLM Serving", digest: "live-pa-a", originalPath: "a.pdf",
+        pageCount: 2,
+        blocks: [
+            TextBlock(
+                sourcePage: 0,
+                text:
+                    "PagedAttention eliminates KV cache memory fragmentation using virtual memory blocks. Reference [1] arXiv:2307.08691."
+            )
+        ], warnings: [], canReflow: true)
+    paperA.bibliographic = BibliographicMetadata(authors: ["Woosuk Kwon"], year: 2023)
+    var paperB = Paper(
+        title: "FlashAttention-2 Kernel Optimization", digest: "live-pa-b", originalPath: "b.pdf",
+        pageCount: 2,
+        blocks: [
+            TextBlock(
+                sourcePage: 0,
+                text: "FlashAttention-2 optimizes GPU SRAM tiling and warp scheduling for long sequences.")
+        ], warnings: [], canReflow: true)
+    paperB.bibliographic = BibliographicMetadata(authors: ["Tri Dao"], year: 2023, arxivID: "2307.08691")
+
+    reader.state.papers = [paperA, paperB]
+    _ = await reader.save()
+    _ = await reader.refreshKnowledgeGraph(force: true)
+
+    // Part A: Paper Assistant concurrent cross-paper search + graph exploration (no silent cancel).
+    reader.select(paperA.id)
+    await reader.ask(
+        "请结合书库检索（search_library）和知识图谱（explore_paper_graph），简要说明当前这篇 PagedAttention 论文和库里 FlashAttention-2 的互补关系。"
+    )
+    let paperTurn = try #require(reader.currentChats.last)
+    print("LIVE_PAPER_CONCURRENT", "answerLen=\(paperTurn.answer.count)", "traces=\(paperTurn.toolTrace ?? [])")
+    #expect(!paperTurn.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+    // Part B: LibraryAgent persists completed turn, fresh instance restores history & answers follow-up.
+    let agent1 = LibraryAgent(reader: reader, client: AgentClient())
+    agent1.send("用一句话记住这个代号：我们把 PagedAttention 方案称为【蓝鲸方案】。")
+    for _ in 0..<240 where agent1.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    #expect(agent1.turns.last?.error == nil)
+
+    let agent2 = LibraryAgent(reader: reader, client: AgentClient())
+    agent2.restorePersistedTurnsIfEmpty()
+    #expect(agent2.turns.count == 1)
+    agent2.send("我刚才给 PagedAttention 起的代号是什么？只回答代号本身。")
+    for _ in 0..<240 where agent2.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let followUp = try #require(agent2.turns.last)
+    print("LIVE_SESSION_RESTORE", "answer=\(followUp.answer)", "error=\(followUp.error ?? "none")")
+    #expect(followUp.error == nil)
+    #expect(followUp.answer.contains("蓝鲸"))
 }

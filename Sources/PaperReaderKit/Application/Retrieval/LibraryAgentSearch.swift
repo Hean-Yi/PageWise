@@ -211,14 +211,38 @@ public actor LibraryAgentSearchIndex {
     /// Unified three-way local retrieval fusing SQLite FTS5 BM25, 4-bit Core ML E5 semantic
     /// vectors, and (when provided) 1-2 hop Knowledge Graph Personalized PageRank via one RRF pipeline.
     public func search(
-        _ query: String, papers: [Paper], limit: Int = 8,
+        _ query: String, papers: [Paper], excludingPaperIDs: Set<UUID> = [], limit: Int = 8,
         lexicalWeight: Double = 1.0, semanticWeight: Double = 1.0,
-        graph: KnowledgeGraphSnapshot? = nil, graphWeight: Double = 0.65
+        graph: KnowledgeGraphSnapshot? = nil, graphWeight: Double = 0.65,
+        preferredShelfID: UUID? = nil,
+        relationWeightMultipliers: [KnowledgeGraphEdge.Relation: Double] = [:]
+    ) async throws -> [AgentSearchHit] {
+        try await searchInternal(
+            query, papers: papers, excludingPaperIDs: excludingPaperIDs, limit: limit,
+            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight,
+            graph: graph, graphWeight: graphWeight,
+            preferredShelfID: preferredShelfID,
+            relationWeightMultipliers: relationWeightMultipliers,
+            allowRetryOnRefresh: true)
+    }
+
+    private func searchInternal(
+        _ query: String, papers: [Paper], excludingPaperIDs: Set<UUID>, limit: Int,
+        lexicalWeight: Double, semanticWeight: Double,
+        graph: KnowledgeGraphSnapshot?, graphWeight: Double,
+        preferredShelfID: UUID?,
+        relationWeightMultipliers: [KnowledgeGraphEdge.Relation: Double],
+        allowRetryOnRefresh: Bool
     ) async throws -> [AgentSearchHit] {
         let terms = LibraryAgentSearch.terms(PaperCandidate.queryDOI(query) ?? query)
         guard !terms.isEmpty, limit > 0 else { return [] }
         try refresh(papers)
         let bounded = min(limit, 64)
+        let eligibleEntries =
+            excludingPaperIDs.isEmpty
+            ? entries
+            : entries.filter { !excludingPaperIDs.contains($0.key) }
+        guard !eligibleEntries.isEmpty else { return [] }
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let identifier = SearchTermMatches.isIdentifierQuery(key) ? key : nil
         let latinTerms = Set(terms.filter { !$0.unicodeScalars.contains { $0.properties.isIdeographic } })
@@ -227,7 +251,7 @@ public actor LibraryAgentSearchIndex {
         if identifier == nil, fts.isAvailable {
             func toAgentHits(_ hits: [LibraryFTSIndex.Hit]) -> [AgentSearchHit] {
                 hits.compactMap { hit in
-                    guard entries[hit.paperID] != nil else { return nil }
+                    guard eligibleEntries[hit.paperID] != nil else { return nil }
                     return AgentSearchHit(
                         paperID: hit.paperID, title: hit.title, blockID: hit.blockID,
                         sourcePage: hit.sourcePage, excerpt: hit.excerpt, score: hit.score)
@@ -255,7 +279,7 @@ public actor LibraryAgentSearchIndex {
                     merge(strictLatin)
                 } else {
                     let exactFallback = try LibraryAgentSearch.rank(
-                        latinTerms, in: entries, limit: bounded * 2, identifier: nil)
+                        latinTerms, in: eligibleEntries, limit: bounded * 2, identifier: nil)
                     merge(
                         exactFallback.isEmpty
                             ? toAgentHits(fts.search(terms: latinTerms, requireAllTerms: false, limit: bounded * 2))
@@ -268,7 +292,9 @@ public actor LibraryAgentSearchIndex {
                 merge(trigramHits)
                 let shortCJK = cjkTerms.filter { $0.count < 3 }
                 if !shortCJK.isEmpty || trigramHits.isEmpty {
-                    merge(try LibraryAgentSearch.rank(cjkTerms, in: entries, limit: bounded * 2, identifier: nil))
+                    merge(
+                        try LibraryAgentSearch.rank(
+                            cjkTerms, in: eligibleEntries, limit: bounded * 2, identifier: nil))
                 }
             }
             lexical = combined.values.sorted {
@@ -276,18 +302,46 @@ public actor LibraryAgentSearchIndex {
                 return $0.paperID.uuidString < $1.paperID.uuidString
             }.prefix(bounded * 2).map { $0 }
         } else {
-            lexical = try LibraryAgentSearch.rank(terms, in: entries, limit: bounded * 2, identifier: identifier)
+            lexical = try LibraryAgentSearch.rank(
+                terms, in: eligibleEntries, limit: bounded * 2, identifier: identifier)
         }
         let revision = generation
-        guard identifier == nil, await semantic.isAvailable() else {
-            guard revision == generation else { throw CancellationError() }
-            return Array(lexical.prefix(bounded))
+        let semanticHits: [SemanticMatch]
+        if identifier == nil, await semantic.isAvailable() {
+            if revision != generation {
+                if allowRetryOnRefresh {
+                    return try await searchInternal(
+                        query, papers: papers, excludingPaperIDs: excludingPaperIDs, limit: limit,
+                        lexicalWeight: lexicalWeight, semanticWeight: semanticWeight,
+                        graph: graph, graphWeight: graphWeight,
+                        preferredShelfID: preferredShelfID,
+                        relationWeightMultipliers: relationWeightMultipliers,
+                        allowRetryOnRefresh: false)
+                }
+                semanticHits = []
+            } else {
+                let rawHits = try await semantic.matches(
+                    query, passages: corpus(), allowed: Set(eligibleEntries.keys), limit: bounded * 2)
+                if revision != generation {
+                    if allowRetryOnRefresh {
+                        return try await searchInternal(
+                            query, papers: papers, excludingPaperIDs: excludingPaperIDs, limit: limit,
+                            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight,
+                            graph: graph, graphWeight: graphWeight,
+                            preferredShelfID: preferredShelfID,
+                            relationWeightMultipliers: relationWeightMultipliers,
+                            allowRetryOnRefresh: false)
+                    }
+                    semanticHits = []
+                } else {
+                    semanticHits = rawHits
+                }
+            }
+        } else {
+            semanticHits = []
         }
-        guard revision == generation else { throw CancellationError() }
-        let hits = try await semantic.matches(query, passages: corpus(), allowed: Set(entries.keys), limit: bounded * 2)
-        guard revision == generation else { throw CancellationError() }
         let lexicalSet = Set(lexical.map(\.paperID))
-        let semanticSet = Set(hits.map(\.passage.sourceID))
+        let semanticSet = Set(semanticHits.map(\.passage.sourceID))
         var byID = Dictionary(
             uniqueKeysWithValues: lexical.map { hit -> (UUID, AgentSearchHit) in
                 var tagged = hit
@@ -295,9 +349,11 @@ public actor LibraryAgentSearchIndex {
                 tagged.matchedSemantic = semanticSet.contains(hit.paperID)
                 return (hit.paperID, tagged)
             })
-        for hit in hits {
+        for hit in semanticHits {
             let key = hit.passage
-            guard let entry = entries[key.sourceID], entry.body.passages.indices.contains(key.chunk) else { continue }
+            guard let entry = eligibleEntries[key.sourceID], entry.body.passages.indices.contains(key.chunk) else {
+                continue
+            }
             let passage = entry.body.passages[key.chunk]
             if let old = byID[key.sourceID], old.blockID != nil || old.sourcePage != nil { continue }
             byID[key.sourceID] = AgentSearchHit(
@@ -307,9 +363,9 @@ public actor LibraryAgentSearchIndex {
                 matchedLexical: lexicalSet.contains(key.sourceID), matchedSemantic: true)
         }
         let fusedBase = SemanticPassageIndex.fused(
-            lexical: lexical.map(\.paperID), semantic: hits.map(\.passage.sourceID),
+            lexical: lexical.map(\.paperID), semantic: semanticHits.map(\.passage.sourceID),
             lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
-        guard let graph, !graph.activeEdges.isEmpty, graphWeight > 0, !fusedBase.isEmpty else {
+        guard identifier == nil, let graph, !graph.activeEdges.isEmpty, graphWeight > 0, !fusedBase.isEmpty else {
             return fusedBase.prefix(bounded).compactMap { byID[$0] }
         }
         // Seed PPR with the top fused lexical+semantic hits so multi-hop cited/conflicting/note-linked
@@ -319,12 +375,14 @@ public actor LibraryAgentSearchIndex {
             seeds[KnowledgeGraphNode.paperNodeID(pid)] = 1.0 / Double(1 + rank)
         }
         let pprHits = KnowledgeGraphEngine.personalizedPageRank(
-            seeds: seeds, in: graph, maxHops: 2, limit: bounded)
+            seeds: seeds, in: graph, maxHops: 2,
+            relationWeightMultipliers: relationWeightMultipliers,
+            preferredShelfID: preferredShelfID, limit: bounded)
         var graphRankedIDs: [UUID] = []
         for hit in pprHits {
-            guard let pid = hit.paperID, entries[pid] != nil else { continue }
+            guard let pid = hit.paperID, let entry = eligibleEntries[pid] else { continue }
             graphRankedIDs.append(pid)
-            if byID[pid] == nil, let entry = entries[pid] {
+            if byID[pid] == nil {
                 let via = hit.viaRelations.map(\.displayTitle).joined(separator: " → ")
                 let leadExcerpt = entry.body.passages.first.map { String($0.text.prefix(400)) } ?? ""
                 let prefix = via.isEmpty ? "" : "（图谱关联：\(via)）"
@@ -342,7 +400,7 @@ public actor LibraryAgentSearchIndex {
         let fusedThreeWay = SemanticPassageIndex.fused(
             lists: [
                 (ids: lexical.map(\.paperID), weight: lexicalWeight, support: [:]),
-                (ids: hits.map(\.passage.sourceID), weight: semanticWeight, support: [:]),
+                (ids: semanticHits.map(\.passage.sourceID), weight: semanticWeight, support: [:]),
                 (ids: graphRankedIDs, weight: graphWeight, support: [:]),
             ],
             k: 60)

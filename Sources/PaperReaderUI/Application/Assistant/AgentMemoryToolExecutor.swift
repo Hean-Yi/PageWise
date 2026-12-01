@@ -38,18 +38,21 @@ extension ReaderModel {
 
     /// Unified three-way local paper search (FTS5 + 4-bit E5 + Knowledge Graph PPR) with
     /// shelf-scoped implicit feedback weights, shared by `LibraryAgent` and Paper Assistant.
+    /// Always passes all live papers to `paperSearchIndex.search` so FTS never deletes an excluded
+    /// paper during concurrent tool calls.
     func searchLibraryPapersForAssistant(
         query: String, excludingPaperID: UUID? = nil, limit: Int, shelfID: UUID?
     ) async throws -> [AgentSearchHit] {
-        let papers = state.papers.filter {
-            !pendingImportIDs.contains($0.id) && $0.id != excludingPaperID
-        }
-        guard !papers.isEmpty else { return [] }
+        let papers = state.papers.filter { !pendingImportIDs.contains($0.id) }
+        let excluded: Set<UUID> = excludingPaperID.map { [$0] } ?? []
+        guard papers.contains(where: { !excluded.contains($0.id) }) else { return [] }
         let graphSnapshot = knowledgeGraphSnapshot
         return try await paperSearchIndex.search(
-            query, papers: papers, limit: limit,
+            query, papers: papers, excludingPaperIDs: excluded, limit: limit,
             lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: shelfID),
             semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier(shelfID: shelfID),
-            graph: graphSnapshot.activeEdges.isEmpty ? nil : graphSnapshot)
+            graph: graphSnapshot.activeEdges.isEmpty ? nil : graphSnapshot,
+            preferredShelfID: shelfID,
+            relationWeightMultipliers: implicitFeedbackProfile.graphRelationWeightMultipliers(shelfID: shelfID))
     }
 }

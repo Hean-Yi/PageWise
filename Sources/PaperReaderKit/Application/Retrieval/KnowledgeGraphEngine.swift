@@ -311,12 +311,18 @@ public enum KnowledgeGraphEngine {
         guard seedSum > 0 else { return [] }
         let normalizedSeeds = validSeeds.mapValues { $0 / seedSum }
 
+        // When filtering by semantic claim relations (e.g. `conflicts_with`, `improves_over`),
+        // automatically allow `.mentions` bridge edges so paper nodes remain connected to entities.
+        let effectiveAllowed: Set<KnowledgeGraphEdge.Relation>? = allowedRelations.map { set in
+            set.contains(where: \.isSemantic) ? set.union([.mentions]) : set
+        }
+
         // Build weighted undirected-friendly adjacency (outgoing gets full weight, reverse gets 0.7x
         // so citing papers and cited papers can mutually discover each other in multi-hop search).
         var adjacency: [String: [(target: String, weight: Double, relation: KnowledgeGraphEdge.Relation)]] = [:]
         var outgoingWeightSum: [String: Double] = [:]
         for edge in snapshot.activeEdges {
-            if let allowedRelations, !allowedRelations.contains(edge.relation) { continue }
+            if let effectiveAllowed, !effectiveAllowed.contains(edge.relation) { continue }
             guard let srcNode = nodeByID[edge.sourceID], let tgtNode = nodeByID[edge.targetID], edge.weight > 0
             else { continue }
             let relBoost = max(0.5, min(1.5, relationWeightMultipliers[edge.relation] ?? 1.0))
@@ -417,10 +423,13 @@ public enum KnowledgeGraphEngine {
     ) -> [KnowledgeGraphNeighbor] {
         let targetID = KnowledgeGraphNode.paperNodeID(paperID)
         let nodeByID = Dictionary(uniqueKeysWithValues: snapshot.nodes.map { ($0.id, $0) })
+        let effectiveAllowed: Set<KnowledgeGraphEdge.Relation>? = allowedRelations.map { set in
+            set.contains(where: \.isSemantic) ? set.union([.mentions]) : set
+        }
         var bestByKey: [String: KnowledgeGraphNeighbor] = [:]
 
         for edge in snapshot.activeEdges {
-            if let allowedRelations, !allowedRelations.contains(edge.relation) { continue }
+            if let effectiveAllowed, !effectiveAllowed.contains(edge.relation) { continue }
             let direction: KnowledgeGraphNeighbor.Direction
             let otherID: String
             if edge.sourceID == targetID {

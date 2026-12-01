@@ -191,19 +191,24 @@ extension LibraryAgent {
 
     private func listLibrary(_ scope: AgentLibraryScope, shelf: UUID?, offset: Int) throws -> AgentToolOutcome {
         let state = reader.state
+        let pending = reader.pendingImportIDs
+        let livePapers = state.papers.filter { !pending.contains($0.id) }
         let limit = min(50, max(1, limits.maxResults))
         var rows: [CatalogRow] = []
         let total: Int
         switch scope {
         case .shelves:
-            let counts = state.paperShelfIDs.values.reduce(into: [UUID: Int]()) { $0[$1, default: 0] += 1 }
+            let liveIDs = Set(livePapers.map(\.id.uuidString))
+            let counts = state.paperShelfIDs.reduce(into: [UUID: Int]()) { acc, pair in
+                if liveIDs.contains(pair.key) { acc[pair.value, default: 0] += 1 }
+            }
             total = state.shelves.count
             rows = state.shelves.dropFirst(offset).prefix(limit).map {
                 CatalogRow(shelfID: $0.id, title: $0.name, paperCount: counts[$0.id, default: 0])
             }
         case .shelf, .papers, .unfiled:
             if let shelf { _ = try registeredShelf(shelf) }
-            let papers = scope == .papers ? state.papers : state.papers.filter { state.shelfID(for: $0.id) == shelf }
+            let papers = scope == .papers ? livePapers : livePapers.filter { state.shelfID(for: $0.id) == shelf }
             total = papers.count
             rows = papers.dropFirst(offset).prefix(limit).map {
                 let tags = state.tags(for: $0.id)

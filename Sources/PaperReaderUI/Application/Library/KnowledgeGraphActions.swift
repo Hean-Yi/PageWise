@@ -23,12 +23,17 @@ extension ReaderModel {
             knowledgeGraphSnapshot = loaded
             return loaded
         }
-        let referencesByPaper = Self.extractCachedReferenceEntries(
-            from: state, root: root, excluding: pendingImportIDs)
-        let structural = KnowledgeGraphEngine.buildStructuralSnapshot(
-            from: state, referencesByPaper: referencesByPaper, excluding: pendingImportIDs)
-        let validPaperIDs = Set(state.papers.filter { !pendingImportIDs.contains($0.id) }.map(\.id))
-        let validNoteHashes = Self.activeNoteRevisionHashes(in: state)
+        let snapshotState = state
+        let snapshotPending = pendingImportIDs
+        let snapshotRoot = root
+        let structural = await Task.detached(priority: .utility) {
+            let referencesByPaper = Self.extractCachedReferenceEntries(
+                from: snapshotState, root: snapshotRoot, excluding: snapshotPending)
+            return KnowledgeGraphEngine.buildStructuralSnapshot(
+                from: snapshotState, referencesByPaper: referencesByPaper, excluding: snapshotPending)
+        }.value
+        let validPaperIDs = Set(snapshotState.papers.filter { !snapshotPending.contains($0.id) }.map(\.id))
+        let validNoteHashes = Self.activeNoteRevisionHashes(in: snapshotState)
         let merged =
             (try? await knowledgeGraph.saveStructuralSnapshot(
                 structural, validPaperIDs: validPaperIDs, validNoteHashes: validNoteHashes))
@@ -315,7 +320,7 @@ extension ReaderModel {
                 .map { ($0.id, KnowledgeGraphEngine.noteRevisionHash(for: $0)) })
     }
 
-    private static func extractCachedReferenceEntries(
+    nonisolated private static func extractCachedReferenceEntries(
         from state: LibraryState, root: URL, excluding pending: Set<UUID>
     ) -> [UUID: [String]] {
         var result: [UUID: [String]] = [:]
@@ -351,7 +356,7 @@ extension ReaderModel {
         return result
     }
 
-    private static func looksLikeReferenceEntry(_ text: String) -> Bool {
+    nonisolated private static func looksLikeReferenceEntry(_ text: String) -> Bool {
         text.contains("arXiv:") || text.contains("arxiv.org")
             || text.contains("10.") || text.first == "["
             || text.contains("(20") || text.contains("(19")

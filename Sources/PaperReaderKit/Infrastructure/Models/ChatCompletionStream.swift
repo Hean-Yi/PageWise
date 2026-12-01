@@ -281,13 +281,22 @@ actor ChatCompletionStreamDecoder {
                 reasoningSignature += sig
             }
             for part in choice.delta?.toolCalls ?? [] {
-                let toolIndex = part.index ?? 0
+                let toolIndex: Int
+                if let explicit = part.index {
+                    toolIndex = explicit
+                } else if let existing = calls[0], !existing.id.isEmpty, let incomingID = part.id,
+                    !incomingID.isEmpty, incomingID != existing.id
+                {
+                    toolIndex = calls.count
+                } else {
+                    toolIndex = 0
+                }
                 guard let maxToolCalls, !stopped, toolIndex >= 0 else {
                     throw ReaderError.message("流式工具调用无效，未执行。")
                 }
                 guard toolIndex < maxToolCalls else { throw AgentToolBudgetError.batchExceedsRemainingCalls }
                 var call = calls[toolIndex] ?? AgentToolCall(id: "", name: "", arguments: "")
-                if let id = part.id { call.id += id }
+                if let id = part.id, !id.isEmpty, id != call.id { call.id += id }
                 if let type = part.type { call.type = type }
                 if let extra = part.extraContent { call.extraContent = extra }
                 call.function.name += part.function?.name ?? ""

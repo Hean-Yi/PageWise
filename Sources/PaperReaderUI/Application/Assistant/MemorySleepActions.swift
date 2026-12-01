@@ -219,7 +219,9 @@ extension ReaderModel {
             }, uniquingKeysWith: { first, _ in first })
         let hits = try await memorySleep.search.matches(
             question, passages: fullCorpus, allowed: allowedFirstMembers, limit: 3)
-        guard edition.revision == memorySleep.edition.revision else { throw CancellationError() }
+        guard edition.revision == memorySleep.edition.revision else {
+            return EffectiveResearchMemory(originals: raw, sources: raw)
+        }
         let semanticGroups = Set(hits.compactMap { summaryByText[$0.passage.text] })
         let ids = Set(raw.map(\.id))
         let terms = Retriever.tokens(question)

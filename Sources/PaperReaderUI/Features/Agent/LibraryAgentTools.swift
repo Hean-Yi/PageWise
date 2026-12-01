@@ -504,11 +504,17 @@ extension LibraryAgent {
                     case sourceKind = "source_kind"
                 }
             }
-            let payload = WebPayload(notice: report.notice, results: report.hits)
-            let data = try JSONEncoder().encode(payload)
+            var hits = report.hits
+            var truncated = false
+            var data = try JSONEncoder().encode(WebPayload(notice: report.notice, results: hits))
+            while data.count > limits.maxToolResultBytes, !hits.isEmpty {
+                hits.removeLast()
+                truncated = true
+                data = try JSONEncoder().encode(WebPayload(notice: report.notice, results: hits))
+            }
             return AgentToolOutcome(
                 content: String(decoding: data, as: UTF8.self), cards: [],
-                truncated: false, message: report.notice)
+                truncated: truncated, message: report.notice)
         case .recommendRelated(let requestedCount):
             guard let seed = recommendationSeed else { throw ReaderError.message("请打开一篇论文，或从推荐卡片追问。") }
             let title = PaperTitle.display(seed.title)
@@ -521,6 +527,9 @@ extension LibraryAgent {
                 found, limit: limit,
                 notice: found.isEmpty ? "Semantic Scholar 未返回《\(String(title.prefix(300)))》的推荐。" : nil)
         case .prepareImport(let ids, let autoStart, let shelfID):
+            if let shelfID, !reader.state.shelves.contains(where: { $0.id == shelfID }) {
+                throw ReaderError.toolValidation(.unregisteredID, "指定的书架 ID 无效或不存在。")
+            }
             let shouldAutoStart = autoStart && LibraryAgent.permitsAutoImport(in: activeTurn?.question)
             if shouldAutoStart {
                 let summary = enqueueCandidateIDs(ids, shelfID: shelfID)

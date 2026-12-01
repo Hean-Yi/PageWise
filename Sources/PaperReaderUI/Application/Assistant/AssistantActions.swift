@@ -59,7 +59,9 @@ extension ReaderModel {
     }
 
     public func ask(_ question: String) async {
-        guard let paper, !busyAI, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !Task.isCancelled, let paper, !busyAI,
+            !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
         touch()
         memorySleep.beginForegroundWork()
         noteReview.beginForegroundWork()
@@ -619,6 +621,7 @@ extension ReaderModel {
             return "正在阅读论文原页…"
         case "search_reading_notes": return "正在检索阅读笔记…"
         case "search_library": return "正在检索书库其他论文…"
+        case "explore_paper_graph": return "正在探索本地知识图谱…"
         case "remember_preference": return "正在核对回答偏好…"
         case "propose_memory", "revise_memory", "forget_memory": return "正在维护研究记忆…"
         default: return "正在处理请求…"
