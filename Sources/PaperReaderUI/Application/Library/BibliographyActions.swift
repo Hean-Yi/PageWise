@@ -137,10 +137,7 @@ extension ReaderModel {
     }
 
     public func copyBibTeX(for papers: [Paper]) {
-        guard !papers.isEmpty else { return }
-        let text = exportBibTeX(papers: papers)
-        ReaderClipboard.copy(text)
-        status = papers.count == 1 ? "已复制 BibTeX 引用" : "已复制 \(papers.count) 篇论文的 BibTeX 引用"
+        copyCitations(for: papers, style: .bibTeX)
     }
 
     public func exportBibTeX(papers: [Paper]) -> String {

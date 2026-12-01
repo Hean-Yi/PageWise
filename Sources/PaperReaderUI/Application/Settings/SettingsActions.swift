@@ -22,14 +22,6 @@ extension ReaderModel {
         try await !configurationStore.keyForDraftRequest(modelSettings).isEmpty
     }
 
-    public func refreshModelCredentialState() async {
-        if usesLocalModelKey(for: modelSettings) {
-            hasConfiguredModelCredential = true
-            return
-        }
-        hasConfiguredModelCredential = (try? await hasSavedAPIKey()) == true
-    }
-
     func updateModelCredentialReady(_ ready: Bool) {
         hasConfiguredModelCredential = usesLocalModelKey(for: modelSettings) || ready
     }

@@ -115,14 +115,7 @@ extension ReaderModel {
                 return
             }
             let commandTurnID = UUID()
-            let memoryReply = await respondToMemoryCommand(question)
-            let rememberReply: String? =
-                if let memoryReply {
-                    memoryReply
-                } else {
-                    await respondToRememberCommand(question, turnID: commandTurnID)
-                }
-            if let reply = rememberReply {
+            if let reply = await respondToLocalMemoryOrRememberCommand(question, turnID: commandTurnID) {
                 var turn = ChatTurn(paperID: paper.id, question: question, selection: "", answer: reply, evidence: [])
                 turn.id = commandTurnID
                 turn.backgroundSources = nil
@@ -719,15 +712,9 @@ extension ReaderModel {
                 return .searchReadingNotes(resolved)
             case .searchLibrary(let query):
                 guard useMemory else { throw ReaderError.message("本轮已跳过个人记忆。") }
-                let others = state.papers.filter { $0.id != paper.id && !pendingImportIDs.contains($0.id) }
-                guard !others.isEmpty else { return .searchLibrary([]) }
                 let paperShelfID = state.paperShelfIDs[paper.id.uuidString]
-                let graphSnapshot = knowledgeGraphSnapshot
-                let matches = try await paperSearchIndex.search(
-                    query, papers: others, limit: 5,
-                    lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: paperShelfID),
-                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier(shelfID: paperShelfID),
-                    graph: graphSnapshot.activeEdges.isEmpty ? nil : graphSnapshot)
+                let matches = try await searchLibraryPapersForAssistant(
+                    query: query, excludingPaperID: paper.id, limit: 5, shelfID: paperShelfID)
                 try Task.checkCancellation()
                 let resolved = matches.compactMap { hit -> PaperAssistantToolOutcome.LibraryHit? in
                     guard !hit.excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }

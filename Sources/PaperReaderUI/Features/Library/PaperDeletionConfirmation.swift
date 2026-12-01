@@ -20,24 +20,6 @@ extension EnvironmentValues {
     @Entry var requestPaperDeletion: (@MainActor @Sendable (PaperDeletionRequest) -> Void)?
 }
 
-struct DeletePaperButton: View {
-    let paper: Paper
-    let model: ReaderModel
-    @Environment(\.requestPaperDeletion) private var requestPaperDeletion
-
-    var body: some View {
-        Button(role: .destructive) {
-            requestPaperDeletion?(PaperDeletionRequest(paper, model: model))
-        } label: {
-            ReaderIcon(.delete, size: 17)
-                .foregroundStyle(ReaderTheme.muted).readerIconTarget(macOS: 32)
-        }
-        .readerIconButtonStyle(.plain)
-        .disabled(requestPaperDeletion == nil)
-        .help("删除论文").accessibilityLabel("删除论文")
-    }
-}
-
 extension View {
     func paperDeletionConfirmation() -> some View { modifier(PaperDeletionConfirmation()) }
 }

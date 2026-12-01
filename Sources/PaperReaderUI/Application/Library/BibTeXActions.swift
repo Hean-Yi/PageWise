@@ -8,12 +8,14 @@ import PaperReaderKit
 #endif
 
 enum ReaderClipboard {
-    @MainActor static func copy(_ string: String) {
+    @discardableResult
+    @MainActor static func copy(_ string: String) -> Bool {
         #if os(macOS)
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(string, forType: .string)
+            return NSPasteboard.general.setString(string, forType: .string)
         #else
             UIPasteboard.general.string = string
+            return true
         #endif
     }
 

@@ -33,16 +33,9 @@ struct PaperAssistantView: View {
                         if chats.isEmpty {
                             VStack(alignment: .leading, spacing: 14) {
                                 if !model.isModelReadyForRequests {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: "slider.horizontal.3").foregroundStyle(ReaderTheme.accent)
-                                        Text("配置模型服务后即可开始助读与精读").font(.caption).foregroundStyle(ReaderTheme.muted)
-                                        Spacer(minLength: 4)
-                                        Button("去设置") { openSettings(nil) }
-                                            .buttonStyle(.borderless).font(.caption.weight(.medium))
+                                    ModelSetupBanner(message: "配置模型服务后即可开始助读与精读") {
+                                        openSettings(nil)
                                     }
-                                    .padding(11)
-                                    .background(ReaderTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-                                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ReaderTheme.line))
                                 }
                                 Text("选中原文可直接解释，或从下方开始提问")
                                     .font(.caption).foregroundStyle(ReaderTheme.muted)
@@ -64,83 +57,49 @@ struct PaperAssistantView: View {
                                 if let reasoning = turn.reasoning, !reasoning.isEmpty {
                                     let isStreamingTurn = model.assistantDraft?.id == turn.id
                                     let showsThinking = expandedThinking.contains(turn.id)
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Button {
-                                            withAnimation(ReaderMotion.disclosure(reduceMotion)) {
-                                                if showsThinking {
-                                                    expandedThinking.remove(turn.id)
-                                                } else {
-                                                    expandedThinking.insert(turn.id)
-                                                }
+                                    AssistantDisclosureSection(
+                                        icon: "text.bubble",
+                                        title: "模型思考",
+                                        isExpanded: showsThinking,
+                                        showsBodyWhenCollapsed: isStreamingTurn,
+                                        onToggle: {
+                                            if showsThinking {
+                                                expandedThinking.remove(turn.id)
+                                            } else {
+                                                expandedThinking.insert(turn.id)
                                             }
-                                        } label: {
-                                            HStack(spacing: 7) {
-                                                ReaderActionSymbol("text.bubble").frame(width: 15)
-                                                Text("模型思考").fontWeight(.medium)
-                                                Spacer(minLength: 4)
-                                                ReaderActionSymbol("chevron.right").font(.caption2)
-                                                    .rotationEffect(.degrees(showsThinking ? 90 : 0))
-                                                    .accessibilityHidden(true)
-                                            }
-                                            .font(.caption).padding(.vertical, 3).contentShape(Rectangle())
                                         }
-                                        .readerIconButtonStyle(.plain)
-                                        .accessibilityValue(showsThinking ? "已展开" : "已收起")
-                                        if showsThinking || isStreamingTurn {
-                                            Text(reasoning)
-                                                .font(.caption).lineSpacing(2)
-                                                .lineLimit(showsThinking ? nil : 2)
-                                                .textSelection(.enabled)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .padding(.leading, 11)
-                                                .overlay(alignment: .leading) {
-                                                    Rectangle().fill(ReaderTheme.line).frame(width: 1)
-                                                }
-                                                .padding(.leading, 7)
-                                        }
+                                    ) {
+                                        Text(reasoning)
+                                            .lineSpacing(2)
+                                            .lineLimit(showsThinking ? nil : 2)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    .foregroundStyle(ReaderTheme.muted)
                                 }
                                 if let trace = turn.toolTrace, !trace.isEmpty {
                                     let expanded = expandedToolTraces.contains(turn.id)
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        Button {
-                                            withAnimation(ReaderMotion.disclosure(reduceMotion)) {
-                                                if expanded {
-                                                    expandedToolTraces.remove(turn.id)
-                                                } else {
-                                                    expandedToolTraces.insert(turn.id)
-                                                }
+                                    AssistantDisclosureSection(
+                                        icon: "list.bullet.indent",
+                                        title: "检索与工具步骤 · \(trace.count) 步",
+                                        isExpanded: expanded,
+                                        onToggle: {
+                                            if expanded {
+                                                expandedToolTraces.remove(turn.id)
+                                            } else {
+                                                expandedToolTraces.insert(turn.id)
                                             }
-                                        } label: {
-                                            HStack(spacing: 7) {
-                                                ReaderActionSymbol("list.bullet.indent").frame(width: 15)
-                                                Text("检索与工具步骤 · \(trace.count) 步").fontWeight(.medium)
-                                                Spacer(minLength: 4)
-                                                ReaderActionSymbol("chevron.right").font(.caption2)
-                                                    .rotationEffect(.degrees(expanded ? 90 : 0))
-                                                    .accessibilityHidden(true)
-                                            }
-                                            .font(.caption).padding(.vertical, 3).contentShape(Rectangle())
                                         }
-                                        .readerIconButtonStyle(.plain)
-                                        if expanded {
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                ForEach(Array(trace.enumerated()), id: \.offset) { _, step in
-                                                    HStack(spacing: 6) {
-                                                        Image(systemName: "checkmark").font(.caption2)
-                                                        Text(step)
-                                                    }
+                                    ) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            ForEach(Array(trace.enumerated()), id: \.offset) { _, step in
+                                                HStack(spacing: 6) {
+                                                    Image(systemName: "checkmark").font(.caption2)
+                                                    Text(step)
                                                 }
                                             }
-                                            .font(.caption).padding(.leading, 11)
-                                            .overlay(alignment: .leading) {
-                                                Rectangle().fill(ReaderTheme.line).frame(width: 1)
-                                            }
-                                            .padding(.leading, 7)
                                         }
                                     }
-                                    .foregroundStyle(ReaderTheme.muted)
                                 }
                                 PaperAssistantCitations(turn: turn, model: model, didNavigate: didNavigate) {
                                     sourceID in
@@ -287,18 +246,11 @@ struct PaperAssistantView: View {
                     .disabled(model.busyAI)
                 }
                 Spacer()
-                Button {
-                    if model.busyAI { model.cancelAssistant() } else { send() }
-                } label: {
-                    ReaderActionSymbol(model.busyAI ? "stop.fill" : "arrow.up")
-                        .font(model.busyAI ? .system(size: 11) : .body.weight(.semibold))
-                        .contentTransition(reduceMotion ? .identity : .opacity)
-                        .animation(ReaderMotion.feedback(reduceMotion), value: model.busyAI)
-                }
-                .readerIconButtonStyle(AssistantSendButtonStyle())
-                .help(model.busyAI ? "停止生成" : "发送问题（Return 发送，Option+Return 换行）")
-                .accessibilityLabel(model.busyAI ? "停止生成" : "发送问题")
-                .disabled(!model.busyAI && question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                AssistantSendButton(
+                    isRunning: model.busyAI,
+                    isEmpty: question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    onSend: { send() },
+                    onStop: { model.cancelAssistant() })
             }
         }
         .assistantComposerSurface(emphasized: composerFocused || !model.assistantSelectionText.isEmpty)

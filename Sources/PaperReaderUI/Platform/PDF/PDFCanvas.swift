@@ -147,12 +147,7 @@ private final class ReaderPDFView: PDFView {
     override func copy(_ sender: Any?) {
         guard currentSelection != nil else { return }
         guard let text = copyTextProvider?(), !text.isEmpty else { return }
-        #if os(macOS)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-        #else
-            UIPasteboard.general.string = text
-        #endif
+        ReaderClipboard.copy(text)
     }
 }
 

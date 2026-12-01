@@ -68,7 +68,7 @@ final class NoteReviewSession {
     private var job: Task<Void, Never>?
     private var nextCheck = Date.distantPast
     private var cursor: NoteReviewCursor
-    private var foregroundWork = 0
+    private var gate = BackgroundMaintenanceGate()
     @ObservationIgnored private var evaluatedRelationWatermarks: [UUID: Date] = [:]
     private static let pageSize = 8
     /// Test seam: production uses the configured model service.
@@ -129,14 +129,9 @@ final class NoteReviewSession {
         cursorLoadedFromStore = true
     }
 
-    func beginForegroundWork() {
-        foregroundWork += 1
-        interrupt()
-    }
+    func beginForegroundWork() { gate.beginForegroundWork { interrupt() } }
 
-    func endForegroundWork() {
-        foregroundWork = max(0, foregroundWork - 1)
-    }
+    func endForegroundWork() { gate.endForegroundWork() }
 
     func interrupt() {
         job?.cancel()
@@ -148,10 +143,10 @@ final class NoteReviewSession {
             if automatic { guard reader.isActive else { return } }
         #endif
         if automatic {
-            guard enabled, foregroundWork == 0, !reader.memorySleep.running, !reader.busyAI, !reader.isImporting,
-                !isLowPowerModeEnabled(),
-                Date().timeIntervalSince(reader.lastInteraction) >= 120,
-                Date() >= nextCheck, !withModel || !reader.modelSettings.model.isEmpty
+            guard enabled, !reader.memorySleep.running,
+                !withModel || !reader.modelSettings.model.isEmpty,
+                gate.canRunAutomatically(
+                    reader: reader, nextCheck: nextCheck, isLowPowerModeEnabled: isLowPowerModeEnabled())
             else { return }
         }
         guard withModel else { return }
@@ -172,8 +167,6 @@ final class NoteReviewSession {
                     return
                 }
                 let input = NoteReviewInput(targets: page.targets)
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
                 let response =
                     if let reviewOverride = self.reviewOverride {
                         try await reviewOverride(reader, input)

@@ -262,14 +262,7 @@ extension View {
         readerContextMenu(
             "文本操作",
             items: [
-                .action("复制") {
-                    #if os(macOS)
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                    #else
-                        UIPasteboard.general.string = text
-                    #endif
-                }
+                .action("复制") { ReaderClipboard.copy(text) }
             ])
     }
 }

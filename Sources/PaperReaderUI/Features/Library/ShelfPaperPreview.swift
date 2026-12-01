@@ -303,7 +303,7 @@ struct ShelfPaperPreview: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(ReaderTheme.muted)
             }
-            FlowTagLayout(spacing: 6) {
+            FlowLayout(columnSpacing: 6, rowSpacing: 6) {
                 ForEach(tags, id: \.self) { tag in
                     HStack(spacing: 4) {
                         Text("#\(tag)")
@@ -558,46 +558,6 @@ struct ShelfPaperPreview: View {
             .compactMap(LibraryState.normalizedTag)
         guard !parts.isEmpty else { return }
         Task { _ = await model.addTags(parts, to: [paper.id]) }
-    }
-}
-
-/// Compact wrapping layout for tag chips inside the preview panel and filter bar.
-struct FlowTagLayout: Layout {
-    var spacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > maxWidth {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-        }
-        return CGSize(width: maxWidth.isFinite ? maxWidth : x, height: y + rowHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX, x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            subview.place(at: CGPoint(x: x, y: y), anchor: .topLeading, proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-        }
     }
 }
 

@@ -56,18 +56,15 @@ final class MemorySleepSession {
         }
     }
 
-    private var foregroundWork = 0
+    private var gate = BackgroundMaintenanceGate()
     /// Test seam: hosts or CI may themselves be in Low Power Mode.
     @ObservationIgnored var isLowPowerModeEnabled: @MainActor () -> Bool = {
         ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
-    func beginForegroundWork() {
-        foregroundWork += 1
-        interrupt()
-    }
+    func beginForegroundWork() { gate.beginForegroundWork { interrupt() } }
 
-    func endForegroundWork() { foregroundWork = max(0, foregroundWork - 1) }
+    func endForegroundWork() { gate.endForegroundWork() }
 
     func interrupt() {
         job?.cancel()
@@ -82,9 +79,9 @@ final class MemorySleepSession {
             guard !reader.state.memories.isEmpty, !reader.modelSettings.model.isEmpty else {
                 return
             }
-            guard foregroundWork == 0, Date() >= nextCheck, !reader.busyAI, !reader.isImporting,
-                !isLowPowerModeEnabled(),
-                Date().timeIntervalSince(reader.lastInteraction) >= 120
+            guard
+                gate.canRunAutomatically(
+                    reader: reader, nextCheck: nextCheck, isLowPowerModeEnabled: isLowPowerModeEnabled())
             else { return }
         }
         running = true

@@ -13,13 +13,7 @@ import WebKit
     var illustrations: [PDFReadingIllustration] = []
     var onRevealIllustration: ((PDFReadingIllustration) -> Void)?
     var copyTableText: (String) -> Bool = { text in
-        #if os(macOS)
-            NSPasteboard.general.clearContents()
-            return NSPasteboard.general.setString(text, forType: .string)
-        #else
-            UIPasteboard.general.string = text
-            return true
-        #endif
+        ReaderClipboard.copy(text)
     }
 
     var continuous: Continuous?

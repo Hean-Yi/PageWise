@@ -47,16 +47,9 @@ struct LibraryAgentView: View {
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 14) {
             if !isConfigured {
-                HStack(spacing: 8) {
-                    Image(systemName: "slider.horizontal.3").foregroundStyle(ReaderTheme.accent)
-                    Text("配置模型服务后即可使用科研助理").font(.caption).foregroundStyle(ReaderTheme.muted)
-                    Spacer(minLength: 4)
-                    Button("去设置") { openSettings(nil) }
-                        .buttonStyle(.borderless).font(.caption.weight(.medium))
+                ModelSetupBanner(message: "配置模型服务后即可使用科研助理") {
+                    openSettings(nil)
                 }
-                .padding(11)
-                .background(ReaderTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ReaderTheme.line))
             }
             VStack(spacing: 0) {
                 suggestion("按主题整理书库", icon: "books.vertical", prompt: "帮我把未分类的论文按研究主题归到合适的书架。")
@@ -164,18 +157,13 @@ struct LibraryAgentView: View {
                     isDisabled: agent.isRunning, onToggle: { agent.togglePinnedPaper($0) },
                     onClear: { agent.clearPinnedPapers() })
                 Spacer(minLength: 6)
-                Button {
-                    if agent.isRunning { agent.cancel() } else { send() }
-                } label: {
-                    ReaderActionSymbol(agent.isRunning ? "stop.fill" : "arrow.up")
-                        .font(agent.isRunning ? .system(size: 11) : .body.weight(.semibold))
-                        .contentTransition(reduceMotion ? .identity : .opacity)
-                        .animation(ReaderMotion.feedback(reduceMotion), value: agent.isRunning)
-                }
-                .readerIconButtonStyle(AssistantSendButtonStyle())
-                .disabled(!agent.isRunning && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .help(agent.isRunning ? "停止生成" : "发送问题（Return 发送，Option+Return 换行）")
-                .accessibilityLabel(agent.isRunning ? "停止 Agent" : "发送给 Agent")
+                AssistantSendButton(
+                    isRunning: agent.isRunning,
+                    isEmpty: draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    runningLabel: "停止 Agent",
+                    idleLabel: "发送给 Agent",
+                    onSend: { send() },
+                    onStop: { agent.cancel() })
             }
         }
         .assistantComposerSurface(emphasized: composerFocused || prompt != nil)
