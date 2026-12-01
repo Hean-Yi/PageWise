@@ -242,11 +242,12 @@ extension ReaderModel {
         query: String, excluding: UUID? = nil, paperID: UUID? = nil, shelfID: UUID? = nil, limit: Int = 6,
         includeArchived: Bool = false
     ) async throws -> [Evidence] {
+        let effectiveShelf = shelfID ?? paperID.flatMap { state.paperShelfIDs[$0.uuidString] } ?? activeShelfID
         let hits = try await readingNoteIndex.search(
             query: query, state: state, pending: pendingImportIDs, excluding: excluding, paperID: paperID,
             shelfID: shelfID, limit: limit, includeArchived: includeArchived,
-            lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier,
-            semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier)
+            lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: effectiveShelf),
+            semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier(shelfID: effectiveShelf))
         try Task.checkCancellation()
         return hits.filter { referencedReadingNote(for: $0, includeArchived: includeArchived) != nil }
     }

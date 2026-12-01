@@ -167,6 +167,12 @@ public final class LibraryAgent {
         turn.referencedCardID = cardID
         turn.referencedCardTitle = reference?.displayTitle
         if let clarificationID { updateTurn(clarificationID) { $0.clarification?.reply = question } }
+        if let lastTurn = turns.last, lastTurn.error != nil,
+            lastTurn.question.trimmingCharacters(in: .whitespacesAndNewlines) == question
+        {
+            reader.recordProceduralSignal(
+                .assistantRetried, shelfID: reader.activeShelfID, target: "answer_focus", turnID: turn.id)
+        }
         turns.append(turn)
         followUpCardID = nil
         let pinnedPapers = pinnedPaperIDs.compactMap { id in reader.state.papers.first { $0.id == id } }
@@ -506,8 +512,8 @@ public final class LibraryAgent {
             let found = try await reader.researchMemory.relevant(
                 to: ownQuestion, paperID: paperID, shelfID: shelfID, state: reader.state,
                 excluding: reader.pendingImportIDs,
-                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier,
-                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier)
+                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: shelfID),
+                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier(shelfID: shelfID))
             let effective = try await reader.effectiveSleepMemory(
                 question: ownQuestion, paperID: paperID, recalled: found)
             if !effective.sources.isEmpty { versions.sleepRevision = reader.memorySleep.edition.revision }
@@ -728,10 +734,11 @@ public final class LibraryAgent {
             } catch {
                 if error is ReaderError,
                     let message = (error as? ReaderError)?.localizedDescription,
-                    message.contains("参数") || message.contains("单独调用") || message.contains("未登记")
+                    AgentProceduralProfile.isAgentAttributableToolError(message)
                 {
                     self.reader.recordProceduralSignal(
-                        .toolValidationError, shelfID: self.reader.activeShelfID, target: call.function.name)
+                        .toolValidationError, shelfID: self.reader.activeShelfID,
+                        target: call.function.name, turnID: turnID)
                 }
                 return .failure(
                     CallFailure(
@@ -750,6 +757,8 @@ public final class LibraryAgent {
             let content: String
             switch results[index] {
             case .success(let outcome):
+                reader.recordProceduralPositiveOutcome(
+                    .toolValidationError, shelfID: reader.activeShelfID, target: call.function.name)
                 do {
                     if !outcome.registeredPaperIDs.isEmpty {
                         paperRegistry.formUnion(outcome.registeredPaperIDs)

@@ -503,7 +503,7 @@ private struct LiveFixtureBatchDiscovery: PaperDiscovery {
 }
 
 /// Live Test 7: Related-paper local dedup + dialogue-driven batch auto-import via real DeepSeek.
-@Test(.enabled(if: LiveDeepSeekConfig.load() != nil))
+@Test(.enabled(if: liveSuiteEnabled))
 @MainActor func liveDialogueDrivenBatchImportAndDedup() async throws {
     let config = try #require(LiveDeepSeekConfig.load())
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

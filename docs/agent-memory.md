@@ -21,7 +21,7 @@ PageWise 的研究记忆旨在清晰区分三件事：**「我收集了什么」
 ### 来源校验与防污染机制
 - **来源版本跟踪（`ChatSourceVersions`）**：新问答与 AI 生成笔记会记录实际读过的记忆指纹、失效时间（`invalidAt`）与笔记修订时间；续问与自动检索只复用来源仍有效的记录。
 - **中途撤回保护**：生成过程中若某条记忆被删除或改写，应用立即停止采纳该结果；来源修改后依赖旧判断的 AI 笔记仍可在原位查看编辑，但不再进入 Agent 自动检索。
-- **双时态与显著性衰减**：`MemoryItem` 支持 `validFrom`、`invalidAt`、`supersededBy` 与显著性衰减（自动记忆 60 天半衰期、下限 `0.35`；用户手改与明确偏好免衰减）。
+- **双时态、显式类型与显著性衰减**：`MemoryItem` 显式持久化 `kind`（`preference` / `researchQuestion` / `paperObservation` / `automaticStatement` / `manual`，兼容旧库按字段确定性推断），支持 `validFrom`、`invalidAt`、`supersededBy` 与显著性衰减（自动记忆 60 天半衰期、下限 `0.35`；用户手改与明确偏好免衰减）。显著性权重同时作用于词项路径与语义路径（在 RRF 融合前对语义相似度同样乘以 `salienceWeight`）。注：`recordRecall` 仅在 `personalContext` 实际注入当轮请求时计入显著性，若因上下文预算不足被省略则不计入召回次数。
 - **乐观并发与用户优先**：`revise_memory` / `forget_memory` 校验 `expected_revision`；读者明确说出“记住/更正/忘掉某条”且目标唯一时优先走本地快速路径，模型绝不能覆盖用户手动修订。
 
 ---
@@ -36,8 +36,12 @@ PageWise 的研究记忆旨在清晰区分三件事：**「我收集了什么」
 ### 空闲记忆整理（`MemorySleep`）
 - **触发条件**：默认开启（可在「设置 → 研究记忆」关闭），应用前台运行、至少 2 分钟无读者操作、无进行中的对话/导入且非低电量模式时自动运行；模型调用按所选服务计费。
 - **整理范围**：每批最多 20 条待处理记录、8 条同范围既有记录与 12 条相关归纳（单条截断至 400 字），排除回答偏好类记录。
-- **安全写入与撤销**：模型可精炼、合并重复项、关联同题或并列冲突（容错解析 Markdown JSON 围栏），通过来源代次与修订校验后原子写入 SQLite 的 `memory_sleep` 表，立即供双入口助理复用（`effectiveSleepMemory`）。每个关联组的失效边界精确绑定到组内成员而非整批输入，避免修改无关记忆导致连坐失效；批次锚点召回按单条改变项分别查询语义近邻并 RRF 融合。完整保留原记录溯源与上一版整理快照，可在「设置 → 研究记忆」一键撤销上次归并；手动修订与明确偏好受保护。
-- **隐式阅读反馈与程序性自省（`ImplicitFeedbackEngine` & `AgentProceduralMemory`）**：纯本地零 LLM 成本的派生信号（存放在 `DerivedIndexes/implicit_feedback.json` 与 `DerivedIndexes/procedural_memory.json`），全程隐式维护、不向用户暴露额外配置或 Diff。带 30 天指数半衰期衰减与按书架（研究主题）隔离，静默统计读者对精读五色维度的打开/编辑/删除、检索词项/语义点击偏好（动态调节混合检索 RRF 权重），以及笔记回滚、工具参数校验失败等 L1→L2→L3 执行教训；样本充分后通过有界权重（`[0.75, 1.35]`）与非权威临时上下文提示微调精读与工具执行，不修改静态 System Prompt、不破坏 KV 前缀缓存，可在「设置 → 研究记忆 → 维护与检索」随时一键重置。
+- **安全写入与撤销**：模型可精炼、合并重复项、关联同题或并列冲突（容错解析 Markdown JSON 围栏），通过来源代次与修订校验后原子写入 SQLite 的 `memory_sleep` 表，立即供双入口助理复用（`effectiveSleepMemory`）。每个关联组的失效边界精确绑定到组内成员而非整批输入，避免修改无关记忆导致连坐失效；批次调度采用 `lastReviewedScope` 轮询游标防止大书库下小字典序书架长期饥饿其他书架；批次锚点召回按单条改变项分别查询语义近邻并 RRF 融合。完整保留原记录溯源、上一版整理快照与当次 `lastSupersededPairs`，在「设置 → 研究记忆」点击「撤销上次整理」时同步回滚派生关联与主库 `invalidAt`/`supersededBy`，令被替代旧记忆立即重新可召回；手动修订与明确偏好受保护。
+- **隐式阅读反馈与程序性自进化闭环（`ImplicitFeedbackEngine` & `AgentProceduralMemory`）**：参考 Reflexion、LangMem 与 Mem0 程序性记忆思路并适配本地单机约束，所有信号存放在 `DerivedIndexes/implicit_feedback.json` 与 `DerivedIndexes/procedural_memory.json`，全程隐式维护、由 actor 内部串行执行读-改-写原子落盘（消除并发快照覆盖竞态），不向用户暴露额外配置或 Diff：
+  - **检索与精读偏好隔离**：五色维度（`scopedDimensions`）与词项/语义点击偏好（`scopedRetrieval`）均带 30 天半衰期衰减并严格按书架隔离（有书架上下文时仅读该书架信号，无书架时回退全局），动态调节混合检索 RRF 权重（`[0.75, 1.35]`）。
+  - **L1 严格归因与静态词表 Allowlist**：仅收集可归因于 Agent 决策的信号（排除网络、超时、限流与权限策略拒绝的 `toolValidationError`、`noteRevisionRolledBack` 与失败后同问重试的 `assistantRetried`）；`target` 在写入与生成提示时双重校验静态 Allowlist（`AgentClient.knownToolNames` 及固定内部键 `note_review`/`answer_focus`），阻断任意模型输出或提示注入。
+  - **L2 跨轮次晋升门控与正向衰减闭环**：单轮内重复失败不立即晋升，同一教训须同时满足衰减权重 `>= 1.8` 且跨至少 `2` 个独立轮次（`distinctTurnIDs`）才晋升；工具或流程后续干净成功时通过 `recordPositiveOutcome` 自动衰减旧教训权重（`0.65×`），实现自愈退场；每条教训保留有界 `sourceEventIDs` 与 `id`，支持按教训或单条事件精确撤销。
+  - **L3 影子执行提示**：晋升教训仅作为非权威核对提示注入临时 `personalContext`，绝不修改静态 System Prompt、不破坏 KV 前缀缓存、不改变工具权限表，可在「设置 → 研究记忆 → 维护与检索」随时一键重置。
 
 ### 静默笔记整理（`NoteReview`）
 - **触发条件**：默认关闭，开启后可按 30 分钟至 1 天的间隔在空闲时运行，也可在设置页手动触发；与 `MemorySleep` 互斥。

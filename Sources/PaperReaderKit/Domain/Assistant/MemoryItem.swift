@@ -8,13 +8,36 @@ public struct MemoryItem: Identifiable, Codable, Sendable, Equatable {
         case paper(paperID: UUID)
     }
 
+    /// Explicit semantic kind of a memory record, persisted on new writes with deterministic
+    /// fallback for legacy rows that predate `storedKind`.
+    public enum Kind: String, Codable, Sendable, Equatable {
+        case preference
+        case researchQuestion
+        case paperObservation
+        case automaticStatement
+        case manual
+    }
+
     public private(set) var preference: ReaderPreference?
     public private(set) var correctionRevision: UUID?
-    public var isResponsePreference: Bool { preference != nil }
+    private var storedKind: Kind?
+
+    public var kind: Kind {
+        if let storedKind { return storedKind }
+        if preference != nil { return .preference }
+        if case .paper = librarySource { return .paperObservation }
+        if text.hasPrefix(Self.paperObservationPrefix) { return .paperObservation }
+        if evidenceFingerprint != nil { return .researchQuestion }
+        if text.hasPrefix(Self.automaticPrefix) { return .automaticStatement }
+        return .manual
+    }
+
+    public var isResponsePreference: Bool { kind == .preference || preference != nil }
 
     public init(preference: ReaderPreference, statement: String, sourceID: UUID, libraryTurn: Bool) {
         self.init(text: statement, sourceID: sourceID)
         self.preference = preference
+        self.storedKind = .preference
         if libraryTurn { librarySource = .reader(quote: statement) }
         originalFingerprint = Self.fingerprint(statement)
     }
@@ -71,6 +94,14 @@ public struct MemoryItem: Identifiable, Codable, Sendable, Equatable {
         return true
     }
 
+    /// Revert a previous consolidation supersedence so the memory becomes active and recallable again.
+    @discardableResult public mutating func unsupersede(expectedReplacement replacementID: UUID) -> Bool {
+        guard !deleted, invalidAt != nil, supersededBy == replacementID else { return false }
+        invalidAt = nil
+        supersededBy = nil
+        return true
+    }
+
     /// Create an agent-authored revision of an automatic memory while preserving its origin and
     /// unverified (`userEdited == false`) provenance so silent tool updates never masquerade as
     /// reader-edited endorsements.
@@ -82,6 +113,7 @@ public struct MemoryItem: Identifiable, Codable, Sendable, Equatable {
         item.id = id
         item.librarySource = original.librarySource
         item.preference = original.preference
+        item.storedKind = original.kind
         item.createdAt = date
         item.validFrom = date
         item.userEdited = false
@@ -139,6 +171,7 @@ public struct MemoryItem: Identifiable, Codable, Sendable, Equatable {
     /// A reading observation is grounded in the paper itself, not in a chat turn.
     public init(paperID: UUID, statement: String) {
         self.init(text: Self.paperObservationPrefix + statement, sourceID: paperID)
+        storedKind = .paperObservation
         librarySource = .paper(paperID: paperID)
         // Reading observations need the same tombstone behavior as automatic questions.
         originalFingerprint = Self.fingerprint(statement)
@@ -147,6 +180,7 @@ public struct MemoryItem: Identifiable, Codable, Sendable, Equatable {
     /// A statement proposed by an agent with an explicit reader/note source.
     public init(agentStatement: String, sourceID: UUID, source: LibrarySource?) {
         self.init(text: Self.automaticPrefix + agentStatement, sourceID: sourceID)
+        storedKind = .automaticStatement
         librarySource = source
     }
 
@@ -155,13 +189,19 @@ public struct MemoryItem: Identifiable, Codable, Sendable, Equatable {
         self.sourceID = sourceID
         self.validFrom = createdAt
         if text.hasPrefix(Self.automaticPrefix) {
+            storedKind = .automaticStatement
             originalFingerprint = Self.fingerprint(text)
             canonicalFingerprint = Self.canonicalHash(text)
+        } else if text.hasPrefix(Self.paperObservationPrefix) {
+            storedKind = .paperObservation
+        } else {
+            storedKind = .manual
         }
     }
 
     init(question: String, sourceID: UUID, source: LibrarySource, evidence: String) {
         self.init(text: Self.automaticPrefix + question, sourceID: sourceID)
+        storedKind = .researchQuestion
         librarySource = source
         evidenceFingerprint = Self.fingerprint(evidence)
     }

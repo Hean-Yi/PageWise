@@ -71,11 +71,12 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
     public var dimensions: [String: DimensionSignal] = [:]
     public var scopedDimensions: [String: [String: DimensionSignal]] = [:]
     public var retrieval = RetrievalSignal()
+    public var scopedRetrieval: [String: RetrievalSignal] = [:]
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case dimensions, scopedDimensions, retrieval
+        case dimensions, scopedDimensions, retrieval, scopedRetrieval
     }
 
     public init(from decoder: any Decoder) throws {
@@ -84,6 +85,8 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
         scopedDimensions =
             try container.decodeIfPresent([String: [String: DimensionSignal]].self, forKey: .scopedDimensions) ?? [:]
         retrieval = try container.decodeIfPresent(RetrievalSignal.self, forKey: .retrieval) ?? RetrievalSignal()
+        scopedRetrieval =
+            try container.decodeIfPresent([String: RetrievalSignal].self, forKey: .scopedRetrieval) ?? [:]
     }
 
     public var totalSignals: Int {
@@ -115,23 +118,40 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
         table[key] = signal
     }
 
-    public mutating func recordRetrievalClick(matchedLexical: Bool, matchedSemantic: Bool, at now: Date = Date()) {
+    public mutating func recordRetrievalClick(
+        matchedLexical: Bool, matchedSemantic: Bool, shelfID: UUID? = nil, at now: Date = Date()
+    ) {
         guard matchedLexical != matchedSemantic else { return }
         var decayed = retrieval.decayed(at: now)
         if matchedLexical { decayed.lexicalHits += 1 }
         if matchedSemantic { decayed.semanticHits += 1 }
         decayed.lastUpdatedAt = now
         retrieval = decayed
+        if let shelfID {
+            let key = shelfID.uuidString
+            var scoped = (scopedRetrieval[key] ?? RetrievalSignal()).decayed(at: now)
+            if matchedLexical { scoped.lexicalHits += 1 }
+            if matchedSemantic { scoped.semanticHits += 1 }
+            scoped.lastUpdatedAt = now
+            scopedRetrieval[key] = scoped
+        }
+    }
+
+    private func effectiveRetrieval(shelfID: UUID?, at now: Date) -> RetrievalSignal {
+        if let shelfID {
+            return (scopedRetrieval[shelfID.uuidString] ?? RetrievalSignal()).decayed(at: now)
+        }
+        return retrieval.decayed(at: now)
     }
 
     /// Bayesian-smoothed lexical RRF multiplier clamped to `[0.75, 1.35]`.
-    /// Stays at `1.0` until at least 4 decayed discriminative clicks have accumulated.
+    /// Stays at `1.0` until at least 4 decayed discriminative clicks have accumulated in the target scope.
     public var lexicalWeightMultiplier: Double {
-        lexicalWeightMultiplier(at: Date())
+        lexicalWeightMultiplier(shelfID: nil, at: Date())
     }
 
-    public func lexicalWeightMultiplier(at now: Date) -> Double {
-        let current = retrieval.decayed(at: now)
+    public func lexicalWeightMultiplier(shelfID: UUID? = nil, at now: Date = Date()) -> Double {
+        let current = effectiveRetrieval(shelfID: shelfID, at: now)
         guard current.total >= 4 else { return 1.0 }
         let prior = 4.0
         let ratio = (current.lexicalHits + prior) / (current.total + prior * 2.0)
@@ -140,11 +160,11 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
 
     /// Bayesian-smoothed semantic RRF multiplier clamped to `[0.75, 1.35]`.
     public var semanticWeightMultiplier: Double {
-        semanticWeightMultiplier(at: Date())
+        semanticWeightMultiplier(shelfID: nil, at: Date())
     }
 
-    public func semanticWeightMultiplier(at now: Date) -> Double {
-        let current = retrieval.decayed(at: now)
+    public func semanticWeightMultiplier(shelfID: UUID? = nil, at now: Date = Date()) -> Double {
+        let current = effectiveRetrieval(shelfID: shelfID, at: now)
         guard current.total >= 4 else { return 1.0 }
         let prior = 4.0
         let ratio = (current.semanticHits + prior) / (current.total + prior * 2.0)
@@ -201,8 +221,10 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
 }
 
 /// Disposable local store for `ImplicitFeedbackProfile` under `DerivedIndexes/implicit_feedback.json`.
+/// Serializes all read-modify-write mutations inside the actor so concurrent UI signals never lose updates.
 public actor ImplicitFeedbackStore {
     private let fileURL: URL
+    private var cached: ImplicitFeedbackProfile?
 
     public init(root: URL) {
         fileURL = root.appendingPathComponent("DerivedIndexes", isDirectory: true)
@@ -210,21 +232,57 @@ public actor ImplicitFeedbackStore {
     }
 
     public func load() -> ImplicitFeedbackProfile {
+        if let cached { return cached }
         guard let data = try? Data(contentsOf: fileURL),
             let profile = try? JSONDecoder().decode(ImplicitFeedbackProfile.self, from: data)
-        else { return ImplicitFeedbackProfile() }
+        else {
+            let empty = ImplicitFeedbackProfile()
+            cached = empty
+            return empty
+        }
+        cached = profile
         return profile
     }
 
     public func save(_ profile: ImplicitFeedbackProfile) {
+        cached = profile
+        persist(profile)
+    }
+
+    @discardableResult
+    public func recordDimension(
+        _ dimension: CloseReadingDimension, event: ImplicitFeedbackProfile.DimensionEvent,
+        shelfID: UUID? = nil, at now: Date = Date()
+    ) -> ImplicitFeedbackProfile {
+        var current = load()
+        current.recordDimension(dimension, event: event, shelfID: shelfID, at: now)
+        cached = current
+        persist(current)
+        return current
+    }
+
+    @discardableResult
+    public func recordRetrievalClick(
+        matchedLexical: Bool, matchedSemantic: Bool, shelfID: UUID? = nil, at now: Date = Date()
+    ) -> ImplicitFeedbackProfile {
+        var current = load()
+        current.recordRetrievalClick(
+            matchedLexical: matchedLexical, matchedSemantic: matchedSemantic, shelfID: shelfID, at: now)
+        cached = current
+        persist(current)
+        return current
+    }
+
+    public func reset() {
+        cached = ImplicitFeedbackProfile()
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    private func persist(_ profile: ImplicitFeedbackProfile) {
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(profile) {
             try? data.write(to: fileURL, options: .atomic)
         }
-    }
-
-    public func reset() {
-        try? FileManager.default.removeItem(at: fileURL)
     }
 }

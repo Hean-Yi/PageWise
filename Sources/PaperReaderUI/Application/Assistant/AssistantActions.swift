@@ -228,8 +228,8 @@ extension ReaderModel {
                 ? try await researchMemory.relevant(
                     to: question, paperID: paper.id, shelfID: shelfID,
                     scope: memoryScope, state: state,
-                    lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier,
-                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier)
+                    lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: shelfID),
+                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier(shelfID: shelfID))
                 : []
             let style = preferences(for: question, paperID: paper.id, overrides: overrides)
             guard lastPaperDeletion[paper.id] == deletion else { return }
@@ -694,10 +694,11 @@ extension ReaderModel {
                 guard useMemory else { throw ReaderError.message("本轮已跳过个人记忆。") }
                 let others = state.papers.filter { $0.id != paper.id && !pendingImportIDs.contains($0.id) }
                 guard !others.isEmpty else { return .searchLibrary([]) }
+                let paperShelfID = state.paperShelfIDs[paper.id.uuidString]
                 let matches = try await paperSearchIndex.search(
                     query, papers: others, limit: 5,
-                    lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier,
-                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier)
+                    lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: paperShelfID),
+                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier(shelfID: paperShelfID))
                 try Task.checkCancellation()
                 let resolved = matches.compactMap { hit -> PaperAssistantToolOutcome.LibraryHit? in
                     guard !hit.excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -862,6 +863,8 @@ extension ReaderModel {
                     sources.removeMemory(oldID)
                 }
                 return "{\"ok\":true,\"memory_id\":\"\(replacementID.uuidString)\"}"
+            case .unsupersede(let oldID, _):
+                return "{\"ok\":true,\"memory_id\":\"\(oldID.uuidString)\"}"
             }
         }
     }

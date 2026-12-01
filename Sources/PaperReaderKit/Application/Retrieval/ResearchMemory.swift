@@ -208,10 +208,20 @@ public actor ResearchMemory {
         guard hasModel && !broad else { return Array(lexical.prefix(5)) }
         let found = try await semantic.matches(
             query, passages: passages, allowed: Set(passages.map(\.sourceID)), limit: 12)
-        let ordered = SemanticPassageIndex.fused(
-            lexical: Array(lexical.prefix(12)).map(\.id), semantic: found.map(\.passage.sourceID),
-            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
         let byID = Dictionary(uniqueKeysWithValues: scopedActive.map { ($0.id, $0) })
+        // Apply salience decay to semantic candidates as well so stale memories cannot outrank
+        // fresher or frequently-recalled memories on raw cosine similarity alone.
+        let salienceAdjustedSemantic =
+            found
+            .compactMap { hit -> (id: UUID, score: Double)? in
+                guard let memory = byID[hit.passage.sourceID] else { return nil }
+                return (memory.id, Double(hit.score) * memory.salienceWeight(at: now))
+            }
+            .sorted { $0.score > $1.score }
+            .map(\.id)
+        let ordered = SemanticPassageIndex.fused(
+            lexical: Array(lexical.prefix(12)).map(\.id), semantic: salienceAdjustedSemantic,
+            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
         return ordered.prefix(5).compactMap { byID[$0] }
     }
 

@@ -273,11 +273,61 @@ private actor ScriptedPaperToolTransport: HTTPTransport {
     #expect(consolidated.canUndoConsolidation)
 
     let undone = try await sleepStore.undoLastConsolidation()
-    let restored = try #require(undone)
+    let restored = try #require(undone).edition
     #expect(restored.connections.isEmpty)
     #expect(!restored.canUndoConsolidation)
     let reloaded = try await sleepStore.load()
     #expect(reloaded.connections.isEmpty)
+}
+
+@Test @MainActor func undoingSleepConsolidationRestoresSupersededMemoryToRecallableActiveState() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+
+    var older = MemoryItem(
+        agentStatement: "优先对比稀疏注意力在长上下文的显存占用", sourceID: UUID(),
+        source: .reader(quote: "优先对比稀疏注意力"))
+    older.createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+    older.validFrom = older.createdAt
+    var newer = MemoryItem(
+        agentStatement: "现在改为重点评估线性注意力在长上下文的吞吐", sourceID: UUID(),
+        source: .reader(quote: "改为重点评估线性注意力"))
+    newer.createdAt = Date(timeIntervalSince1970: 1_700_100_000)
+    newer.validFrom = newer.createdAt
+    var protectedEdited = MemoryItem(
+        agentStatement: "手工保留的核心基线假设", sourceID: UUID(), source: .reader(quote: "核心基线"))
+    protectedEdited.createdAt = Date(timeIntervalSince1970: 1_700_000_500)
+    protectedEdited.userEdited = true
+    reader.state.memories = [older, newer, protectedEdited]
+    _ = await reader.save()
+
+    let olderID = older.id
+    let newerID = newer.id
+    let sleepStore = MemorySleepStore(store: reader.store)
+    let consolidated = try await sleepStore.run { _ in
+        #"{"groups":[{"kind":"superseded","members":["\#(olderID.uuidString)","\#(newerID.uuidString)"],"current":"\#(newerID.uuidString)","summary":"已转向评估线性注意力吞吐"}]}"#
+    }
+    let applied = await reader.applySleepSupersedence(consolidated)
+    #expect(applied == 1)
+    let supersededOlder = try #require(reader.state.memories.first { $0.id == olderID })
+    #expect(supersededOlder.invalidAt != nil && supersededOlder.supersededBy == newerID)
+    let recallWhileSuperseded = try await reader.researchMemory.relevant(to: "稀疏注意力 显存", state: reader.state)
+    #expect(!recallWhileSuperseded.contains { $0.id == olderID })
+
+    // Undo consolidation -> must revert BOTH connections AND main MemoryItem invalidAt/supersededBy.
+    let undoResult = try #require(try await sleepStore.undoLastConsolidation())
+    #expect(undoResult.revertedSuperseded == [.init(oldID: olderID, replacementID: newerID)])
+    // Include an already-active/nonexistent pair to verify partial-failure idempotent recovery.
+    let mixedPairs = undoResult.revertedSuperseded + [.init(oldID: UUID(), replacementID: newerID)]
+    let revertedCount = await reader.revertSleepSupersedence(mixedPairs)
+    #expect(revertedCount == 1)
+
+    let restoredOlder = try #require(reader.state.memories.first { $0.id == olderID })
+    #expect(restoredOlder.isActive && restoredOlder.invalidAt == nil && restoredOlder.supersededBy == nil)
+    let recallAfterUndo = try await reader.researchMemory.relevant(to: "稀疏注意力 显存", state: reader.state)
+    #expect(recallAfterUndo.contains { $0.id == olderID })
 }
 
 @Test func bibTeXFormatterFormatsEntryAndExtractsClipboardIdentifiers() {

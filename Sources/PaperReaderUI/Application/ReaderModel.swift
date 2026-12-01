@@ -291,29 +291,57 @@ public final class ReaderModel {
         _ dimension: CloseReadingDimension, event: ImplicitFeedbackProfile.DimensionEvent, paperID: UUID? = nil
     ) {
         let shelfID = paperID.flatMap { state.paperShelfIDs[$0.uuidString] }
-        implicitFeedbackProfile.recordDimension(dimension, event: event, shelfID: shelfID)
-        let snapshot = implicitFeedbackProfile
+        let now = Date()
+        implicitFeedbackProfile.recordDimension(dimension, event: event, shelfID: shelfID, at: now)
         let store = implicitFeedback
-        Task(priority: .utility) { await store.save(snapshot) }
+        Task(priority: .utility) {
+            await store.recordDimension(dimension, event: event, shelfID: shelfID, at: now)
+        }
     }
 
-    public func recordImplicitRetrievalClick(matchedLexical: Bool?, matchedSemantic: Bool?) {
+    public func recordImplicitRetrievalClick(
+        matchedLexical: Bool?, matchedSemantic: Bool?, paperID: UUID? = nil, shelfID: UUID? = nil
+    ) {
         guard let matchedLexical, let matchedSemantic, matchedLexical != matchedSemantic else { return }
+        let resolvedShelf = shelfID ?? paperID.flatMap { state.paperShelfIDs[$0.uuidString] } ?? activeShelfID
+        let now = Date()
         implicitFeedbackProfile.recordRetrievalClick(
-            matchedLexical: matchedLexical, matchedSemantic: matchedSemantic)
-        let snapshot = implicitFeedbackProfile
+            matchedLexical: matchedLexical, matchedSemantic: matchedSemantic, shelfID: resolvedShelf, at: now)
         let store = implicitFeedback
-        Task(priority: .utility) { await store.save(snapshot) }
+        Task(priority: .utility) {
+            await store.recordRetrievalClick(
+                matchedLexical: matchedLexical, matchedSemantic: matchedSemantic, shelfID: resolvedShelf, at: now)
+        }
     }
 
     public func recordProceduralSignal(
+        _ kind: AgentProceduralProfile.SignalKind, shelfID: UUID? = nil, target: String,
+        turnID: UUID = UUID()
+    ) {
+        let scope = shelfID.map { "shelf:" + $0.uuidString } ?? "global"
+        let now = Date()
+        let eventID = UUID()
+        guard
+            proceduralProfile.record(
+                kind, scopeKey: scope, target: target, turnID: turnID, eventID: eventID, at: now) != nil
+        else { return }
+        let store = proceduralMemory
+        Task(priority: .utility) {
+            await store.record(kind, scopeKey: scope, target: target, turnID: turnID, eventID: eventID, at: now)
+        }
+    }
+
+    public func recordProceduralPositiveOutcome(
         _ kind: AgentProceduralProfile.SignalKind, shelfID: UUID? = nil, target: String
     ) {
         let scope = shelfID.map { "shelf:" + $0.uuidString } ?? "global"
-        proceduralProfile.record(kind, scopeKey: scope, target: target)
-        let snapshot = proceduralProfile
+        guard proceduralProfile.hasActiveLesson(kind, scopeKey: scope, target: target) else { return }
+        let now = Date()
+        proceduralProfile.recordPositiveOutcome(kind, scopeKey: scope, target: target, at: now)
         let store = proceduralMemory
-        Task(priority: .utility) { await store.save(snapshot) }
+        Task(priority: .utility) {
+            await store.recordPositiveOutcome(kind, scopeKey: scope, target: target, at: now)
+        }
     }
 
     public func resetImplicitFeedback() {

@@ -123,19 +123,22 @@ final class MemorySleepSession {
         interrupt()
     }
 
-    func undoLastConsolidation() {
+    func undoLastConsolidation(reader: ReaderModel? = nil) {
         guard !running, edition.canUndoConsolidation else { return }
         running = true
         message = nil
-        job = Task(priority: .userInitiated) { [weak self] in
+        job = Task(priority: .userInitiated) { [weak self, weak reader] in
             guard let self else { return }
             defer {
                 running = false
                 job = nil
             }
-            if let restored = try? await index.undoLastConsolidation() {
-                edition = restored
-                warmSummaryIndex(for: restored)
+            if let undone = try? await index.undoLastConsolidation() {
+                if let reader, !undone.revertedSuperseded.isEmpty {
+                    await reader.revertSleepSupersedence(undone.revertedSuperseded)
+                }
+                edition = undone.edition
+                warmSummaryIndex(for: undone.edition)
                 message = "已撤销上次记忆整理"
             } else {
                 message = "当前没有可撤销的整理记录"

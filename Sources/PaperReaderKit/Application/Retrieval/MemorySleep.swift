@@ -12,19 +12,56 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
         public var current: UUID?
     }
 
+    public struct SupersededPair: Codable, Equatable, Hashable, Sendable {
+        public let oldID: UUID
+        public let replacementID: UUID
+
+        public init(oldID: UUID, replacementID: UUID) {
+            self.oldID = oldID
+            self.replacementID = replacementID
+        }
+    }
+
     public private(set) var revision: UUID?
     public private(set) var connections: [Connection] = []
     private var previousConnections: [Connection]?
+    private var lastSupersededPairs: [SupersededPair]?
     private var versions: [UUID: Data] = [:]
     private var reviewed: Set<UUID> = []
     private var retryOnce: Set<UUID>?
+    private var lastReviewedScope: String?
     public var hasPendingReview: Bool { reviewed.count < versions.count }
     public var canUndoConsolidation: Bool { previousConnections != nil }
+
+    /// Superseded `(oldID, replacementID)` pairs captured at consolidation time so they survive
+    /// subsequent `reconcile` passes after main records are marked `invalidAt`.
+    public var undoableSupersededPairs: [SupersededPair] {
+        if let lastSupersededPairs { return lastSupersededPairs }
+        guard let previous = previousConnections else { return [] }
+        let priorPairs = Self.supersededPairs(in: previous)
+        let currentPairs = Self.supersededPairs(in: connections)
+        return Array(currentPairs.subtracting(priorPairs)).sorted {
+            if $0.oldID != $1.oldID { return $0.oldID.uuidString < $1.oldID.uuidString }
+            return $0.replacementID.uuidString < $1.replacementID.uuidString
+        }
+    }
+
+    private static func supersededPairs(in list: [Connection]) -> Set<SupersededPair> {
+        var result = Set<SupersededPair>()
+        for group in list where group.kind == .superseded {
+            guard let current = group.current else { continue }
+            for member in group.members where member != current {
+                result.insert(SupersededPair(oldID: member, replacementID: current))
+            }
+        }
+        return result
+    }
 
     public mutating func undoLastConsolidation() -> Bool {
         guard let previous = previousConnections else { return false }
         connections = previous
         previousConnections = nil
+        lastSupersededPairs = nil
         revision = UUID()
         return true
     }
@@ -161,9 +198,11 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
     func batch(_ items: [MemoryItem], state: LibraryState, semantic: SemanticPassageIndex? = nil) async -> [Candidate] {
         guard hasPendingReview else { return [] }
         let remaining = items.filter { !reviewed.contains($0.id) }
-        guard let first = remaining.first else { return [] }
+        guard !remaining.isEmpty else { return [] }
         let origins = ResearchMemoryOrigins(state: state, for: items)
-        let targetScope = Self.scopeKey(for: first, origins: origins, state: state).key
+        let pendingScopes = Array(Set(remaining.map { Self.scopeKey(for: $0, origins: origins, state: state).key }))
+            .sorted()
+        guard let targetScope = Self.nextFairScope(in: pendingScopes, after: lastReviewedScope) else { return [] }
         let changed = Array(
             remaining.filter { Self.scopeKey(for: $0, origins: origins, state: state).key == targetScope }.prefix(20))
         let earlier = items.filter {
@@ -228,6 +267,14 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
         }.prefix(8).map(\.item)
     }
 
+    static func nextFairScope(in sortedScopes: [String], after last: String?) -> String? {
+        guard !sortedScopes.isEmpty else { return nil }
+        if let last, let next = sortedScopes.first(where: { $0 > last }) {
+            return next
+        }
+        return sortedScopes.first
+    }
+
     /// A service may return a malformed response or suggest only nonexistent records.
     /// Give each unchanged input one additional attempt, even after an app restart.
     private mutating func finishReview(_ batch: [Candidate], accepted: Bool) {
@@ -238,6 +285,9 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
         retries.formUnion(pending.subtracting(finished))
         retries.subtract(finished)
         retryOnce = retries.isEmpty ? nil : retries
+        if let scope = batch.first?.scope {
+            lastReviewedScope = scope
+        }
     }
 
     /// Extract a JSON object payload even when a lightweight model wraps it in Markdown code fences
@@ -336,6 +386,11 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
         }
         if before != connections {
             previousConnections = before
+            let addedSuperseded = Self.supersededPairs(in: connections).subtracting(Self.supersededPairs(in: before))
+            lastSupersededPairs = Array(addedSuperseded).sorted {
+                if $0.oldID != $1.oldID { return $0.oldID.uuidString < $1.oldID.uuidString }
+                return $0.replacementID.uuidString < $1.replacementID.uuidString
+            }
             revision = UUID()
         }
         finishReview(batch, accepted: accepted)
@@ -372,19 +427,25 @@ public actor MemorySleepStore {
         return edition
     }
 
-    public func undoLastConsolidation() async throws -> MemorySleepEdition? {
+    public struct UndoResult: Sendable, Equatable {
+        public let edition: MemorySleepEdition
+        public let revertedSuperseded: [MemorySleepEdition.SupersededPair]
+    }
+
+    public func undoLastConsolidation() async throws -> UndoResult? {
         guard let (_, revision) = await store.committedResearchState() else { return nil }
         let previousBytes = try await store.readResearchCheckpoint(.sleep)
         guard let previousBytes,
-            var edition = try? JSONDecoder().decode(MemorySleepEdition.self, from: previousBytes),
-            edition.undoLastConsolidation()
+            var edition = try? JSONDecoder().decode(MemorySleepEdition.self, from: previousBytes)
         else { return nil }
+        let reverted = edition.undoableSupersededPairs
+        guard edition.undoLastConsolidation() else { return nil }
         let payload = try JSONEncoder().encode(edition)
         guard
             try await store.publishResearchCheckpoint(
                 payload, revision: revision, table: .sleep, previousPayload: previousBytes)
         else { return nil }
-        return edition
+        return UndoResult(edition: edition, revertedSuperseded: reverted)
     }
 
     public func run(review: Review? = nil) async throws -> MemorySleepEdition {

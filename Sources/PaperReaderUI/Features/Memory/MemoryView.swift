@@ -196,7 +196,7 @@ struct MemoryView: View {
                                 Button("停止") { sleep.interrupt() }.buttonStyle(.borderless).font(.caption)
                             } else {
                                 if sleep.edition.canUndoConsolidation {
-                                    Button("撤销上次整理") { sleep.undoLastConsolidation() }
+                                    Button("撤销上次整理") { sleep.undoLastConsolidation(reader: model) }
                                         .buttonStyle(.borderless).font(.caption)
                                         .foregroundStyle(ReaderTheme.muted)
                                 }

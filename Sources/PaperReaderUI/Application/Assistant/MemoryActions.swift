@@ -8,6 +8,7 @@ struct MemoryRecordMutation {
             replacementID: UUID = UUID(), at: Date = Date())
         case forget(id: UUID, expectedRevision: String? = nil, allowUserEdited: Bool = false)
         case supersede(oldID: UUID, replacementID: UUID, at: Date = Date())
+        case unsupersede(oldID: UUID, expectedReplacementID: UUID)
     }
 
     let operation: Operation
@@ -15,7 +16,9 @@ struct MemoryRecordMutation {
 
     var memoryID: UUID {
         switch operation {
-        case .revise(let id, _, _, _, _, _), .forget(let id, _, _), .supersede(let id, _, _): id
+        case .revise(let id, _, _, _, _, _), .forget(let id, _, _), .supersede(let id, _, _),
+            .unsupersede(let id, _):
+            id
         }
     }
 
@@ -23,7 +26,7 @@ struct MemoryRecordMutation {
         switch operation {
         case .revise(_, _, _, _, let replacementID, _): replacementID
         case .supersede(_, let replacementID, _): replacementID
-        case .forget: nil
+        case .forget, .unsupersede: nil
         }
     }
 
@@ -32,6 +35,7 @@ struct MemoryRecordMutation {
         case .revise: "revise"
         case .forget: "forget"
         case .supersede: "supersede"
+        case .unsupersede: "unsupersede"
         }
     }
 
@@ -67,6 +71,9 @@ struct MemoryRecordMutation {
                 state.memories[index].isActive, !state.memories[index].userEdited
             else { return false }
             return state.memories[index].supersede(by: replacementID, at: date)
+        case .unsupersede(let oldID, let expectedReplacementID):
+            guard let index = state.memories.firstIndex(where: { $0.id == oldID }) else { return false }
+            return state.memories[index].unsupersede(expectedReplacement: expectedReplacementID)
         }
     }
 }
@@ -266,20 +273,42 @@ extension ReaderModel {
 
     /// Materialize consolidated `superseded` sleep decisions onto the main `MemoryItem` records so
     /// direct retrieval and settings immediately reflect the bi-temporal `invalidAt` window.
-    func applySleepSupersedence(_ edition: MemorySleepEdition, at now: Date = Date()) async {
+    @discardableResult
+    func applySleepSupersedence(_ edition: MemorySleepEdition, at now: Date = Date()) async -> Int {
         let superseded = edition.recallConnections(for: state.memories).filter {
             $0.kind == .superseded && $0.current != nil
         }
-        guard !superseded.isEmpty else { return }
+        guard !superseded.isEmpty else { return 0 }
+        var applied = 0
         for group in superseded {
             guard let currentID = group.current else { continue }
             for memberID in group.members where memberID != currentID {
                 let mutation = MemoryRecordMutation(
                     operation: .supersede(oldID: memberID, replacementID: currentID, at: now),
                     auditTrigger: "memory_sleep:\(currentID.uuidString)")
-                _ = await save(cancellable: true, memoryMutation: mutation)
+                if await save(cancellable: true, memoryMutation: mutation) {
+                    applied += 1
+                }
             }
         }
+        return applied
+    }
+
+    /// Roll back main `MemoryItem` supersedence flags created by the consolidation being undone so
+    /// restored memories immediately become active and recallable again.
+    @discardableResult
+    func revertSleepSupersedence(_ pairs: [MemorySleepEdition.SupersededPair]) async -> Int {
+        guard !pairs.isEmpty else { return 0 }
+        var restored = 0
+        for pair in pairs {
+            let mutation = MemoryRecordMutation(
+                operation: .unsupersede(oldID: pair.oldID, expectedReplacementID: pair.replacementID),
+                auditTrigger: "memory_sleep_undo:\(pair.replacementID.uuidString)")
+            if await save(cancellable: true, memoryMutation: mutation) {
+                restored += 1
+            }
+        }
+        return restored
     }
 }
 

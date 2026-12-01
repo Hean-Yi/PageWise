@@ -258,6 +258,8 @@ public struct AgentClient: AgentCompleting {
         }
         var choices: [Choice]
     }
+    public static let knownToolNames: Set<String> = Set(Tool.definitions.map(\.function.name))
+
     struct Tool: Encodable {
         struct Property: Encodable {
             struct Items: Encodable {

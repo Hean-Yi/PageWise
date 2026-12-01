@@ -377,10 +377,11 @@ extension LibraryAgent {
             onSubject(query)
             let limit = min(max(0, limits.maxResults), 20)
             let papers = reader.state.papers.filter { !reader.pendingImportIDs.contains($0.id) }
+            let activeShelf = reader.activeShelfID
             let matches = try await reader.paperSearchIndex.search(
                 query, papers: papers, limit: limit + 1,
-                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier,
-                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier)
+                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: activeShelf),
+                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier(shelfID: activeShelf))
             try check(epoch)
             let pageCounts = Dictionary(
                 reader.state.papers.lazy.filter { !self.reader.pendingImportIDs.contains($0.id) }.map {
@@ -831,8 +832,8 @@ extension LibraryAgent {
             let found = try await reader.researchMemory.relevant(
                 to: query, paperID: scopePaperID, shelfID: scopeShelfID, scope: scope, state: reader.state,
                 excluding: reader.pendingImportIDs,
-                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier,
-                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier)
+                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: scopeShelfID),
+                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier(shelfID: scopeShelfID))
             try check(epoch)
             let effective = try await reader.effectiveSleepMemory(
                 question: query, paperID: scopePaperID, recalled: found, scope: scope)
