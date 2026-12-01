@@ -156,14 +156,6 @@ public final class LibraryAgent {
             return
         }
         var turn = AgentTurn(question: question)
-        if cardID == nil,
-            let response = reader.respondToMemoryCommand(question)
-                ?? reader.respondToRememberCommand(question, turnID: turn.id)
-        {
-            turn.answer = response
-            turns.append(turn)
-            return
-        }
         turn.referencedCardID = cardID
         turn.referencedCardTitle = reference?.displayTitle
         if let clarificationID { updateTurn(clarificationID) { $0.clarification?.reply = question } }
@@ -456,6 +448,20 @@ public final class LibraryAgent {
             try check(epoch)
             updateTurn(turnID) { $0.answer = reply }
             return
+        }
+        if reference == nil {
+            let memoryReply = await reader.respondToMemoryCommand(ownQuestion)
+            let localReply: String? =
+                if let memoryReply {
+                    memoryReply
+                } else {
+                    await reader.respondToRememberCommand(ownQuestion, turnID: turnID)
+                }
+            if let localReply {
+                try check(epoch)
+                updateTurn(turnID) { $0.answer = localReply }
+                return
+            }
         }
         // A private turn temporarily detaches the replay buffer. Its completion or cancellation
         // must not erase the reader’s earlier conversation or inject this exchange into later turns.

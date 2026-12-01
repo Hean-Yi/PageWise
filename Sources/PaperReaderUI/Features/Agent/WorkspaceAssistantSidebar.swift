@@ -28,7 +28,7 @@ struct WorkspaceAssistantSidebar: View {
     @Binding var agentDraft: String
     var showsCloseButton = false
     var onClose: (() -> Void)?
-    let openSettings: () -> Void
+    let openSettings: ((@MainActor () -> Void)?) -> Void
     let didNavigate: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -136,7 +136,9 @@ struct WorkspaceAssistantSidebar: View {
                     if model.isModelReadyForRequests {
                         Task { await model.summarize() }
                     } else {
-                        openSettings()
+                        openSettings {
+                            Task { await model.summarize() }
+                        }
                     }
                 }, didNavigate: didNavigate)
         case .paper:
@@ -144,7 +146,10 @@ struct WorkspaceAssistantSidebar: View {
                 model: model, question: $question, openSettings: openSettings, didNavigate: didNavigate,
                 relatedPapers: {
                     guard model.isModelReadyForRequests else {
-                        openSettings()
+                        openSettings {
+                            select(.library)
+                            agent.findRelatedToCurrentPaper()
+                        }
                         return
                     }
                     select(.library)

@@ -24,7 +24,7 @@
 
         let host = NSHostingView(
             rootView: LibraryAgentView(
-                agent: agent, model: reader, draft: .constant(""), openSettings: {}, didNavigate: {}))
+                agent: agent, model: reader, draft: .constant(""), openSettings: { _ in }, didNavigate: {}))
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 350, height: 500),
             styleMask: [.borderless], backing: .buffered, defer: false)

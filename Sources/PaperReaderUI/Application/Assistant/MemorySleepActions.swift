@@ -67,7 +67,7 @@ final class MemorySleepSession {
         interrupt()
     }
 
-    func endForegroundWork() { foregroundWork -= 1 }
+    func endForegroundWork() { foregroundWork = max(0, foregroundWork - 1) }
 
     func interrupt() {
         job?.cancel()

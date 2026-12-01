@@ -69,13 +69,10 @@ import Testing
         MemoryItem(text: "旧的延迟比较记录", sourceID: UUID()),
     ]
     let forgetStart = ContinuousClock.now
-    let ambiguous = reader.respondToMemoryCommand("忘掉旧的比较记录。")
+    let ambiguous = await reader.respondToMemoryCommand("忘掉旧的比较记录。")
     let ambiguousMs = (ContinuousClock.now - forgetStart).components
-    let unique = reader.respondToMemoryCommand("忘掉旧的吞吐量比较记录。")
+    let unique = await reader.respondToMemoryCommand("忘掉旧的吞吐量比较记录。")
     let uniqueMs = (ContinuousClock.now - forgetStart).components
-    for _ in 0..<100 where (try? await reader.store.memoryAuditCount()) != 1 {
-        try await Task.sleep(for: .milliseconds(10))
-    }
     print(
         "QUALITY_FORGET",
         "ambiguous_handled_locally", ambiguous != nil,

@@ -15,7 +15,7 @@ extension CloseReadingDimension {
 
 struct CloseReadingControl: View {
     let model: ReaderModel
-    let openSettings: () -> Void
+    let openSettings: ((@MainActor () -> Void)?) -> Void
     @State private var legend = false
 
     var body: some View {
@@ -35,7 +35,9 @@ struct CloseReadingControl: View {
                 } else {
                     Button {
                         if model.existingCloseReading(for: id) == nil && !model.isModelReadyForRequests {
-                            openSettings()
+                            openSettings {
+                                Task { await model.showCloseReading(id) }
+                            }
                         } else {
                             Task { await model.showCloseReading(id) }
                         }

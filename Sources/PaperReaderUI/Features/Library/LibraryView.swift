@@ -387,8 +387,9 @@ public struct LibraryView: View {
                         onClose: {
                             withAnimation(ReaderMotion.sidebar(reduceMotion)) { self.assistantTab = nil }
                         },
-                        openSettings: {
+                        openSettings: { continuation in
                             settingsHint = "请先选择模型服务并保存 API 密钥，即可使用助读与精读功能。"
+                            pendingSettingsAction = continuation
                             showSettings = true
                         },
                         didNavigate: {
@@ -805,9 +806,11 @@ private struct LibraryWindowChrome: ViewModifier {
                 }
             }
             .dropDestination(for: URL.self) { urls, _ in
-                let pdfs = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
-                guard !pdfs.isEmpty else { return false }
-                onDropPDFs(pdfs)
+                let supported = urls.filter {
+                    $0.isFileURL && ["pdf", "bib"].contains($0.pathExtension.lowercased())
+                }
+                guard !supported.isEmpty else { return false }
+                onDropPDFs(supported)
                 return true
             } isTargeted: { targeted in
                 withAnimation(ReaderMotion.feedback(reduceMotion)) { dragTarget = targeted }

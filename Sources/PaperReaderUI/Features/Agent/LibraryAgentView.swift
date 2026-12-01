@@ -5,7 +5,7 @@ struct LibraryAgentView: View {
     @Bindable var agent: LibraryAgent
     @Bindable var model: ReaderModel
     @Binding var draft: String
-    let openSettings: () -> Void
+    let openSettings: ((@MainActor () -> Void)?) -> Void
     let didNavigate: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var composerFocused: Bool
@@ -51,7 +51,7 @@ struct LibraryAgentView: View {
                     Image(systemName: "slider.horizontal.3").foregroundStyle(ReaderTheme.accent)
                     Text("配置模型服务后即可使用科研助理").font(.caption).foregroundStyle(ReaderTheme.muted)
                     Spacer(minLength: 4)
-                    Button("去设置", action: openSettings)
+                    Button("去设置") { openSettings(nil) }
                         .buttonStyle(.borderless).font(.caption.weight(.medium))
                 }
                 .padding(11)
@@ -106,13 +106,15 @@ struct LibraryAgentView: View {
                 onRemove: { agent.togglePinnedPaper($0) })
             if agent.pinnedPaperIDs.count >= 2 && !agent.isRunning {
                 Button {
+                    let comparePrompt =
+                        "请基于我通过 @ 选定的这几篇论文，分别核对原文后生成一张结构化 Markdown 对比矩阵表，列明：研究问题、核心方法、数据集与实验设置、关键量化指标、主要局限与适用边界，最后总结它们之间的联系与分歧。"
                     guard isConfigured else {
-                        openSettings()
+                        openSettings {
+                            agent.send(comparePrompt)
+                        }
                         return
                     }
-                    agent.send(
-                        "请基于我通过 @ 选定的这几篇论文，分别核对原文后生成一张结构化 Markdown 对比矩阵表，列明：研究问题、核心方法、数据集与实验设置、关键量化指标、主要局限与适用边界，最后总结它们之间的联系与分歧。"
-                    )
+                    agent.send(comparePrompt)
                 } label: {
                     Label("生成多篇对比矩阵", systemImage: "tablecells")
                         .font(.caption.weight(.medium))
@@ -211,11 +213,16 @@ struct LibraryAgentView: View {
     private func send() {
         let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty, !agent.isRunning else { return }
+        let followUpID = agent.followUpCard?.id
         guard isConfigured else {
-            openSettings()
+            openSettings {
+                guard !agent.isRunning else { return }
+                agent.send(question, referencing: followUpID)
+                if agent.isRunning { draft = "" }
+            }
             return
         }
-        agent.send(question, referencing: agent.followUpCard?.id)
+        agent.send(question, referencing: followUpID)
         if agent.isRunning { draft = "" }
     }
 }

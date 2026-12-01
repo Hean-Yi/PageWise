@@ -98,7 +98,7 @@ public struct AgentProfile: Sendable {
 }
 
 /// Shared concurrent/sequential batch dispatcher used by all Agent profiles.
-/// Runs read-only calls concurrently even in mixed batches, then runs write calls sequentially,
+/// Runs contiguous read-only segments concurrently while treating write calls as causal barriers,
 /// always preserving the original call order in the returned outcomes.
 @MainActor
 public enum AgentBatchDispatcher {
@@ -112,15 +112,28 @@ public enum AgentBatchDispatcher {
             try Task.checkCancellation()
             return [try await run(0, first)]
         }
-        let readOnlyIndices = calls.indices.filter {
-            AgentToolConcurrency.readOnlyTools.contains(calls[$0].function.name)
-        }
-        if canRunConcurrently && readOnlyIndices.count > 1 {
-            let serialIndices = calls.indices.filter {
-                !AgentToolConcurrency.readOnlyTools.contains(calls[$0].function.name)
+        guard canRunConcurrently else {
+            var sequential: [Outcome] = []
+            sequential.reserveCapacity(calls.count)
+            for (index, call) in calls.enumerated() {
+                try Task.checkCancellation()
+                sequential.append(try await run(index, call))
             }
-            var ordered = [Outcome?](repeating: nil, count: calls.count)
-            let tasks = readOnlyIndices.map { index in
+            return sequential
+        }
+        var ordered = [Outcome?](repeating: nil, count: calls.count)
+        var readSegment: [Int] = []
+
+        func flushReadSegment() async throws {
+            guard !readSegment.isEmpty else { return }
+            let segment = readSegment
+            readSegment.removeAll(keepingCapacity: true)
+            if segment.count == 1, let index = segment.first {
+                try Task.checkCancellation()
+                ordered[index] = try await run(index, calls[index])
+                return
+            }
+            let tasks = segment.map { index in
                 let call = calls[index]
                 return (
                     index,
@@ -136,20 +149,20 @@ public enum AgentBatchDispatcher {
             } onCancel: {
                 for (_, task) in tasks { task.cancel() }
             }
-            for index in serialIndices {
+        }
+
+        for index in calls.indices {
+            if AgentToolConcurrency.readOnlyTools.contains(calls[index].function.name) {
+                readSegment.append(index)
+            } else {
+                try await flushReadSegment()
                 try Task.checkCancellation()
                 ordered[index] = try await run(index, calls[index])
             }
-            try Task.checkCancellation()
-            return ordered.compactMap { $0 }
         }
-        var sequential: [Outcome] = []
-        sequential.reserveCapacity(calls.count)
-        for (index, call) in calls.enumerated() {
-            try Task.checkCancellation()
-            sequential.append(try await run(index, call))
-        }
-        return sequential
+        try await flushReadSegment()
+        try Task.checkCancellation()
+        return ordered.compactMap { $0 }
     }
 }
 

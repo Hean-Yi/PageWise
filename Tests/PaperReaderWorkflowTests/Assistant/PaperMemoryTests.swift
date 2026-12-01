@@ -63,11 +63,11 @@ import Testing
     await reader.load()
     let source = UUID()
     reader.state.memories = [MemoryItem(text: "旧的吞吐量比较记录", sourceID: source)]
-    #expect(reader.respondToMemoryCommand("请忘掉旧的吞吐量比较记录。") != nil)
+    #expect(await reader.respondToMemoryCommand("请忘掉旧的吞吐量比较记录。") != nil)
     #expect(reader.state.memories.first?.deleted == true)
 
     reader.state.memories = [MemoryItem(text: "旧的吞吐量比较记录", sourceID: source)]
-    #expect(reader.respondToMemoryCommand("把旧的吞吐量比较记录改为只比较训练时长。") != nil)
+    #expect(await reader.respondToMemoryCommand("把旧的吞吐量比较记录改为只比较训练时长。") != nil)
     #expect(reader.state.memories.first?.text == "只比较训练时长")
 }
 
@@ -134,10 +134,7 @@ import Testing
     let reader = try ReaderModel(root: root)
     await reader.load()
     reader.state.memories = [MemoryItem(text: "旧的吞吐量比较记录", sourceID: UUID())]
-    #expect(reader.respondToMemoryCommand("请忘掉旧的吞吐量比较记录。") != nil)
-    for _ in 0..<100 where (try? await reader.store.memoryAuditCount()) != 1 {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    #expect(await reader.respondToMemoryCommand("请忘掉旧的吞吐量比较记录。") != nil)
     #expect(try await reader.store.memoryAuditCount() == 1)
 }
 
@@ -151,13 +148,10 @@ import Testing
     let reader = try ReaderModel(root: root)
     await reader.load()
     reader.state.memories = []
-    let response = reader.respondToRememberCommand("请记住我只关注匹配预算的比较。")
+    let response = await reader.respondToRememberCommand("请记住我只关注匹配预算的比较。")
     #expect(response != nil)
     #expect(reader.state.memories.count == 1)
     #expect(reader.state.memories.first?.text.contains("匹配预算") == true)
-    for _ in 0..<100 where (try? await reader.store.memoryAuditCount()) != 1 {
-        try await Task.sleep(for: .milliseconds(10))
-    }
     #expect(try await reader.store.memoryAuditCount() == 1)
 }
 

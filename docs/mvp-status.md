@@ -19,6 +19,10 @@
   - 统一语义路径显著性衰减（`ResearchMemory.relevant` 在语义排序前乘 `salienceWeight`），并在 `MemoryItem` 新增显式持久化 `Kind`（兼容旧库确定性推断）。
   - 深化 L1→L2→L3 自进化闭环：引入 `AgentClient.knownToolNames` 静态 Allowlist 双重拦截恶意/未知 `target`、跨轮次晋升门控（`distinctTurnIDs >= 2` 防单轮批量放大）、正向结果自动衰减（`recordPositiveOutcome`）、`assistantRetried` 真实接入与 `sourceEventIDs` 审计撤销。
   - **验证**：补齐全部 7 项评测缺口，`SelfImprovementTests`、`PaperAssistantPromptTests`、`MemorySleepTests`、`MemorySleepSuccessionTests`、`PaperMemoryTests`、`LibraryAgentTests`、`AgentTrajectoryEvalTests`、`AgentTests` 共 **163 项**全部通过（`1.50 s`）；全仓 `swift-format lint --strict` 零警告通过。
+- **代码审查第一阶段止血修复（2026-12-01）**：
+  - **Agent / 思考链 / 记忆修复**：修复论文助读 `search_library` 缺少结果 ID 导致 `AgentLoopRunner` 误触发空转熔断（补齐 `paper_id`/`block_id` 并在 `extractResultIDs` 兼容 `citation_id`）；修复未闭合 `<think>` 降级为正文时未发 `onReasoning("")` 导致思考区与正文双份显示；将 `AgentBatchDispatcher.dispatch` 改为以写操作为因果屏障的连续只读分段并发；将本地快捷记忆命令改为 `async` 等待 `await save()` 后确认并补齐 `$0.isActive` 过滤（同时在 `LibraryAgent` 与论文助读对齐先偏好后研究记忆的拦截顺序）；为 `MemorySleepSession.endForegroundWork()` 补齐 `max(0, ...)` 下界保护。
+  - **UI 交互修复**：窗口拖拽导入放行 `.bib`；书架空状态按筛选/收藏/已读/书架区分文案并在筛选为空时提供「清除筛选」；助读侧栏与精读入口未配置 Key 时透传 `pendingSettingsAction` 实现保存设置后自动续接。
+  - **验证**：`swift-format lint --strict` 零警告通过；`AgentHarnessTests`、`StreamingTests`、`PaperAssistantPromptTests`、`PaperMemoryTests`、`AgentTrajectoryEvalTests`、`LibraryAgentTests` 共 **129 项**测试全部通过；macOS `xcodebuild` 构建通过（注：全量 857 项测试中 1 项与本次无关的既有 `BatchImportTests.swift:140` 失败，已保留原状；UI 变动尚未做 Mac 实窗 Computer Use 视觉验收）。
 - **真实模型专项抽检与 Harness/并发/权限优化（2026-11-29，DeepSeek 隔离库实测）**：
   - **代码审计与修复**：消除并发只读工具（`research_overview` / `search_library` / `search_reading_notes`）在异步挂起期间直接写 `paperRegistry` / `recalledSources` / `lastResearchBrief` 的状态交错风险，改为通过 `AgentToolOutcome` 返回并在 `executeToolBatch` 按原始调用顺序确定性合并；收紧 `availableToolNames` 与运行时权限门控一致（无活跃记忆时不暴露 `revise_memory`、纯检索对比提问不提前暴露 `propose_research_question`、关闭记忆时运行时统一拦断全部记忆读写工具）；补齐 `search_library` / `research_overview` / 论文助读跨篇检索的隐式 RRF 权重传递；过滤非参数校验类权限拒绝，避免污染程序性自省信号。
   - **真实模型 7 项专项实测全部通过（`LiveHarnessMemorySleepTests`，12.66 s）**：

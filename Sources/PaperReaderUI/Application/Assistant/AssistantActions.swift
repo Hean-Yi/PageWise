@@ -115,9 +115,14 @@ extension ReaderModel {
                 return
             }
             let commandTurnID = UUID()
-            if let reply = respondToMemoryCommand(question)
-                ?? respondToRememberCommand(question, turnID: commandTurnID)
-            {
+            let memoryReply = await respondToMemoryCommand(question)
+            let rememberReply: String? =
+                if let memoryReply {
+                    memoryReply
+                } else {
+                    await respondToRememberCommand(question, turnID: commandTurnID)
+                }
+            if let reply = rememberReply {
                 var turn = ChatTurn(paperID: paper.id, question: question, selection: "", answer: reply, evidence: [])
                 turn.id = commandTurnID
                 turn.backgroundSources = nil
@@ -815,6 +820,8 @@ extension ReaderModel {
                     "citation": "[\(citationID)]", "citation_id": citationID,
                     "title": item.title, "role": "书库他篇参考（非当前论文主证据）", "text": item.text,
                 ]
+                if let paperID = item.paperID { row["paper_id"] = paperID.uuidString }
+                if let blockID = item.blockID { row["block_id"] = blockID.uuidString }
                 if let page = item.sourcePage { row["source_page"] = page + 1 }
                 added.append(row)
             }

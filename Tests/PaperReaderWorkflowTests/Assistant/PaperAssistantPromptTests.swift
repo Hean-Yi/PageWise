@@ -183,7 +183,7 @@ private actor ScriptedPaperToolTransport: HTTPTransport {
     reader.state.memories = [auto]
     #expect(await reader.save())
 
-    let reply = reader.respondToMemoryCommand("请把吞吐量指标改成优先比较等算力准确率。")
+    let reply = await reader.respondToMemoryCommand("请把吞吐量指标改成优先比较等算力准确率。")
     #expect(reply == "已更正这条研究记忆。")
     let oldRecord = try #require(reader.state.memories.first { $0.id == auto.id })
     #expect(!oldRecord.isActive)
@@ -192,6 +192,10 @@ private actor ScriptedPaperToolTransport: HTTPTransport {
     let replacement = try #require(reader.state.memories.first { $0.id == oldRecord.supersededBy })
     #expect(!replacement.userEdited)
     #expect(replacement.text == MemoryItem.automaticPrefix + "优先比较等算力准确率")
+
+    // A subsequent local command must not match the already-superseded old record.
+    let staleAttempt = await reader.respondToMemoryCommand("请忘掉吞吐量指标。")
+    #expect(staleAttempt == nil)
 }
 
 @Test @MainActor func paperAssistantSanitizerFlagsUnverifiedNumbersWhileAllowingGroundedClaimsAndPageLocators() {

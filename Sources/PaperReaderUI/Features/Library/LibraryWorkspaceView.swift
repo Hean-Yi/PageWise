@@ -309,8 +309,31 @@ private struct ShelfWorkspaceContent: View {
                             .buttonStyle(.plain).foregroundStyle(ReaderTheme.accent)
                     }.font(.system(size: 12)).padding(.top, 22)
                 } else if listing.entries.isEmpty {
-                    Text("这个书架还没有论文").foregroundStyle(ReaderTheme.muted)
-                        .font(.system(size: 12)).padding(.top, 22)
+                    let hasActiveFilters = quickFilter != .all || !selectedTags.isEmpty
+                    let emptyText: String =
+                        if hasActiveFilters {
+                            "当前筛选条件下没有匹配的论文"
+                        } else if collection == .favorites {
+                            "还没有收藏论文"
+                        } else if collection == .finished {
+                            "还没有已读论文"
+                        } else if selectedShelfID != nil {
+                            "这个书架还没有论文"
+                        } else {
+                            "当前视图没有论文"
+                        }
+                    HStack(spacing: 12) {
+                        Text(emptyText).foregroundStyle(ReaderTheme.muted)
+                        if hasActiveFilters {
+                            Button("清除筛选") {
+                                quickFilter = .all
+                                selectedTags.removeAll()
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(ReaderTheme.accent)
+                        }
+                    }
+                    .font(.system(size: 12)).padding(.top, 22)
                 }
             }.padding(.leading, inset + leadingInset).padding(.trailing, inset + trailingInset)
                 .padding(.top, compact ? 22 : 30).padding(.bottom, 44)

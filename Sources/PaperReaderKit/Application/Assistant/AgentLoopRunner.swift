@@ -373,7 +373,9 @@ public enum AgentLoopRunner {
                 let results = object["results"] as? [[String: Any]]
             else { continue }
             for row in results {
-                for key in ["paper_id", "candidate_id", "reading_note_id", "memory_id", "block_id", "result_id"] {
+                for key in [
+                    "paper_id", "candidate_id", "reading_note_id", "memory_id", "block_id", "result_id", "citation_id",
+                ] {
                     if let value = row[key] as? String, !value.isEmpty {
                         ids.insert("\(key):\(value)")
                         break

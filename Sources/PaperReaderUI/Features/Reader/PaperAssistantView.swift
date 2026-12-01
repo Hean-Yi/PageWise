@@ -4,7 +4,7 @@ import SwiftUI
 struct PaperAssistantView: View {
     @Bindable var model: ReaderModel
     @Binding var question: String
-    let openSettings: () -> Void
+    let openSettings: ((@MainActor () -> Void)?) -> Void
     let didNavigate: () -> Void
     let relatedPapers: () -> Void
     let canFindRelated: Bool
@@ -37,7 +37,7 @@ struct PaperAssistantView: View {
                                         Image(systemName: "slider.horizontal.3").foregroundStyle(ReaderTheme.accent)
                                         Text("配置模型服务后即可开始助读与精读").font(.caption).foregroundStyle(ReaderTheme.muted)
                                         Spacer(minLength: 4)
-                                        Button("去设置", action: openSettings)
+                                        Button("去设置") { openSettings(nil) }
                                             .buttonStyle(.borderless).font(.caption.weight(.medium))
                                     }
                                     .padding(11)
@@ -198,7 +198,9 @@ struct PaperAssistantView: View {
             HStack(spacing: 12) {
                 Button("重试") {
                     guard model.isModelReadyForRequests else {
-                        openSettings()
+                        openSettings {
+                            model.startAsking(failure.question)
+                        }
                         return
                     }
                     model.startAsking(failure.question)
@@ -271,7 +273,9 @@ struct PaperAssistantView: View {
                 if let last = model.currentChats.last, last.readingNoteID == nil, !last.answer.isEmpty {
                     Button {
                         guard model.isModelReadyForRequests else {
-                            openSettings()
+                            openSettings {
+                                Task { await model.ask("把刚才讨论的观点记为阅读笔记，并标画对应原文。") }
+                            }
                             return
                         }
                         Task { await model.ask("把刚才讨论的观点记为阅读笔记，并标画对应原文。") }
@@ -302,12 +306,16 @@ struct PaperAssistantView: View {
     }
 
     private func send() {
-        guard model.isModelReadyForRequests else {
-            openSettings()
-            return
-        }
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !model.busyAI else { return }
+        guard model.isModelReadyForRequests else {
+            openSettings {
+                guard !model.busyAI else { return }
+                question = ""
+                model.startAsking(text)
+            }
+            return
+        }
         question = ""
         model.startAsking(text)
     }

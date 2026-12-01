@@ -253,6 +253,8 @@ private actor ReasoningCapture {
     #expect(reason == "stop")
     #expect(message.content == "模型忘记闭合标签但给出了正文结论。")
     #expect(message.reasoningContent == nil)
+    #expect(await capture.reasoning.last == "")
+    #expect(await capture.text.last == "模型忘记闭合标签但给出了正文结论。")
 }
 
 @Test func streamHandlesUnterminatedDoneLineUsageChunkAndSafeErrorFrames() async throws {

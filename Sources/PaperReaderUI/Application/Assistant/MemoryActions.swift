@@ -332,7 +332,7 @@ extension ReaderModel {
 
     /// Explicit, unambiguous memory maintenance is local. The model is only used when the reader's
     /// wording or the target is ambiguous; this removes a full model round from common commands.
-    func respondToMemoryCommand(_ question: String) -> String? {
+    func respondToMemoryCommand(_ question: String) async -> String? {
         func capture(_ regex: NSRegularExpression) -> [String]? {
             guard
                 let match = regex.firstMatch(in: question, range: NSRange(question.startIndex..., in: question))
@@ -341,7 +341,7 @@ extension ReaderModel {
                 Range(match.range(at: index), in: question).map { String(question[$0]) }
             }
         }
-        let active = state.memories.filter { !$0.deleted && !$0.isResponsePreference && !$0.text.isEmpty }
+        let active = state.memories.filter { $0.isActive && !$0.isResponsePreference && !$0.text.isEmpty }
         func match(_ target: String) -> MemoryItem? {
             let target = target.trimmingCharacters(in: .whitespacesAndNewlines)
             let direct = active.filter {
@@ -362,21 +362,21 @@ extension ReaderModel {
         {
             let previous = state.memories[index]
             guard state.memories[index].forget() else { return nil }
-            Task {
-                if await save() {
-                    try? await store.recordMemoryAudit(memoryID: memory.id, action: "forget", trigger: question)
-                } else if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
-                    state.memories[current].deleted
-                {
-                    state.memories[current] = previous
-                }
+            if await save() {
+                try? await store.recordMemoryAudit(memoryID: memory.id, action: "forget", trigger: question)
+                return "已忘掉这条研究记忆。"
             }
-            return "已忘掉这条研究记忆。"
+            if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
+                state.memories[current].deleted
+            {
+                state.memories[current] = previous
+            }
+            return "保存研究记忆失败，请稍后重试。"
         }
         func replacement(_ value: String) -> String {
             value.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！ "))
         }
-        func applyLocalRevision(memory: MemoryItem, to newText: String) -> String? {
+        func applyLocalRevision(memory: MemoryItem, to newText: String) async -> String? {
             guard let index = state.memories.firstIndex(where: { $0.id == memory.id }) else { return nil }
             let cleaned = MemoryItem.strippedPrefix(newText)
             guard !cleaned.isEmpty, cleaned != MemoryItem.strippedPrefix(state.memories[index].text) else { return nil }
@@ -388,40 +388,39 @@ extension ReaderModel {
             if !isAutomatic {
                 guard state.memories[index].correct(to: cleaned) else { return nil }
                 let appliedRevision = state.memories[index].correctionRevision
-                Task {
-                    if await save() {
-                        try? await store.recordMemoryAudit(memoryID: memory.id, action: "revise", trigger: question)
-                    } else if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
-                        state.memories[current].correctionRevision == appliedRevision
-                    {
-                        state.memories[current] = previous
-                    }
+                if await save() {
+                    try? await store.recordMemoryAudit(memoryID: memory.id, action: "revise", trigger: question)
+                    return "已更正这条研究记忆。"
                 }
+                if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
+                    state.memories[current].correctionRevision == appliedRevision
+                {
+                    state.memories[current] = previous
+                }
+                return "保存研究记忆失败，请稍后重试。"
             } else {
                 let now = Date()
                 let updated = MemoryItem.revisedAutomatic(from: previous, statement: cleaned, at: now)
                 guard state.memories[index].supersede(by: updated.id, at: now) else { return nil }
                 state.memories.append(updated)
-                Task {
-                    if await save() {
-                        try? await store.recordMemoryAudit(memoryID: memory.id, action: "revise", trigger: question)
-                    } else {
-                        state.memories.removeAll { $0.id == updated.id }
-                        if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
-                            state.memories[current].supersededBy == updated.id
-                        {
-                            state.memories[current] = previous
-                        }
-                    }
+                if await save() {
+                    try? await store.recordMemoryAudit(memoryID: memory.id, action: "revise", trigger: question)
+                    return "已更正这条研究记忆。"
                 }
+                state.memories.removeAll { $0.id == updated.id }
+                if let current = state.memories.firstIndex(where: { $0.id == memory.id }),
+                    state.memories[current].supersededBy == updated.id
+                {
+                    state.memories[current] = previous
+                }
+                return "保存研究记忆失败，请稍后重试。"
             }
-            return "已更正这条研究记忆。"
         }
         if let groups = capture(Self.moveRevisionCommandRegex), groups.count == 2, let memory = match(groups[0]) {
-            return applyLocalRevision(memory: memory, to: replacement(groups[1]))
+            return await applyLocalRevision(memory: memory, to: replacement(groups[1]))
         }
         if let groups = capture(Self.reviseCommandRegex), groups.count == 2, let memory = match(groups[0]) {
-            return applyLocalRevision(memory: memory, to: replacement(groups[1]))
+            return await applyLocalRevision(memory: memory, to: replacement(groups[1]))
         }
         return nil
     }
@@ -431,7 +430,7 @@ extension ReaderModel {
     /// Explicit "remember this" commands do not need a model round. Source validation and dedup
     /// still run before the item is written; ambiguous or question-like wording falls back to the
     /// normal tool path.
-    func respondToRememberCommand(_ question: String, turnID: UUID? = nil) -> String? {
+    func respondToRememberCommand(_ question: String, turnID: UUID? = nil) async -> String? {
         guard !question.contains("?"), !question.contains("？") else { return nil }
         guard
             let match = Self.rememberCommandRegex.firstMatch(
@@ -450,13 +449,11 @@ extension ReaderModel {
                 item, in: state, excluding: pendingImportIDs)
         else { return nil }
         state.memories.append(item)
-        Task {
-            if await save() {
-                try? await store.recordMemoryAudit(memoryID: item.id, action: "remember", trigger: question)
-            } else {
-                state.memories.removeAll { $0.id == item.id }
-            }
+        if await save() {
+            try? await store.recordMemoryAudit(memoryID: item.id, action: "remember", trigger: question)
+            return "已记住这条研究记忆。"
         }
-        return "已记住这条研究记忆。"
+        state.memories.removeAll { $0.id == item.id }
+        return "保存研究记忆失败，请稍后重试。"
     }
 }

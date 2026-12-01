@@ -233,6 +233,10 @@ actor ChatCompletionStreamDecoder {
             text = reasoning
             reasoning = ""
             inlineThinkState = .outsideThink
+            if lastEmittedReasoningBytes > 0 {
+                lastEmittedReasoningBytes = 0
+                try await onReasoning?("")
+            }
             try await onTextDelta?(text)
             try await emitText(force: true)
         }
