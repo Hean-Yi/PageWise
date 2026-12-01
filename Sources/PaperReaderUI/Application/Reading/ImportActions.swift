@@ -55,9 +55,9 @@ extension ReaderModel {
         }) {
             return linked.id
         }
-        if let candidateDOI = (verified.doi ?? BibTeXFormatter.extractDOI(from: verified.landingURL?.absoluteString))?
-            .lowercased(), !candidateDOI.isEmpty
-        {
+        let candidateDOI = (verified.doi ?? BibTeXFormatter.extractDOI(from: verified.landingURL?.absoluteString))?
+            .lowercased()
+        if let candidateDOI, !candidateDOI.isEmpty {
             if let byDOI = state.papers.first(where: { paper in
                 guard !pendingImportIDs.contains(paper.id), isInScope(paper) else { return false }
                 let paperDOI =
@@ -67,11 +67,20 @@ extension ReaderModel {
                 return byDOI.id
             }
         }
-        let normalizedCandidateTitle = ArxivClient.normalized(verified.title)
-        if normalizedCandidateTitle.count >= 8 {
+        // Only fall back to title matching for sufficiently specific titles (>= 16 chars) while
+        // preserving meaningful symbols (e.g. C++ vs C) and rejecting conflicting DOIs.
+        let candidateTitleKey = LibraryQuery.titleKey(verified.title)
+        if candidateTitleKey.count >= 16 {
             if let byTitle = state.papers.first(where: { paper in
                 guard !pendingImportIDs.contains(paper.id), isInScope(paper) else { return false }
-                return ArxivClient.normalized(paper.title) == normalizedCandidateTitle
+                if let candidateDOI, !candidateDOI.isEmpty,
+                    let paperDOI = (paper.bibliographic?.doi ?? BibTeXFormatter.extractDOI(from: paper.sourceURL))?
+                        .lowercased(),
+                    !paperDOI.isEmpty, paperDOI != candidateDOI
+                {
+                    return false
+                }
+                return LibraryQuery.titleKey(paper.title) == candidateTitleKey
             }) {
                 return byTitle.id
             }

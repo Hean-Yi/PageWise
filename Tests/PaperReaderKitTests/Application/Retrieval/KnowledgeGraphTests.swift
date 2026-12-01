@@ -423,3 +423,77 @@ private struct ConstantTestEncoder: SemanticTextEncoder {
     let liveHits = try await restartedIndex.search("sparse", papers: [keeper], limit: 5)
     #expect(liveHits.map(\.paperID) == [keeper.id])
 }
+
+@Test func largeLibraryPPRBenchmarkAndDeterminism() {
+    let shelves = (0..<4).map { _ in UUID() }
+    var nodes: [KnowledgeGraphNode] = []
+    var edges: [KnowledgeGraphEdge] = []
+    var paperIDs: [UUID] = []
+    for i in 0..<200 {
+        let pid = UUID()
+        paperIDs.append(pid)
+        let shelf = shelves[i % shelves.count]
+        nodes.append(
+            KnowledgeGraphNode(
+                id: KnowledgeGraphNode.paperNodeID(pid), kind: .paper,
+                label: "Paper \(i)", paperID: pid, shelfID: shelf, year: 2020 + (i % 6)))
+    }
+    // Create ~1,000 deterministic structural edges (within-shelf citations + cross-shelf links).
+    for i in 0..<200 {
+        for step in [1, 4, 8, 12, 17] {
+            let targetIndex = (i + step) % 200
+            edges.append(
+                KnowledgeGraphEdge(
+                    sourceID: KnowledgeGraphNode.paperNodeID(paperIDs[i]),
+                    targetID: KnowledgeGraphNode.paperNodeID(paperIDs[targetIndex]),
+                    layer: .structural, relation: step == 17 ? .sharedAuthor : .cites,
+                    weight: step == 17 ? 0.5 : 1.0, evidencePaperID: paperIDs[i]))
+        }
+    }
+    let snapshot = KnowledgeGraphSnapshot(nodes: nodes, edges: edges, fingerprint: "bench-200")
+    let seed = [KnowledgeGraphNode.paperNodeID(paperIDs[0]): 1.0]
+    let preferredShelf = shelves[0]
+
+    let start = ContinuousClock.now
+    let run1 = KnowledgeGraphEngine.personalizedPageRank(
+        seeds: seed, in: snapshot, maxHops: 2, preferredShelfID: preferredShelf, limit: 12)
+    let elapsed = ContinuousClock.now - start
+    let run2 = KnowledgeGraphEngine.personalizedPageRank(
+        seeds: seed, in: snapshot, maxHops: 2, preferredShelfID: preferredShelf, limit: 12)
+
+    #expect(run1 == run2)
+    #expect(run1.count == 12)
+    #expect(elapsed < .milliseconds(500))
+    // Same-shelf direct citation (index 4, shelf 0) should outrank cross-shelf citation (index 1, shelf 1).
+    let idxSameShelf = run1.firstIndex { $0.paperID == paperIDs[4] }
+    let idxCrossShelf = run1.firstIndex { $0.paperID == paperIDs[1] }
+    if let same = idxSameShelf, let cross = idxCrossShelf {
+        #expect(same < cross)
+    }
+}
+
+@Test func corruptedKnowledgeGraphStoreAutoRecoversOnRebuild() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let dbDir = root.appendingPathComponent("DerivedIndexes", isDirectory: true)
+    try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+    let dbURL = dbDir.appendingPathComponent("knowledge_graph.sqlite")
+    try Data("NOT A VALID SQLITE DATABASE HEADER CORRUPTED BYTES".utf8).write(to: dbURL)
+
+    let store = KnowledgeGraphStore(root: root)
+    let paperID = UUID()
+    let structural = KnowledgeGraphSnapshot(
+        nodes: [
+            KnowledgeGraphNode(
+                id: KnowledgeGraphNode.paperNodeID(paperID), kind: .paper,
+                label: "Recovered Paper", paperID: paperID)
+        ],
+        edges: [],
+        fingerprint: "recovered-fp")
+    let saved = try await store.saveStructuralSnapshot(
+        structural, validPaperIDs: [paperID], validNoteHashes: [:])
+    #expect(saved.nodes.count == 1)
+    let reloaded = try await store.loadSnapshot()
+    #expect(reloaded.fingerprint == "recovered-fp")
+    #expect(reloaded.nodes.count == 1)
+}

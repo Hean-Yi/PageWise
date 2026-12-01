@@ -53,6 +53,8 @@ struct PDFCanvas: View {
     var isReaderVisible = true
     @State private var selectionAnchor: PDFSelectionToolsAnchor?
     @State private var hasPresentedTools = false
+    @State private var isLoadingDocument = false
+    @State private var showLoadingIndicator = false
     var displayContext: PDFDisplayContext {
         PDFDisplayContext(
             isVisible: isReaderVisible,
@@ -60,35 +62,59 @@ struct PDFCanvas: View {
                 ? model.pdfBilingual.sourceIllustration : nil)
     }
     var body: some View {
-        PlatformPDF(model: model, penEnabled: penEnabled, focus: displayContext, selectionAnchor: $selectionAnchor)
-            .overlay {
-                if hasPresentedTools, isReaderVisible, !penEnabled {
-                    let active = selectionAnchor.flatMap { $0.matches(model) && model.pdfNoteEditor == nil ? $0 : nil }
-                    if model.mode == "original" {
-                        PDFSelectionTools(model: model, selection: active) { selectionAnchor = nil }
-                    } else if let active {
-                        // A saved fixed-layout edition has its own page coordinates.
-                        PDFSelectionToolsLayout(anchor: active.bounds) {
-                            Button("高亮") {
-                                guard active.matches(model) else { return }
-                                model.highlightSelection()
-                                selectionAnchor = nil
-                            }
-                            .readerIconButtonStyle(.plain).padding(8)
-                            .readerGlassSurface(in: RoundedRectangle(cornerRadius: 9), bordered: true)
+        PlatformPDF(
+            model: model, penEnabled: penEnabled, focus: displayContext,
+            selectionAnchor: $selectionAnchor, isLoadingDocument: $isLoadingDocument
+        )
+        .overlay {
+            if showLoadingIndicator, isReaderVisible {
+                VStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在载入页面…").font(.caption).foregroundStyle(ReaderTheme.muted)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .readerGlassSurface(in: RoundedRectangle(cornerRadius: 12), bordered: true)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .task(id: isLoadingDocument) {
+            guard isLoadingDocument else {
+                showLoadingIndicator = false
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, isLoadingDocument else { return }
+            showLoadingIndicator = true
+        }
+        .overlay {
+            if hasPresentedTools, isReaderVisible, !penEnabled {
+                let active = selectionAnchor.flatMap { $0.matches(model) && model.pdfNoteEditor == nil ? $0 : nil }
+                if model.mode == "original" {
+                    PDFSelectionTools(model: model, selection: active) { selectionAnchor = nil }
+                } else if let active {
+                    // A saved fixed-layout edition has its own page coordinates.
+                    PDFSelectionToolsLayout(anchor: active.bounds) {
+                        Button("高亮") {
+                            guard active.matches(model) else { return }
+                            model.highlightSelection()
+                            selectionAnchor = nil
                         }
+                        .readerIconButtonStyle(.plain).padding(8)
+                        .readerGlassSurface(in: RoundedRectangle(cornerRadius: 9), bordered: true)
                     }
                 }
             }
-            .onChange(of: selectionAnchor) { _, anchor in
-                if anchor != nil { hasPresentedTools = true }
-            }
-            .onChange(of: isReaderVisible) { _, _ in selectionAnchor = nil }
-            .onChange(of: penEnabled) { _, _ in selectionAnchor = nil }
-            .onChange(of: model.selectedPaperID) { _, _ in selectionAnchor = nil }
-            .onChange(of: model.mode) { _, _ in selectionAnchor = nil }
-            .quickStartTarget(
-                isReaderVisible && model.mode == "original" && !model.hasPDFNoteSelection ? .annotation : nil)
+        }
+        .onChange(of: selectionAnchor) { _, anchor in
+            if anchor != nil { hasPresentedTools = true }
+        }
+        .onChange(of: isReaderVisible) { _, _ in selectionAnchor = nil }
+        .onChange(of: penEnabled) { _, _ in selectionAnchor = nil }
+        .onChange(of: model.selectedPaperID) { _, _ in selectionAnchor = nil }
+        .onChange(of: model.mode) { _, _ in selectionAnchor = nil }
+        .quickStartTarget(
+            isReaderVisible && model.mode == "original" && !model.hasPDFNoteSelection ? .annotation : nil)
     }
 }
 
@@ -157,9 +183,11 @@ private final class ReaderPDFView: PDFView {
         let penEnabled: Bool
         let focus: PDFDisplayContext
         @Binding var selectionAnchor: PDFSelectionToolsAnchor?
+        @Binding var isLoadingDocument: Bool
         func makeCoordinator() -> PDFCoordinator {
             let coordinator = PDFCoordinator(model: model)
             coordinator.selectionAnchorChanged = { if selectionAnchor != $0 { selectionAnchor = $0 } }
+            coordinator.loadingStateChanged = { if isLoadingDocument != $0 { isLoadingDocument = $0 } }
             return coordinator
         }
         func makeNSView(context: Context) -> PDFView { context.coordinator.makeView() }
@@ -176,9 +204,11 @@ private final class ReaderPDFView: PDFView {
         let penEnabled: Bool
         let focus: PDFDisplayContext
         @Binding var selectionAnchor: PDFSelectionToolsAnchor?
+        @Binding var isLoadingDocument: Bool
         func makeCoordinator() -> PDFCoordinator {
             let coordinator = PDFCoordinator(model: model)
             coordinator.selectionAnchorChanged = { if selectionAnchor != $0 { selectionAnchor = $0 } }
+            coordinator.loadingStateChanged = { if isLoadingDocument != $0 { isLoadingDocument = $0 } }
             return coordinator
         }
         func makeUIView(context: Context) -> PDFView { context.coordinator.makeView() }
@@ -194,6 +224,7 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
     let model: ReaderModel
     weak var view: PDFView?
     fileprivate var selectionAnchorChanged: ((PDFSelectionToolsAnchor?) -> Void)?
+    fileprivate var loadingStateChanged: ((Bool) -> Void)?
     private var selectionToolsTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
@@ -271,6 +302,8 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
             loadTask?.cancel()
             loadTask = nil
             loadGeneration &+= 1
+            loadingStateChanged?(false)
+            selectionAnchorChanged?(nil)
             view.document = nil
             displayedDocument = nil
             displayedURLs = nil
@@ -299,6 +332,8 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
             loadTask?.cancel()
             loadGeneration &+= 1
             let generation = loadGeneration
+            loadingStateChanged?(true)
+            selectionAnchorChanged?(nil)
             view.document = nil
             displayedDocument = nil
             renderedHighlights = [:]
@@ -316,6 +351,7 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
                         self.model.selectedPaperID == currentPaperID,
                         self.model.pageURLs == urls, self.model.pageKeys == expectedKeys
                     else { return }
+                    self.loadingStateChanged?(false)
                     self.applyLoadedDocument(
                         loaded, to: view, paperID: currentPaperID, urls: urls, oldPage: oldPage)
                 } catch is CancellationError {
@@ -325,6 +361,7 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
                         self.model.showsPDFCanvas, self.model.selectedPaperID == currentPaperID,
                         self.model.pageURLs == urls, self.model.pageKeys == expectedKeys
                     else { return }
+                    self.loadingStateChanged?(false)
                     self.model.message = error.localizedDescription
                 }
             }

@@ -286,6 +286,16 @@ public actor KnowledgeGraphStore {
     }
 
     private func persistFullSnapshot(_ snapshot: KnowledgeGraphSnapshot) throws {
+        do {
+            try writeSnapshotRows(snapshot)
+        } catch {
+            // Disposable derived database: if the SQLite file was corrupted on disk, wipe and retry once.
+            reset()
+            try writeSnapshotRows(snapshot)
+        }
+    }
+
+    private func writeSnapshotRows(_ snapshot: KnowledgeGraphSnapshot) throws {
         let encoder = JSONEncoder()
         try withDatabase { db in
             try LibraryStore.transaction(db) {

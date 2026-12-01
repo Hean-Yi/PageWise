@@ -305,11 +305,24 @@ public enum KnowledgeGraphEngine {
         preferredShelfID: UUID? = nil,
         limit: Int = 12
     ) -> [KnowledgeGraphPPRHit] {
-        let nodeByID = Dictionary(uniqueKeysWithValues: snapshot.nodes.map { ($0.id, $0) })
-        let validSeeds = seeds.filter { nodeByID[$0.key] != nil && $0.value > 0 }
-        let seedSum = validSeeds.values.reduce(0, +)
+        let orderedNodes = snapshot.nodes.sorted { $0.id < $1.id }
+        var indexByID: [String: Int] = Dictionary(minimumCapacity: orderedNodes.count)
+        for (idx, node) in orderedNodes.enumerated() {
+            indexByID[node.id] = idx
+        }
+        let sortedValidSeeds: [(index: Int, id: String, weight: Double)] =
+            seeds
+            .compactMap { id, weight -> (Int, String, Double)? in
+                guard let idx = indexByID[id], weight > 0 else { return nil }
+                return (idx, id, weight)
+            }
+            .sorted { $0.0 < $1.0 }
+        let seedSum = sortedValidSeeds.reduce(0.0) { $0 + $1.weight }
         guard seedSum > 0 else { return [] }
-        let normalizedSeeds = validSeeds.mapValues { $0 / seedSum }
+        let normalizedSeeds: [(index: Int, weight: Double)] = sortedValidSeeds.map {
+            ($0.index, $0.weight / seedSum)
+        }
+        let seedIndexSet = Set(normalizedSeeds.map(\.index))
 
         // When filtering by semantic claim relations (e.g. `conflicts_with`, `improves_over`),
         // automatically allow `.mentions` bridge edges so paper nodes remain connected to entities.
@@ -319,12 +332,17 @@ public enum KnowledgeGraphEngine {
 
         // Build weighted undirected-friendly adjacency (outgoing gets full weight, reverse gets 0.7x
         // so citing papers and cited papers can mutually discover each other in multi-hop search).
-        var adjacency: [String: [(target: String, weight: Double, relation: KnowledgeGraphEdge.Relation)]] = [:]
-        var outgoingWeightSum: [String: Double] = [:]
-        for edge in snapshot.activeEdges {
+        let nodeCount = orderedNodes.count
+        var adjacency = [[(target: Int, weight: Double, relation: KnowledgeGraphEdge.Relation)]](
+            repeating: [], count: nodeCount)
+        var outgoingWeightSum = [Double](repeating: 0, count: nodeCount)
+        for edge in snapshot.activeEdges.sorted(by: { $0.id < $1.id }) {
             if let effectiveAllowed, !effectiveAllowed.contains(edge.relation) { continue }
-            guard let srcNode = nodeByID[edge.sourceID], let tgtNode = nodeByID[edge.targetID], edge.weight > 0
+            guard let srcIdx = indexByID[edge.sourceID], let tgtIdx = indexByID[edge.targetID],
+                edge.weight > 0
             else { continue }
+            let srcNode = orderedNodes[srcIdx]
+            let tgtNode = orderedNodes[tgtIdx]
             let relBoost = max(0.5, min(1.5, relationWeightMultipliers[edge.relation] ?? 1.0))
             let baseWeight = edge.weight * relBoost
             let fwdShelfFactor: Double =
@@ -341,72 +359,78 @@ public enum KnowledgeGraphEngine {
                 }
             let fwdWeight = baseWeight * fwdShelfFactor
             let revWeight = baseWeight * 0.7 * revShelfFactor
-            adjacency[edge.sourceID, default: []].append((edge.targetID, fwdWeight, edge.relation))
-            outgoingWeightSum[edge.sourceID, default: 0] += fwdWeight
-            adjacency[edge.targetID, default: []].append((edge.sourceID, revWeight, edge.relation))
-            outgoingWeightSum[edge.targetID, default: 0] += revWeight
+            adjacency[srcIdx].append((tgtIdx, fwdWeight, edge.relation))
+            outgoingWeightSum[srcIdx] += fwdWeight
+            adjacency[tgtIdx].append((srcIdx, revWeight, edge.relation))
+            outgoingWeightSum[tgtIdx] += revWeight
         }
 
         // BFS to record hop distance and strongest connecting relation from seeds within `maxHops`.
-        var hopDistance: [String: Int] = [:]
-        var bestRelations: [String: [KnowledgeGraphEdge.Relation]] = [:]
-        var frontier = Array(normalizedSeeds.keys)
-        for seed in frontier { hopDistance[seed] = 0 }
+        var hopDistance = [Int](repeating: -1, count: nodeCount)
+        var bestRelations = [[KnowledgeGraphEdge.Relation]](repeating: [], count: nodeCount)
+        var frontier = normalizedSeeds.map(\.index)
+        for seedIdx in frontier { hopDistance[seedIdx] = 0 }
         var currentHop = 0
         while !frontier.isEmpty && currentHop < maxHops {
             currentHop += 1
-            var nextFrontier: [String] = []
-            for source in frontier {
-                let priorRels = bestRelations[source] ?? []
-                for step in adjacency[source] ?? [] {
-                    if hopDistance[step.target] == nil {
-                        hopDistance[step.target] = currentHop
-                        bestRelations[step.target] = priorRels + [step.relation]
-                        nextFrontier.append(step.target)
-                    }
+            var nextFrontier: [Int] = []
+            for sourceIdx in frontier {
+                let priorRels = bestRelations[sourceIdx]
+                for step in adjacency[sourceIdx] where hopDistance[step.target] < 0 {
+                    hopDistance[step.target] = currentHop
+                    bestRelations[step.target] = priorRels + [step.relation]
+                    nextFrontier.append(step.target)
                 }
             }
             frontier = nextFrontier
         }
 
-        // Power iteration for Personalized PageRank.
-        var scores = normalizedSeeds
+        // Power iteration for Personalized PageRank over deterministic index order.
+        var scores = [Double](repeating: 0, count: nodeCount)
+        for seed in normalizedSeeds { scores[seed.index] = seed.weight }
         for _ in 0..<max(1, iterations) {
-            var next: [String: Double] = [:]
-            for (seed, weight) in normalizedSeeds {
-                next[seed, default: 0] += alpha * weight
+            var next = [Double](repeating: 0, count: nodeCount)
+            for seed in normalizedSeeds {
+                next[seed.index] += alpha * seed.weight
             }
-            for (node, score) in scores where score > 1e-9 {
-                guard let neighbors = adjacency[node], let total = outgoingWeightSum[node], total > 0 else {
+            for nodeIdx in 0..<nodeCount {
+                let score = scores[nodeIdx]
+                guard score > 1e-9 else { continue }
+                let total = outgoingWeightSum[nodeIdx]
+                guard total > 0 else {
                     // Dangling node teleports back to seeds.
-                    for (seed, weight) in normalizedSeeds {
-                        next[seed, default: 0] += (1.0 - alpha) * score * weight
+                    let share = (1.0 - alpha) * score
+                    for seed in normalizedSeeds {
+                        next[seed.index] += share * seed.weight
                     }
                     continue
                 }
                 let share = (1.0 - alpha) * score
-                for step in neighbors {
-                    next[step.target, default: 0] += share * (step.weight / total)
+                for step in adjacency[nodeIdx] {
+                    next[step.target] += share * (step.weight / total)
                 }
             }
             scores = next
         }
 
-        return
-            scores
-            .compactMap { nodeID, score -> KnowledgeGraphPPRHit? in
-                guard normalizedSeeds[nodeID] == nil,
-                    let hops = hopDistance[nodeID], hops >= 1, hops <= maxHops,
-                    let node = nodeByID[nodeID]
-                else { return nil }
-                return KnowledgeGraphPPRHit(
-                    nodeID: nodeID,
+        var hits: [KnowledgeGraphPPRHit] = []
+        hits.reserveCapacity(nodeCount)
+        for idx in 0..<nodeCount {
+            let score = scores[idx]
+            let hops = hopDistance[idx]
+            guard score > 0, !seedIndexSet.contains(idx), hops >= 1, hops <= maxHops else { continue }
+            let node = orderedNodes[idx]
+            hits.append(
+                KnowledgeGraphPPRHit(
+                    nodeID: node.id,
                     paperID: node.paperID,
                     label: node.label,
                     score: score,
                     hops: hops,
-                    viaRelations: bestRelations[nodeID] ?? [])
-            }
+                    viaRelations: bestRelations[idx]))
+        }
+        return
+            hits
             .sorted {
                 if $0.score != $1.score { return $0.score > $1.score }
                 if $0.hops != $1.hops { return $0.hops < $1.hops }

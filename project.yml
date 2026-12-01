@@ -10,8 +10,8 @@ settings:
     SWIFT_VERSION: "6.0"
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_FILE: App/Info.plist
-    CURRENT_PROJECT_VERSION: 7
-    MARKETING_VERSION: 0.6.0
+    CURRENT_PROJECT_VERSION: 8
+    MARKETING_VERSION: 0.7.0
 packages:
   PaperReader:
     path: .
