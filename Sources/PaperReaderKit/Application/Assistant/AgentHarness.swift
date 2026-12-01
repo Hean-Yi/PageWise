@@ -9,16 +9,66 @@ public enum AgentToolRisk: String, Sendable, Equatable {
     case confirmationGated
 }
 
+/// Structured error attribution for Agent tool invocations. Distinguishes agent-controllable
+/// validation/ordering mistakes from transient network faults or reader policy denials.
+public enum AgentToolErrorKind: String, Codable, Sendable, Equatable {
+    case schemaInvalid
+    case unregisteredID
+    case singleCallViolation
+    case preconditionMissing
+    case policyDenied
+    case transientNetwork
+
+    public var isAgentAttributable: Bool {
+        switch self {
+        case .schemaInvalid, .unregisteredID, .singleCallViolation, .preconditionMissing:
+            true
+        case .policyDenied, .transientNetwork:
+            false
+        }
+    }
+}
+
+/// Typed tool validation error carrying a structured attribution kind so procedural self-improvement
+/// never relies on fragile Chinese substring matching.
+public struct AgentToolValidationError: Error, LocalizedError, Sendable, Equatable {
+    public let kind: AgentToolErrorKind
+    public let message: String
+
+    public init(_ kind: AgentToolErrorKind, _ message: String) {
+        self.kind = kind
+        self.message = message
+    }
+
+    public var errorDescription: String? { message }
+}
+
 /// Composable capability groups so different Agent modes (Library, Paper, future Survey/Review)
 /// share one Harness and Tool Registry while declaring distinct tool budgets and prompts.
 public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
     case reading
     case librarySearch
     case onlineDiscovery
+    case webExtension
     case presentation
     case memoryMaintenance
     case closeReading
     case libraryOrganization
+
+    /// Tools that must execute alone in their own round so side effects, confirmations, or
+    /// memory writes cannot interleave with unrelated calls.
+    public static let singleCallOnlyTools: Set<String> = [
+        "ask_user", "create_reading_note", "close_read_paper", "propose_research_question",
+        "remember_preference", "propose_memory", "revise_memory", "forget_memory",
+    ]
+
+    public static func violatesSingleCallConstraint(_ calls: [AgentToolCall]) -> Bool {
+        guard calls.count > 1 else { return false }
+        return calls.contains {
+            singleCallOnlyTools.contains($0.function.name)
+                || risk(for: $0.function.name) == .memoryWrite
+        }
+    }
 
     public var toolNames: Set<String> {
         switch self {
@@ -28,6 +78,8 @@ public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
             ["search_library", "search_reading_notes", "list_library", "research_overview"]
         case .onlineDiscovery:
             ["search_online", "recommend_related", "prepare_import"]
+        case .webExtension:
+            ["search_web"]
         case .presentation:
             ["present_results", "open_paper", "ask_user"]
         case .memoryMaintenance:

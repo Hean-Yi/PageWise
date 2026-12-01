@@ -39,16 +39,16 @@ public enum AgentToolArguments: Sendable, Equatable {
         let maxBytes = limits.maxArgumentBytes(for: name)
         guard json.utf8.count <= maxBytes,
             let values = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
-        else { throw ReaderError.message("工具参数必须是长度受限的 JSON 对象。") }
+        else { throw ReaderError.toolValidation(.schemaInvalid, "工具参数必须是长度受限的 JSON 对象。") }
         func keys(_ allowed: Set<String>, required: Set<String>) throws {
             guard Set(values.keys).isSubset(of: allowed), required.isSubset(of: Set(values.keys)) else {
-                throw ReaderError.message("工具参数缺失或包含不支持的字段。")
+                throw ReaderError.toolValidation(.schemaInvalid, "工具参数缺失或包含不支持的字段。")
             }
         }
         func string(_ key: String, max: Int) throws -> String {
             guard let value = values[key] as? String,
                 !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, value.utf8.count <= max
-            else { throw ReaderError.message("工具文字参数无效或过长。") }
+            else { throw ReaderError.toolValidation(.schemaInvalid, "工具文字参数无效或过长。") }
             return value.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         func page() throws -> Int {
@@ -56,7 +56,7 @@ public enum AgentToolArguments: Sendable, Equatable {
                 CFGetTypeID(value) != CFBooleanGetTypeID(), value.doubleValue.isFinite,
                 value.doubleValue >= 1, value.doubleValue <= 1_000_000,
                 value.doubleValue.rounded() == value.doubleValue
-            else { throw ReaderError.message("原文页码必须是一基正整数。") }
+            else { throw ReaderError.toolValidation(.schemaInvalid, "原文页码必须是一基正整数。") }
             return value.intValue
         }
         func searchLimit() throws -> Int? {
@@ -64,11 +64,16 @@ public enum AgentToolArguments: Sendable, Equatable {
             guard let count = raw as? NSNumber, CFGetTypeID(count) != CFBooleanGetTypeID(),
                 count.doubleValue >= 1, count.doubleValue <= Double(min(limits.maxResults, 20)),
                 count.doubleValue.rounded() == count.doubleValue
-            else { throw ReaderError.message("检索数量须为正整数，当前上限为 \(max(0, min(limits.maxResults, 20)))。") }
+            else {
+                throw ReaderError.toolValidation(
+                    .schemaInvalid, "检索数量须为正整数，当前上限为 \(max(0, min(limits.maxResults, 20)))。")
+            }
             return count.intValue
         }
         func uuid(_ key: String) throws -> UUID {
-            guard let id = UUID(uuidString: try string(key, max: 36)) else { throw ReaderError.message("需要已登记的书库 ID。") }
+            guard let id = UUID(uuidString: try string(key, max: 36)) else {
+                throw ReaderError.toolValidation(.unregisteredID, "需要已登记的书库 ID。")
+            }
             return id
         }
         switch name {

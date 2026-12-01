@@ -27,30 +27,36 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         public let kind: SignalKind
         public let scopeKey: String
         public let target: String
+        public var errorKind: AgentToolErrorKind?
         public var weight: Double
         public var lastUpdatedAt: Date
         public var distinctTurnIDs: [UUID]
         public var sourceEventIDs: [UUID]
         public var positiveCount: Double
+        public var harmfulCount: Double
 
         public init(
-            id: UUID = UUID(), kind: SignalKind, scopeKey: String, target: String, weight: Double,
+            id: UUID = UUID(), kind: SignalKind, scopeKey: String, target: String,
+            errorKind: AgentToolErrorKind? = nil, weight: Double,
             lastUpdatedAt: Date, distinctTurnIDs: [UUID] = [], sourceEventIDs: [UUID] = [],
-            positiveCount: Double = 0
+            positiveCount: Double = 0, harmfulCount: Double = 1
         ) {
             self.id = id
             self.kind = kind
             self.scopeKey = scopeKey
             self.target = target
+            self.errorKind = errorKind
             self.weight = weight
             self.lastUpdatedAt = lastUpdatedAt
             self.distinctTurnIDs = distinctTurnIDs
             self.sourceEventIDs = sourceEventIDs
             self.positiveCount = positiveCount
+            self.harmfulCount = harmfulCount
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, kind, scopeKey, target, weight, lastUpdatedAt, distinctTurnIDs, sourceEventIDs, positiveCount
+            case id, kind, scopeKey, target, errorKind, weight, lastUpdatedAt, distinctTurnIDs, sourceEventIDs,
+                positiveCount, harmfulCount
         }
 
         public init(from decoder: any Decoder) throws {
@@ -59,11 +65,13 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
             kind = try container.decode(SignalKind.self, forKey: .kind)
             scopeKey = try container.decode(String.self, forKey: .scopeKey)
             target = try container.decode(String.self, forKey: .target)
+            errorKind = try container.decodeIfPresent(AgentToolErrorKind.self, forKey: .errorKind)
             weight = try container.decode(Double.self, forKey: .weight)
             lastUpdatedAt = try container.decode(Date.self, forKey: .lastUpdatedAt)
             distinctTurnIDs = try container.decodeIfPresent([UUID].self, forKey: .distinctTurnIDs) ?? []
             sourceEventIDs = try container.decodeIfPresent([UUID].self, forKey: .sourceEventIDs) ?? []
             positiveCount = try container.decodeIfPresent(Double.self, forKey: .positiveCount) ?? 0
+            harmfulCount = try container.decodeIfPresent(Double.self, forKey: .harmfulCount) ?? 1
         }
 
         public var key: String { "\(kind.rawValue)|\(scopeKey)|\(target)" }
@@ -96,12 +104,43 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         }
     }
 
+    /// Structured attribution: prefers typed `ReaderError.toolValidation` / `AgentToolValidationError`,
+    /// falling back to conservative classification for untyped errors while excluding network/policy denials.
+    public static func classifyToolError(_ error: any Error) -> AgentToolErrorKind? {
+        if let typed = error as? AgentToolValidationError {
+            return typed.kind.isAgentAttributable ? typed.kind : nil
+        }
+        if case ReaderError.toolValidation(let kind, _) = error {
+            return kind.isAgentAttributable ? kind : nil
+        }
+        guard let readerError = error as? ReaderError, let message = readerError.errorDescription else {
+            return nil
+        }
+        return classifyToolErrorMessage(message)
+    }
+
+    public static func classifyToolErrorMessage(_ message: String) -> AgentToolErrorKind? {
+        let nonAgentFragments = ["网络", "超时", "限流", "取消", "需要读者", "已跳过", "权限", "未连接", "本轮不", "本轮未开放"]
+        if nonAgentFragments.contains(where: { message.contains($0) }) { return nil }
+        if message.contains("单独调用") || message.contains("拆分后重新调用") || message.contains("再单独请求确认卡") {
+            return .singleCallViolation
+        }
+        if message.contains("未登记") || message.contains("已登记") || message.contains("不属于本次会话") {
+            return .unregisteredID
+        }
+        if message.contains("请先读取") || message.contains("请先在本轮检索") || message.contains("请先在线检索") {
+            return .preconditionMissing
+        }
+        if message.contains("参数") || message.contains("正整数") || message.contains("上限") {
+            return .schemaInvalid
+        }
+        return nil
+    }
+
     /// Distinguishes agent-attributable parameter/schema/batch errors from network, rate-limit,
     /// or reader-policy permission denials.
     public static func isAgentAttributableToolError(_ message: String) -> Bool {
-        let nonAgentFragments = ["网络", "超时", "限流", "取消", "需要读者", "已跳过", "权限", "未连接"]
-        if nonAgentFragments.contains(where: { message.contains($0) }) { return false }
-        return message.contains("参数") || message.contains("单独调用") || message.contains("未登记")
+        classifyToolErrorMessage(message) != nil
     }
 
     public var lessons: [Lesson] = []
@@ -114,6 +153,7 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
     @discardableResult
     public mutating func record(
         _ kind: SignalKind, scopeKey: String = "global", target: String,
+        errorKind: AgentToolErrorKind? = nil,
         turnID: UUID = UUID(), eventID: UUID = UUID(), at now: Date = Date()
     ) -> UUID? {
         let normalizedTarget = String(target.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
@@ -126,7 +166,9 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
             let delta = isNewTurn ? 1.0 : 0.25
             lessons[index].weight = min(20.0, prior + delta)
             lessons[index].lastUpdatedAt = now
+            if let errorKind { lessons[index].errorKind = errorKind }
             if isNewTurn {
+                lessons[index].harmfulCount += 1
                 lessons[index].distinctTurnIDs.append(turnID)
                 if lessons[index].distinctTurnIDs.count > Self.maxAuditIDsPerLesson {
                     lessons[index].distinctTurnIDs.removeFirst(
@@ -144,8 +186,8 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
             lessons.append(
                 Lesson(
                     kind: kind, scopeKey: normalizedScope, target: normalizedTarget,
-                    weight: 1.0, lastUpdatedAt: now,
-                    distinctTurnIDs: [turnID], sourceEventIDs: [eventID]))
+                    errorKind: errorKind, weight: 1.0, lastUpdatedAt: now,
+                    distinctTurnIDs: [turnID], sourceEventIDs: [eventID], harmfulCount: 1))
         }
         prune(at: now)
         return eventID
@@ -229,7 +271,16 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
             case .noteRevisionRolledBack:
                 return "对该主题笔记保持保守，仅在确有新证据时微调"
             case .toolValidationError:
-                return "调用 \(lesson.target) 前核对必填参数与已登记 ID，需单独调用时勿混排"
+                switch lesson.errorKind {
+                case .singleCallViolation:
+                    return "\(lesson.target) 必须单独一轮调用，勿与其他工具混排"
+                case .unregisteredID:
+                    return "调用 \(lesson.target) 仅使用本会话检索返回的已登记 ID"
+                case .preconditionMissing:
+                    return "调用 \(lesson.target) 前先读取对应论文或笔记原文"
+                case .schemaInvalid, .policyDenied, .transientNetwork, nil:
+                    return "调用 \(lesson.target) 前核对必填参数、范围与已登记 ID"
+                }
             case .assistantRetried:
                 return "回答优先聚焦直接原文证据，先给结论再列可定位出处"
             }
@@ -241,6 +292,17 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         guard !unique.isEmpty else { return nil }
         let body = "（隐式执行经验：" + unique.joined(separator: "；") + "）"
         return String(body.prefix(240))
+    }
+
+    /// Dedicated runtime guidance for background `NoteReview` batches when prior note revisions
+    /// were rolled back by the reader in this scope or globally.
+    public func noteReviewHint(shelfID: UUID? = nil, at now: Date = Date()) -> String? {
+        let scope = shelfID.map { "shelf:" + $0.uuidString }
+        let hasRollbackLesson = promotedLessons(scopeKey: scope, at: now).contains {
+            $0.kind == .noteRevisionRolledBack && $0.target == "note_review"
+        }
+        guard hasRollbackLesson else { return nil }
+        return "（隐式审阅提示：读者此前撤回过该主题的静默笔记修订，本批请格外保守，仅在存在明确新证据或直接冲突时做极小幅补充，不确定时返回空修订。）"
     }
 }
 
@@ -277,10 +339,13 @@ public actor AgentProceduralMemoryStore {
     @discardableResult
     public func record(
         _ kind: AgentProceduralProfile.SignalKind, scopeKey: String = "global", target: String,
+        errorKind: AgentToolErrorKind? = nil,
         turnID: UUID = UUID(), eventID: UUID = UUID(), at now: Date = Date()
     ) -> AgentProceduralProfile {
         var current = load()
-        _ = current.record(kind, scopeKey: scopeKey, target: target, turnID: turnID, eventID: eventID, at: now)
+        _ = current.record(
+            kind, scopeKey: scopeKey, target: target, errorKind: errorKind,
+            turnID: turnID, eventID: eventID, at: now)
         cached = current
         persist(current)
         return current

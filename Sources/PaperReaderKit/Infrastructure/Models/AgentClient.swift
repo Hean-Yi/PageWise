@@ -88,16 +88,22 @@ public struct AgentClient: AgentCompleting {
         let tracker = StreamingProgressFlag()
         do {
             if let onPartial {
+                let reasoningHandler: (@Sendable (String) async throws -> Void)? =
+                    if let onReasoning {
+                        { thought in
+                            await tracker.markEmitted()
+                            try await onReasoning(thought)
+                        }
+                    } else {
+                        nil
+                    }
                 let decoder = ChatCompletionStreamDecoder(
                     maxToolCalls: limits.maxToolCalls,
                     onPartial: { text in
                         await tracker.markEmitted()
                         try await onPartial(text)
                     },
-                    onReasoning: { thought in
-                        await tracker.markEmitted()
-                        if let onReasoning { try await onReasoning(thought) }
-                    })
+                    onReasoning: reasoningHandler)
                 response = try await transport.stream(for: request) { chunk in try await decoder.consume(chunk) }
                 if (200...299).contains(response.statusCode) {
                     let (message, reason) = try await decoder.finishMessage()
@@ -114,6 +120,12 @@ public struct AgentClient: AgentCompleting {
             throw error
         } catch let failure as ModelStreamFailure {
             try Task.checkCancellation()
+            if case .rateLimited = failure {
+                if canRetry, await !tracker.emitted {
+                    throw RetrySignal(delayMilliseconds: 500)
+                }
+                throw ReaderError.message(failure.localizedDescription)
+            }
             throw Self.incompleteReply(failure)
         } catch let failure as ReaderError {
             try Task.checkCancellation()
@@ -151,6 +163,11 @@ public struct AgentClient: AgentCompleting {
             let choice = decoded.choices.first, choice.message.role == "assistant", choice.message.toolCallID == nil
         else { throw ReaderError.message("模型工具响应格式不兼容，请检查模型是否支持工具调用。") }
         var message = choice.message
+        if onPartial == nil, message.reasoningContent == nil, let raw = message.content, !raw.isEmpty {
+            let split = await ChatCompletionStreamDecoder.extractInlineThink(from: raw)
+            message.content = split.content
+            message.reasoningContent = split.reasoning
+        }
         switch choice.finishReason {
         case "stop":
             guard message.toolCalls?.isEmpty != false,
@@ -217,6 +234,7 @@ public struct AgentClient: AgentCompleting {
         case .outputLimit: .message("模型达到本次输出长度上限，未执行这一轮工具。")
         case .contentFilter: .message("模型服务过滤了本次回答，未执行这一轮工具。")
         case .unexpectedFinish: .message("模型响应未完整结束，未执行这一轮工具。")
+        case .rateLimited: .message("模型服务限流或额度不足，请稍后重试。")
         }
     }
 

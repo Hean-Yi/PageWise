@@ -269,3 +269,40 @@ private struct FixedVectorSemanticEncoder: SemanticTextEncoder {
     }
     #expect(extractedProse == #"{"groups":[]}"#)
 }
+
+@Test func typedToolErrorAttributionDrivesTargetedHintsAndNoteReviewClosure() {
+    #expect(
+        AgentProceduralProfile.classifyToolError(
+            AgentToolValidationError(.unregisteredID, "需要已登记的书库 ID。")) == .unregisteredID)
+    #expect(
+        AgentProceduralProfile.classifyToolError(
+            AgentToolValidationError(.singleCallViolation, "包含需单独调用的工具")) == .singleCallViolation)
+    #expect(
+        AgentProceduralProfile.classifyToolError(
+            AgentToolValidationError(.policyDenied, "本轮未开放修订研究记忆。")) == nil)
+    #expect(
+        AgentProceduralProfile.classifyToolError(
+            AgentToolValidationError(.transientNetwork, "网络超时")) == nil)
+
+    var profile = AgentProceduralProfile()
+    let shelfID = UUID()
+    let scope = "shelf:\(shelfID.uuidString)"
+    let t1 = UUID()
+    let t2 = UUID()
+    _ = profile.record(
+        .toolValidationError, scopeKey: scope, target: "read_paper", errorKind: .unregisteredID, turnID: t1)
+    _ = profile.record(
+        .toolValidationError, scopeKey: scope, target: "read_paper", errorKind: .unregisteredID, turnID: t2)
+    let hint = profile.runtimeHint(shelfID: shelfID) ?? ""
+    #expect(hint.contains("read_paper"))
+    #expect(hint.contains("已登记 ID"))
+
+    _ = profile.record(.noteRevisionRolledBack, scopeKey: scope, target: "note_review", turnID: t1)
+    _ = profile.record(.noteRevisionRolledBack, scopeKey: scope, target: "note_review", turnID: t2)
+    let noteHint = profile.noteReviewHint(shelfID: shelfID) ?? ""
+    #expect(noteHint.contains("格外保守"))
+
+    // Positive outcome decays the rollback lesson out of promotion.
+    profile.recordPositiveOutcome(.noteRevisionRolledBack, scopeKey: scope, target: "note_review")
+    #expect(profile.noteReviewHint(shelfID: shelfID) == nil)
+}

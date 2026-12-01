@@ -276,8 +276,31 @@ private actor ReasoningCapture {
         try await errorDecoder.consume(
             Data("data: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"secret internal quota\"}}\n\n".utf8))
         Issue.record("Expected stream error frame to throw")
-    } catch let error as ReaderError {
+    } catch let error as ModelStreamFailure {
+        #expect(error == .rateLimited)
         #expect(error.localizedDescription.contains("限流"))
         #expect(!error.localizedDescription.contains("secret"))
     }
+}
+
+@Test func streamToleratesOmittedToolIndexAndExtractsNonStreamingInlineThink() async throws {
+    let decoder = ChatCompletionStreamDecoder(maxToolCalls: 2) { _ in }
+    let events = [
+        #"{"choices":[{"delta":{"tool_calls":[{"id":"call-omit","type":"function","function":{"name":"search_library","arguments":"{\"query\":"}}]}}]}"#,
+        #"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"graph\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+    ]
+    for event in events {
+        try await decoder.consume(Data(("data: " + event + "\n\n").utf8))
+    }
+    try await decoder.consume(Data("data: [DONE]\n\n".utf8))
+    let (message, reason) = try await decoder.finishMessage()
+    #expect(reason == "tool_calls")
+    #expect(message.toolCalls?.count == 1)
+    #expect(message.toolCalls?.first?.id == "call-omit")
+    #expect(message.toolCalls?.first?.function.arguments == #"{"query":"graph"}"#)
+
+    let split = await ChatCompletionStreamDecoder.extractInlineThink(
+        from: "<think>先核对实验条件。</think>结论：方法 A 占优。")
+    #expect(split.reasoning == "先核对实验条件。")
+    #expect(split.content == "结论：方法 A 占优。")
 }

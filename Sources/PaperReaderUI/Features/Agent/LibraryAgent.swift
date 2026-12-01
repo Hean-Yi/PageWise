@@ -159,11 +159,15 @@ public final class LibraryAgent {
         turn.referencedCardID = cardID
         turn.referencedCardTitle = reference?.displayTitle
         if let clarificationID { updateTurn(clarificationID) { $0.clarification?.reply = question } }
-        if let lastTurn = turns.last, lastTurn.error != nil,
-            lastTurn.question.trimmingCharacters(in: .whitespacesAndNewlines) == question
+        if let lastTurn = turns.last, let previousError = lastTurn.error,
+            lastTurn.question.trimmingCharacters(in: .whitespacesAndNewlines) == question,
+            !Self.isTransientOrConfigError(previousError)
         {
+            let scopeShelfID =
+                (reference?.paperID ?? reader.selectedPaperID).flatMap { reader.state.shelfID(for: $0) }
+                ?? reader.activeShelfID
             reader.recordProceduralSignal(
-                .assistantRetried, shelfID: reader.activeShelfID, target: "answer_focus", turnID: turn.id)
+                .assistantRetried, shelfID: scopeShelfID, target: "answer_focus", turnID: turn.id)
         }
         turns.append(turn)
         followUpCardID = nil
@@ -425,8 +429,14 @@ public final class LibraryAgent {
         }
     }
 
+    private static func isTransientOrConfigError(_ message: String) -> Bool {
+        let nonAgent = ["网络", "超时", "限流", "取消", "密钥", "拒绝访问", "HTTP ", "未连接", "未配置"]
+        return nonAgent.contains { message.contains($0) }
+    }
+
     static func safeError(_ error: any Error, fallback: String) -> String {
         // Only application-authored messages can be displayed; transport/server text is never echoed.
+        if let known = error as? AgentToolValidationError { return known.localizedDescription }
         if let known = error as? ReaderError { return known.localizedDescription }
         if let known = error as? ArxivQueryError { return known.localizedDescription }
         if let known = error as? FederatedSearchError { return known.localizedDescription }
@@ -668,6 +678,12 @@ public final class LibraryAgent {
                 var updated = current
                 updated.append(AgentMessage(role: "assistant", content: self.turns.last?.answer))
                 try self.retainCompletedHistory(updated, after: prior, system: system, epoch: epoch)
+                let scopeShelfID =
+                    (reference?.paperID ?? self.reader.selectedPaperID).flatMap {
+                        self.reader.state.shelfID(for: $0)
+                    } ?? self.reader.activeShelfID
+                self.reader.recordProceduralPositiveOutcome(
+                    .assistantRetried, shelfID: scopeShelfID, target: "answer_focus")
             })
     }
 
@@ -687,11 +703,9 @@ public final class LibraryAgent {
         ]
         let names = Set(calls.map(\.function.name))
         let mixedCardBatch = !names.isDisjoint(with: pendingCardTools) && !names.isSubset(of: pendingCardTools)
-        let singleCallOnly: Set<String> = [
-            "ask_user", "create_reading_note", "close_read_paper", "propose_research_question",
-            "remember_preference", "propose_memory", "revise_memory", "forget_memory",
-        ]
-        let invalidSingleCallBatch = calls.count > 1 && !names.isDisjoint(with: singleCallOnly)
+        let invalidSingleCallBatch = AgentToolGroup.violatesSingleCallConstraint(calls)
+        let proceduralShelfID =
+            reader.selectedPaperID.flatMap { reader.state.shelfID(for: $0) } ?? reader.activeShelfID
         var activityIDs: [UUID] = []
         for call in calls {
             let activity = AgentActivity(toolName: call.function.name)
@@ -719,10 +733,10 @@ public final class LibraryAgent {
             do {
                 try self.check(epoch)
                 if mixedCardBatch {
-                    throw ReaderError.message("请先完成检索和归类，再单独请求确认卡。")
+                    throw AgentToolValidationError(.singleCallViolation, "请先完成检索和归类，再单独请求确认卡。")
                 }
                 if invalidSingleCallBatch {
-                    throw ReaderError.message("包含需单独调用的工具，整批未执行，请拆分后重新调用。")
+                    throw AgentToolValidationError(.singleCallViolation, "包含需单独调用的工具，整批未执行，请拆分后重新调用。")
                 }
                 let outcome = try await self.execute(
                     call, epoch: epoch, noteRequest: noteRequest, recommendationSeed: seed,
@@ -738,13 +752,10 @@ public final class LibraryAgent {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if error is ReaderError,
-                    let message = (error as? ReaderError)?.localizedDescription,
-                    AgentProceduralProfile.isAgentAttributableToolError(message)
-                {
+                if let errorKind = AgentProceduralProfile.classifyToolError(error) {
                     self.reader.recordProceduralSignal(
-                        .toolValidationError, shelfID: self.reader.activeShelfID,
-                        target: call.function.name, turnID: turnID)
+                        .toolValidationError, shelfID: proceduralShelfID,
+                        target: call.function.name, errorKind: errorKind, turnID: turnID)
                 }
                 return .failure(
                     CallFailure(
@@ -764,7 +775,7 @@ public final class LibraryAgent {
             switch results[index] {
             case .success(let outcome):
                 reader.recordProceduralPositiveOutcome(
-                    .toolValidationError, shelfID: reader.activeShelfID, target: call.function.name)
+                    .toolValidationError, shelfID: proceduralShelfID, target: call.function.name)
                 do {
                     if !outcome.registeredPaperIDs.isEmpty {
                         paperRegistry.formUnion(outcome.registeredPaperIDs)

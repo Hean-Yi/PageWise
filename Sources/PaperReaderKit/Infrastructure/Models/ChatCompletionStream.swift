@@ -281,17 +281,18 @@ actor ChatCompletionStreamDecoder {
                 reasoningSignature += sig
             }
             for part in choice.delta?.toolCalls ?? [] {
-                guard let maxToolCalls, !stopped, part.index >= 0 else {
+                let toolIndex = part.index ?? 0
+                guard let maxToolCalls, !stopped, toolIndex >= 0 else {
                     throw ReaderError.message("流式工具调用无效，未执行。")
                 }
-                guard part.index < maxToolCalls else { throw AgentToolBudgetError.batchExceedsRemainingCalls }
-                var call = calls[part.index] ?? AgentToolCall(id: "", name: "", arguments: "")
+                guard toolIndex < maxToolCalls else { throw AgentToolBudgetError.batchExceedsRemainingCalls }
+                var call = calls[toolIndex] ?? AgentToolCall(id: "", name: "", arguments: "")
                 if let id = part.id { call.id += id }
                 if let type = part.type { call.type = type }
                 if let extra = part.extraContent { call.extraContent = extra }
                 call.function.name += part.function?.name ?? ""
                 call.function.arguments += part.function?.arguments ?? ""
-                calls[part.index] = call
+                calls[toolIndex] = call
             }
             if let content = choice.delta?.content, !content.isEmpty {
                 guard !stopped, text.utf8.count + content.utf8.count <= 200_000 else {
@@ -328,20 +329,38 @@ actor ChatCompletionStreamDecoder {
         throw ReaderError.message("流式响应格式不兼容，未保存当前段落。")
     }
 
-    private static func mappedStreamError(_ error: ErrorEvent.Detail) -> ReaderError {
+    private static func mappedStreamError(_ error: ErrorEvent.Detail) -> any Error {
         let signature = [error.type, error.code, error.message].compactMap { $0?.lowercased() }.joined(separator: " ")
         if signature.contains("rate_limit") || signature.contains("quota") || signature.contains("429") {
-            return .message("模型服务限流或额度不足，请稍后重试。")
+            return ModelStreamFailure.rateLimited
         }
         if signature.contains("context_length") || signature.contains("maximum context")
             || signature.contains("too long")
         {
-            return .message("本次上下文超过模型服务限制，请缩小范围或新建对话。")
+            return ReaderError.message("本次上下文超过模型服务限制，请缩小范围或新建对话。")
         }
         if signature.contains("auth") || signature.contains("api_key") || signature.contains("permission") {
-            return .message("模型服务拒绝访问，请检查密钥、模型权限和 API 地址。")
+            return ReaderError.message("模型服务拒绝访问，请检查密钥、模型权限和 API 地址。")
         }
-        return .message("模型服务在流式返回期间报告错误，未执行工具。")
+        return ReaderError.message("模型服务在流式返回期间报告错误，未执行工具。")
+    }
+
+    /// Reuses the exact streaming inline-think state machine for non-streaming completions so
+    /// `<think>` / `<thought>` / `<thinking>` blocks never leak into visible answers.
+    static func extractInlineThink(from raw: String) async -> (content: String?, reasoning: String?) {
+        let decoder = ChatCompletionStreamDecoder(onPartial: { _ in })
+        return await decoder.splitCompleteContent(raw)
+    }
+
+    private func splitCompleteContent(_ raw: String) async -> (content: String?, reasoning: String?) {
+        let routed = routeInlineContent(raw)
+        reasoning += routed.reasoningDelta
+        text += routed.textDelta
+        finishReason = "stop"
+        try? await flushThinkCarry()
+        let finalText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        let finalReasoning = reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : reasoning
+        return (finalText, finalReasoning)
     }
 
     private func flushTrailingLineIfNeeded() async throws {
@@ -412,7 +431,7 @@ actor ChatCompletionStreamDecoder {
                         let name: String?
                         let arguments: String?
                     }
-                    let index: Int
+                    let index: Int?
                     let id: String?
                     let type: String?
                     let function: Function?
@@ -448,12 +467,13 @@ actor ChatCompletionStreamDecoder {
 }
 
 public enum ModelStreamFailure: Error, LocalizedError, Sendable {
-    case outputLimit, contentFilter, unexpectedFinish
+    case outputLimit, contentFilter, unexpectedFinish, rateLimited
     public var errorDescription: String? {
         switch self {
         case .outputLimit: "模型返回 length：本次输出额度耗尽（可能包含推理消耗），已完成段落已保存，可继续。"
         case .contentFilter: "模型服务返回 content_filter，当前内容未完成；已完成段落已保存。"
         case .unexpectedFinish: "模型返回非正常结束状态，当前内容未完成；已完成段落已保存。"
+        case .rateLimited: "模型服务限流或额度不足，请稍后重试。"
         }
     }
 }

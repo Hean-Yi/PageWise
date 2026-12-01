@@ -435,11 +435,17 @@ extension ReaderModel {
                     collectedToolTrace.append(
                         statusLabel.replacingOccurrences(of: "正在", with: "").replacingOccurrences(of: "…", with: ""))
                     defer { self.assistantActivityStatus = nil }
+                    let paperShelfID = self.state.paperShelfIDs[paper.id.uuidString]
+                    let invalidSingleCallBatch = AgentToolGroup.violatesSingleCallConstraint(calls)
                     let outcomes = try await AgentBatchDispatcher.dispatch(
-                        calls: calls, canRunConcurrently: true
+                        calls: calls, canRunConcurrently: !invalidSingleCallBatch
                     ) { [weak self] _, call -> PaperAssistantToolOutcome in
-                        guard let self else { return .error("工具执行已取消。") }
+                        guard let self else { return .error("工具执行已取消。", nil) }
                         guard self.lastPaperDeletion[paper.id] == deletion else { return .cancelled }
+                        if invalidSingleCallBatch {
+                            return .error(
+                                "包含需单独调用的工具，整批未执行，请拆分后重新调用。", .singleCallViolation)
+                        }
                         return await self.runPaperAssistantTool(
                             call, paper: paper, comparePapers: pinnedComparePapers, turnID: turnID,
                             question: question, useMemory: useMemory,
@@ -452,6 +458,19 @@ extension ReaderModel {
                     for (call, outcome) in zip(calls, outcomes) {
                         try Task.checkCancellation()
                         guard self.lastPaperDeletion[paper.id] == deletion else { throw CancellationError() }
+                        switch outcome {
+                        case .error(_, let errorKind):
+                            if let errorKind, errorKind.isAgentAttributable {
+                                self.recordProceduralSignal(
+                                    .toolValidationError, shelfID: paperShelfID,
+                                    target: call.function.name, errorKind: errorKind, turnID: turnID)
+                            }
+                        case .cancelled:
+                            break
+                        default:
+                            self.recordProceduralPositiveOutcome(
+                                .toolValidationError, shelfID: paperShelfID, target: call.function.name)
+                        }
                         let reply = try await self.mergePaperAssistantToolOutcome(
                             outcome, paper: paper, limits: paperLimits, evidence: &liveEvidence,
                             sources: &liveSources, recalledMemoryIDs: &recalledMemoryIDs,
@@ -488,6 +507,8 @@ extension ReaderModel {
             try validateAssistantBackground(sources, paperID: paper.id)
             turn.answer = Self.sanitizeAssistantAnswer(answer, evidence: evidence)
             assistantDraft = nil
+            recordProceduralPositiveOutcome(
+                .assistantRetried, shelfID: state.paperShelfIDs[paper.id.uuidString], target: "answer_focus")
             state.chats.append(turn)
             await save()
             guard lastPaperDeletion[paper.id] == deletion else { return }
@@ -666,7 +687,7 @@ extension ReaderModel {
         case rememberPreference
         case proposeMemory(MemoryStatementProposal)
         case mutateMemory(MemoryRecordMutation)
-        case error(String)
+        case error(String, AgentToolErrorKind?)
         case cancelled
     }
 
@@ -759,7 +780,11 @@ extension ReaderModel {
         } catch is CancellationError {
             return .cancelled
         } catch {
-            return .error((error as? ReaderError)?.localizedDescription ?? "工具执行失败。")
+            let message =
+                (error as? AgentToolValidationError)?.localizedDescription
+                ?? (error as? ReaderError)?.localizedDescription
+                ?? "工具执行失败。"
+            return .error(message, AgentProceduralProfile.classifyToolError(error))
         }
     }
 
@@ -772,7 +797,7 @@ extension ReaderModel {
         switch outcome {
         case .cancelled:
             throw CancellationError()
-        case .error(let msg):
+        case .error(let msg, _):
             return AgentMemoryToolExecutor.errorPayload(msg)
         case .readPaper(let target, let page, let passages):
             var added: [[String: Any]] = []

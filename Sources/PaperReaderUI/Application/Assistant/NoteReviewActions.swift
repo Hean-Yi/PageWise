@@ -188,7 +188,7 @@ final class NoteReviewSession {
                 if changed > 0 {
                     message = "已静默更新 \(changed) 条笔记正文"
                 }
-                nextCheck = Date().addingTimeInterval(interval)
+                nextCheck = Date().addingTimeInterval(page.hasMore ? min(180, interval) : interval)
             } catch {
                 nextCheck = Date().addingTimeInterval(min(300, interval))
                 if !automatic { message = error.localizedDescription }
@@ -242,19 +242,33 @@ final class NoteReviewSession {
         // Keep a single stable corpus across all targets in this batch so `SemanticPassageIndex`
         // warms once instead of cancelling its background warmup on every target note.
         let allPassages = notes.map { SemanticPassage(sourceID: $0.id, text: String($0.markdown.prefix(900))) }
+        let newestLibraryNoteAt = notes.map(\.modifiedAt).max() ?? .distantPast
         var semanticPrepared = false
         var targets: [NoteReviewInput.Target] = []
         for note in selected {
             let cached = try? await store.noteRelations(sourceID: note.id, sourceModifiedAt: note.modifiedAt)
             let cachedRelations: [(note: ReadingNote, overlap: Int, kind: NoteRelation.Kind)]?
             if let cached {
-                let valid = cached.compactMap { relation -> (ReadingNote, Int, NoteRelation.Kind)? in
-                    guard let other = byID[relation.targetID], other.deletedAt == nil,
-                        abs(other.modifiedAt.timeIntervalSince(relation.targetModifiedAt)) < 0.001
-                    else { return nil }
-                    return (other, relation.overlap, relation.kind)
+                let cachedTargetIDs = Set(cached.map(\.targetID))
+                let newestOtherNoteAt =
+                    notes.lazy
+                    .filter { $0.id != note.id && !cachedTargetIDs.contains($0.id) }
+                    .map(\.modifiedAt)
+                    .max() ?? .distantPast
+                // Invalidate cached relations when a newer note appeared after this note's last save,
+                // so newly written notes can establish relations with older notes.
+                let hasNewerUnseenNote = newestOtherNoteAt > note.modifiedAt && newestLibraryNoteAt > note.modifiedAt
+                if hasNewerUnseenNote {
+                    cachedRelations = nil
+                } else {
+                    let valid = cached.compactMap { relation -> (ReadingNote, Int, NoteRelation.Kind)? in
+                        guard let other = byID[relation.targetID], other.deletedAt == nil,
+                            abs(other.modifiedAt.timeIntervalSince(relation.targetModifiedAt)) < 0.001
+                        else { return nil }
+                        return (other, relation.overlap, relation.kind)
+                    }
+                    cachedRelations = valid.count == cached.count ? valid : nil
                 }
-                cachedRelations = valid.count == cached.count ? valid : nil
             } else {
                 cachedRelations = nil
             }
@@ -333,7 +347,9 @@ final class NoteReviewSession {
             #"(?i)(?:未|没有|不)(?:提供|讨论|报告|说明|测试|调优|调参|给出|开源|包含)[^。.!！；;\n]{0,24}|(?:did not|do not|does not|never|without)\s+(?:report|discuss|provide|tune|test|include|release|mention)[^.!?;,\n]{0,36}"#
     )
     private static let negationRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(?:not|no|never|without)\b|不|没有|未|并非|无法"#)
+        pattern:
+            #"(?i)\b(?:not|never|without|cannot|can't|doesn't|don't|didn't|no longer|fails?\s+to)\b|并非|无法|不能|没有|不再|并未|无效|不存在|不支持"#
+    )
 
     static func relationKind(_ lhs: String, _ rhs: String) -> NoteRelation.Kind {
         // Numbers alone do not establish a conflict, and incidental meta-negations (e.g.
@@ -413,8 +429,19 @@ extension ReaderModel {
         guard !key.isEmpty else { throw ReaderError.message("请在设置中连接模型服务。") }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        let payload = String(decoding: try encoder.encode(input), as: UTF8.self)
-        let maxTokens = ModelCapabilities.resolve(config).structuredOutputTokenLimit(requested: 800)
+        let rawPayload = String(decoding: try encoder.encode(input), as: UTF8.self)
+        let batchShelfID: UUID? = {
+            let shelfIDs = Set(
+                input.targets.compactMap { target in
+                    state.readingNotes.first(where: { $0.id == target.noteID })
+                        .flatMap { state.paperShelfIDs[$0.paperID.uuidString] }
+                })
+            return shelfIDs.count == 1 ? shelfIDs.first : nil
+        }()
+        let reviewHint = proceduralProfile.noteReviewHint(shelfID: batchShelfID)
+        let payload = reviewHint.map { rawPayload + "\n\n" + $0 } ?? rawPayload
+        let requestedTokens = min(3_200, max(1_200, input.targets.count * 400))
+        let maxTokens = ModelCapabilities.resolve(config).structuredOutputTokenLimit(requested: requestedTokens)
         return try await client.complete(
             settings: config, key: key,
             system: """
@@ -480,13 +507,29 @@ extension ReaderModel {
         guard await save(noteRevisionMutation: NoteRevisionMutation(entries: entries)) else {
             throw ReaderError.message("笔记修订未能保存。")
         }
-        return entries.reduce(into: 0) { count, entry in
+        var updatedShelfIDs = Set<UUID>()
+        var updatedGlobal = false
+        let appliedCount = entries.reduce(into: 0) { count, entry in
             if let note = state.readingNotes.first(where: { $0.id == entry.noteID }),
                 (note.revisions?.count ?? 0) > (beforeRevisions[entry.noteID] ?? 0)
             {
                 count += 1
+                if let shelfID = state.paperShelfIDs[note.paperID.uuidString] {
+                    updatedShelfIDs.insert(shelfID)
+                } else {
+                    updatedGlobal = true
+                }
             }
         }
+        if appliedCount > 0 {
+            for shelfID in updatedShelfIDs {
+                recordProceduralPositiveOutcome(.noteRevisionRolledBack, shelfID: shelfID, target: "note_review")
+            }
+            if updatedGlobal {
+                recordProceduralPositiveOutcome(.noteRevisionRolledBack, shelfID: nil, target: "note_review")
+            }
+        }
+        return appliedCount
     }
 
     /// A silent pass may add or correct a clause, but it must not rewrite the reader's note.

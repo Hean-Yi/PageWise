@@ -316,18 +316,21 @@ public final class ReaderModel {
 
     public func recordProceduralSignal(
         _ kind: AgentProceduralProfile.SignalKind, shelfID: UUID? = nil, target: String,
-        turnID: UUID = UUID()
+        errorKind: AgentToolErrorKind? = nil, turnID: UUID = UUID()
     ) {
         let scope = shelfID.map { "shelf:" + $0.uuidString } ?? "global"
         let now = Date()
         let eventID = UUID()
         guard
             proceduralProfile.record(
-                kind, scopeKey: scope, target: target, turnID: turnID, eventID: eventID, at: now) != nil
+                kind, scopeKey: scope, target: target, errorKind: errorKind,
+                turnID: turnID, eventID: eventID, at: now) != nil
         else { return }
         let store = proceduralMemory
         Task(priority: .utility) {
-            await store.record(kind, scopeKey: scope, target: target, turnID: turnID, eventID: eventID, at: now)
+            await store.record(
+                kind, scopeKey: scope, target: target, errorKind: errorKind,
+                turnID: turnID, eventID: eventID, at: now)
         }
     }
 

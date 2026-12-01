@@ -175,3 +175,21 @@ import Testing
     #expect(client.seenCallIDs[0] == "call_0")
     #expect(client.seenCallIDs[1] == "call_0__r2")
 }
+
+@Test func toolGroupCoversAllKnownToolsAndEnforcesSingleCallConstraint() {
+    let grouped = AgentToolGroup.allCases.reduce(into: Set<String>()) { $0.formUnion($1.toolNames) }
+    #expect(grouped == AgentClient.knownToolNames)
+    #expect(grouped.contains("search_web"))
+
+    let mixedMemory = [
+        AgentToolCall(id: "c1", name: "search_library", arguments: "{}"),
+        AgentToolCall(id: "c2", name: "propose_memory", arguments: "{}"),
+    ]
+    #expect(AgentToolGroup.violatesSingleCallConstraint(mixedMemory))
+
+    let pureReads = [
+        AgentToolCall(id: "c1", name: "search_library", arguments: "{}"),
+        AgentToolCall(id: "c2", name: "read_paper", arguments: "{}"),
+    ]
+    #expect(!AgentToolGroup.violatesSingleCallConstraint(pureReads))
+}
