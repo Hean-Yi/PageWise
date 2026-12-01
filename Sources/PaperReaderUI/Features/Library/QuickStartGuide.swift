@@ -237,7 +237,7 @@ struct QuickStartOverlay: View {
             }
             HStack(spacing: 12) {
                 Button("跳过", action: onSkip).buttonStyle(.plain)
-                    .foregroundStyle(ReaderTheme.muted).keyboardShortcut(.cancelAction)
+                    .foregroundStyle(ReaderTheme.muted)
                 Spacer()
                 if step == .importPaper {
                     Button("直接试读示例", action: onReadSample).buttonStyle(.plain)

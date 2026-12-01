@@ -18,6 +18,7 @@ struct ShelfPaperPreview: View {
     let flight: ShelfCoverFlight
     var leadingInset: CGFloat = 0
     var trailingInset: CGFloat = 0
+    @Binding var isEditing: Bool
     let lift: () -> Void
     let dismiss: () -> Void
     let landed: () -> Void
@@ -29,7 +30,6 @@ struct ShelfPaperPreview: View {
     @State private var isRevealed = false
     @State private var revealDuration: TimeInterval = 0.28
 
-    @State private var isEditing = false
     @State private var isEnriching = false
     @State private var isSaving = false
     @State private var newTagText = ""

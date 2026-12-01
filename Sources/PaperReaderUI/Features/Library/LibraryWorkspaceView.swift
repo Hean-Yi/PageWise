@@ -171,6 +171,7 @@ private struct ShelfWorkspaceContent: View {
         var flight: ShelfCoverFlight
     }
     @State private var preview: Preview?
+    @State private var previewIsEditing = false
     @State private var locations = ShelfCoverLocations()
     private struct ShelfSelection: Equatable {
         let collection: LibraryCollection
@@ -182,7 +183,7 @@ private struct ShelfWorkspaceContent: View {
     }
 
     @discardableResult private func showPreview(_ target: ShelfPreviewTarget) -> Bool {
-        guard arrangement.sourceID == nil, listing.ids.contains(target.paperID),
+        guard !selectionMode, arrangement.sourceID == nil, listing.ids.contains(target.paperID),
             let frame = locations.frames[target.paperID], !frame.isEmpty
         else {
             return false
@@ -191,6 +192,7 @@ private struct ShelfWorkspaceContent: View {
             guard preview.target.paperID == target.paperID, preview.flight.returning else { return false }
             self.preview = Preview(target: target, flight: preview.flight.reversed(at: .now, landing: frame))
         } else {
+            previewIsEditing = false
             preview = Preview(target: target, flight: ShelfCoverFlight(onShelf: frame))
         }
         return true
@@ -198,6 +200,10 @@ private struct ShelfWorkspaceContent: View {
 
     @discardableResult private func dismissPreview() -> Bool {
         guard let preview else { return false }
+        if previewIsEditing {
+            previewIsEditing = false
+            return true
+        }
         if preview.flight.awaitingLift || reduceMotion || locations.frames[preview.target.paperID] == nil {
             self.preview = nil
         } else if !preview.flight.returning, let frame = locations.frames[preview.target.paperID] {
@@ -373,7 +379,8 @@ private struct ShelfWorkspaceContent: View {
             if let preview, let paper = model.state.papers.first(where: { $0.id == preview.target.paperID }) {
                 ShelfPaperPreview(
                     paper: paper, model: model, flight: preview.flight,
-                    leadingInset: leadingInset, trailingInset: trailingInset
+                    leadingInset: leadingInset, trailingInset: trailingInset,
+                    isEditing: $previewIsEditing
                 ) {
                     if self.preview?.flight == preview.flight, preview.flight.awaitingLift {
                         self.preview?.flight = preview.flight.lifted(at: .now)
@@ -407,10 +414,18 @@ private struct ShelfWorkspaceContent: View {
             dismissSearchRequest += 1
             arrangement.end()
             preview = nil
+            previewIsEditing = false
+            selectedPaperIDs.removeAll()
         }
         .onChange(of: sort) { _, _ in arrangement.end() }
         .onChange(of: listing.ids) { _, ids in
-            if let preview, !ids.contains(preview.target.paperID) { self.preview = nil }
+            if let preview, !ids.contains(preview.target.paperID) {
+                self.preview = nil
+                previewIsEditing = false
+            }
+            if !selectedPaperIDs.isEmpty {
+                selectedPaperIDs.formIntersection(ids)
+            }
             if arrangement.sourceID != nil { arrangement.end() }
         }
         .onDisappear {
@@ -467,26 +482,6 @@ private struct ShelfWorkspaceContent: View {
             .padding(20).frame(width: 360)
             .background(ReaderTheme.canvas).foregroundStyle(ReaderTheme.ink)
         }
-        .background {
-            Button("粘贴论文链接查找", action: pasteLinkToSearch)
-                .keyboardShortcut("v", modifiers: [.command, .shift])
-                .hidden().accessibilityHidden(true)
-        }
-    }
-
-    private func pasteLinkToSearch() {
-        guard let raw = ReaderClipboard.readString() else {
-            model.status = "剪贴板未识别到 arXiv 链接或 DOI"
-            return
-        }
-        let queries = BibTeXFormatter.extractOnlineQueries(from: raw)
-        guard !queries.isEmpty else {
-            model.status = "剪贴板未识别到 arXiv 链接或 DOI"
-            return
-        }
-        onlineSearch.open(shelfID: selection.shelfID)
-        onlineSearch.query = queries.joined(separator: ", ")
-        onlineSearch.search()
     }
 
     // The add tile occupies the first slot but is never a reorder destination.
@@ -742,16 +737,18 @@ private struct ShelfWorkspaceContent: View {
     }
 
     private var batchActionBar: some View {
-        let chosen = model.state.papers.filter { selectedPaperIDs.contains($0.id) }
+        let visibleIDs = Set(listing.ids)
+        let chosen = model.state.papers.filter { visibleIDs.contains($0.id) && selectedPaperIDs.contains($0.id) }
+        let allSelected = !visibleIDs.isEmpty && visibleIDs.isSubset(of: selectedPaperIDs)
         return HStack(spacing: 12) {
             Text("已选 \(chosen.count) 篇")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(ReaderTheme.ink)
-            Button(chosen.count == listing.ids.count && !listing.ids.isEmpty ? "取消全选" : "全选") {
-                if chosen.count == listing.ids.count {
+            Button(allSelected ? "取消全选" : "全选") {
+                if allSelected {
                     selectedPaperIDs.removeAll()
                 } else {
-                    selectedPaperIDs = Set(listing.ids)
+                    selectedPaperIDs = visibleIDs
                 }
             }
             .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.accent)

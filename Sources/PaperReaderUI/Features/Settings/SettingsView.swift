@@ -471,7 +471,7 @@ struct SettingsView: View {
                 }
                 Spacer(minLength: 0)
                 if category != .model && !hasModelEdits {
-                    Button("完成") { dismiss() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    Button("完成") { dismiss() }.buttonStyle(.borderedProminent)
                 } else {
                     Button("取消") { dismiss() }.buttonStyle(.borderless).foregroundStyle(ReaderTheme.muted)
                         .keyboardShortcut(.cancelAction)

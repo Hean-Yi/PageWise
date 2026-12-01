@@ -150,6 +150,7 @@ struct LibraryAgentView: View {
                     } label: {
                         ReaderActionSymbol("square.and.pencil").frame(minWidth: 30, minHeight: 30)
                     }.readerIconButtonStyle(.plain).foregroundStyle(ReaderTheme.muted)
+                        .disabled(agent.isRunning)
                         .help("新对话").accessibilityLabel("新对话")
                 }
                 PaperMentionPickerButton(

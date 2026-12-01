@@ -18,6 +18,7 @@ public struct LibraryView: View {
     @AppStorage("completedQuickStart") private var completedQuickStart = false
     @AppStorage("AssistantSidebarWidth") private var customSidebarWidth = 340.0
     @State private var sidebarDragStartWidth: CGFloat?
+    @State private var liveSidebarWidth: CGFloat?
     @State private var detailMetrics = DetailSidebarMetrics(
         width: 1100, preferredSidebarWidth: 340, tracksMarginNotes: false)
     @State private var detailWidth = DetailWidthBox()
@@ -334,6 +335,7 @@ public struct LibraryView: View {
         LibraryWindowChrome(
             isReading: isReading, reduceMotion: reduceMotion, dragTarget: $dragTarget,
             onFind: {
+                guard !showSettings else { return }
                 findRequest += 1
                 if isReading {
                     withAnimation(ReaderMotion.sidebar(reduceMotion)) {
@@ -342,13 +344,16 @@ public struct LibraryView: View {
                     preferredColumn = .sidebar
                 }
             },
-            onOpenImporter: { showImporter = true },
+            onOpenImporter: {
+                guard !showSettings else { return }
+                showImporter = true
+            },
             onDropPDFs: importLibraryFiles)
     }
 
     private func detailContent(leadingInset: CGFloat) -> some View {
         let inline = detailMetrics.inline
-        let sidebarWidth = detailMetrics.sidebarWidth
+        let sidebarWidth = liveSidebarWidth ?? detailMetrics.sidebarWidth
         let sidebarVisible = assistantTab != nil
         let reservesSidebar = inline && sidebarVisible
         let isShelf = workspacePage == .shelf
@@ -415,9 +420,15 @@ public struct LibraryView: View {
                                                 let base = sidebarDragStartWidth ?? sidebarWidth
                                                 sidebarDragStartWidth = base
                                                 let next = min(520, max(320, base - value.translation.width))
-                                                customSidebarWidth = Double(next)
+                                                liveSidebarWidth = next.rounded()
                                             }
-                                            .onEnded { _ in sidebarDragStartWidth = nil }
+                                            .onEnded { _ in
+                                                if let finalWidth = liveSidebarWidth {
+                                                    customSidebarWidth = Double(finalWidth)
+                                                }
+                                                liveSidebarWidth = nil
+                                                sidebarDragStartWidth = nil
+                                            }
                                     )
                                     .help("拖拽调整助读侧栏宽度")
                             }

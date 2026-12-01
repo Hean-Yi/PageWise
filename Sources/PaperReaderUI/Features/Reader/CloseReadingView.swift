@@ -50,6 +50,13 @@ struct CloseReadingControl: View {
                         .quickStartTarget(.assistant)
                     if model.existingCloseReading(for: id) != nil {
                         Button {
+                            guard model.isModelReadyForRequests else {
+                                openSettings {
+                                    guard !model.busyAI else { return }
+                                    Task { await model.showCloseReading(id, regenerate: true) }
+                                }
+                                return
+                            }
                             Task { await model.showCloseReading(id, regenerate: true) }
                         } label: {
                             ReaderActionSymbol("arrow.clockwise")

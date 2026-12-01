@@ -266,11 +266,19 @@ struct BookshelfItem: View {
                 #endif
                 .focusable().focused($focus, equals: .cover)
                 .onKeyPress(.return) {
-                    model.select(paper.id)
+                    if selectionMode {
+                        toggleSelect?()
+                    } else {
+                        model.select(paper.id)
+                    }
                     return .handled
                 }
                 .onKeyPress(keys: [.space], phases: [.down, .repeat, .up]) { key in
                     guard key.modifiers.isEmpty else { return .ignored }
+                    if selectionMode {
+                        if key.phase == .down { toggleSelect?() }
+                        return .handled
+                    }
                     if key.phase == .down { showPreview(.held(paper.id)) }
                     if key.phase == .up { _ = releasePreview() }
                     return .handled

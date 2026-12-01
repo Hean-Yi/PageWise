@@ -160,20 +160,25 @@ struct PDFBilingualReadingView: View {
 
     private func splitter(width: CGFloat) -> some View {
         Rectangle().fill(ReaderTheme.canvas)
-            .overlay(Rectangle().fill(ReaderTheme.line).frame(width: 1))
+            .overlay(
+                Rectangle().fill(dragStart == nil ? ReaderTheme.line : ReaderTheme.accent)
+                    .frame(width: dragStart == nil ? 1 : 2)
+            )
             .overlay(Capsule().fill(ReaderTheme.muted.opacity(0.45)).frame(width: 3, height: 28))
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
+                        if dragStart == nil { dragStart = originalFraction }
+                    }
+                    .onEnded { value in
                         let start = dragStart ?? originalFraction
-                        dragStart = start
+                        dragStart = nil
                         let offset = value.translation.width * (layoutDirection == .rightToLeft ? -1 : 1)
                         let minFraction = max(0.32, 240 / width)
                         let maxFraction = min(0.68, 1 - 260 / width)
                         originalFraction = min(maxFraction, max(minFraction, start + offset / width))
                     }
-                    .onEnded { _ in dragStart = nil }
             )
             .accessibilityLabel("调整原页和译文宽度")
             .accessibilityAdjustableAction { direction in

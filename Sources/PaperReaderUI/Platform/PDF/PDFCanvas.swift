@@ -163,7 +163,9 @@ private final class ReaderPDFView: PDFView {
             return coordinator
         }
         func makeNSView(context: Context) -> PDFView { context.coordinator.makeView() }
-        static func dismantleNSView(_ view: PDFView, coordinator: PDFCoordinator) { coordinator.detachSelectionTools() }
+        static func dismantleNSView(_ view: PDFView, coordinator: PDFCoordinator) {
+            coordinator.teardown(view)
+        }
         func updateNSView(_ view: PDFView, context: Context) {
             context.coordinator.update(view, penEnabled: false, focus: focus)
         }
@@ -198,6 +200,10 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
     var keys: [String] = []
     private var renderedHighlights: [String: [Highlight]] = [:]
     private var highlightInk: [String: [PDFAnnotation]] = [:]
+    #if os(macOS)
+        private var availableInkKeys: Set<String> = []
+        private var inkImageCache: [String: NSImage] = [:]
+    #endif
     private struct NoteLocation {
         let page: PDFPage
         let bounds: CGRect
@@ -322,6 +328,9 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
             renderedHighlights = [:]
             highlightInk = [:]
             noteAnnotations = [:]
+            #if os(macOS)
+                reloadAvailableInkKeys(for: currentPaperID)
+            #endif
             if let page = document.page(at: min(oldPage, max(0, document.pageCount - 1))) { view.go(to: page) }
         }
         if let document = view.document {
@@ -631,10 +640,41 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
     }
 
     #if os(macOS)
+        func teardown(_ view: PDFView) {
+            detachSelectionTools()
+            NotificationCenter.default.removeObserver(self)
+            view.document = nil
+            displayedDocument = nil
+            availableInkKeys.removeAll()
+            inkImageCache.removeAll()
+        }
+
+        private func reloadAvailableInkKeys(for paperID: UUID) {
+            inkImageCache.removeAll()
+            let dir = model.root.appendingPathComponent("Papers/\(paperID.uuidString)/Ink", isDirectory: true)
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            availableInkKeys = Set(
+                files.compactMap { name -> String? in
+                    guard name.hasSuffix(".png") else { return nil }
+                    return String(name.dropLast(4))
+                })
+        }
+
         func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> NSView? {
-            guard let index = view.document?.index(for: page), keys.indices.contains(index),
-                let url = inkURL(keys[index], ext: "png"), let image = NSImage(contentsOf: url)
-            else { return nil }
+            guard let index = view.document?.index(for: page), keys.indices.contains(index) else { return nil }
+            let key = keys[index]
+            guard availableInkKeys.contains(key) else { return nil }
+            let image: NSImage
+            if let cached = inkImageCache[key] {
+                image = cached
+            } else if let url = inkURL(key, ext: "png"), let loaded = NSImage(contentsOf: url) {
+                if inkImageCache.count >= 24 { inkImageCache.removeAll() }
+                inkImageCache[key] = loaded
+                image = loaded
+            } else {
+                availableInkKeys.remove(key)
+                return nil
+            }
             let imageView = NSImageView(frame: page.bounds(for: .mediaBox))
             imageView.image = image
             imageView.imageScaling = .scaleAxesIndependently

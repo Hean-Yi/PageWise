@@ -38,6 +38,7 @@ struct SearchView: View {
                         .background(ReaderTheme.elevated, in: Circle())
                 }
                 .readerPlainButton(cornerRadius: 17).foregroundStyle(ReaderTheme.ink)
+                .disabled(search.importingID != nil)
                 .keyboardShortcut(.cancelAction).accessibilityLabel("关闭在线查找")
                 .accessibilityIdentifier("online-search-close").help("关闭在线查找")
             }
