@@ -3,60 +3,29 @@ import CryptoKit
 import Foundation
 
 public actor LibraryStore {
-    private final class ConnectionHandle: @unchecked Sendable {
-        let pointer: OpaquePointer
-        let device: dev_t
-        let inode: ino_t
-        init(_ pointer: OpaquePointer, device: dev_t, inode: ino_t) {
-            self.pointer = pointer
-            self.device = device
-            self.inode = inode
-        }
-        deinit { sqlite3_close(pointer) }
-    }
-
     public nonisolated let directory: URL
     private let databaseURL: URL
+    private let connection: SQLitePersistentHandle
     private var baseline: (state: LibraryState, revision: Int64)?
-    private var connection: ConnectionHandle?
 
     private func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
-        let db: OpaquePointer
-        var info = stat()
-        let existsOnDisk = stat(databaseURL.path, &info) == 0
-        if let existing = connection, existsOnDisk, existing.device == info.st_dev, existing.inode == info.st_ino {
-            db = existing.pointer
-        } else {
-            connection = nil
-            var pointer: OpaquePointer?
-            guard
-                sqlite3_open_v2(
-                    databaseURL.path, &pointer,
-                    SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
-                let opened = pointer
-            else {
-                if let pointer { sqlite3_close(pointer) }
-                throw ReaderError.message("无法打开本地书库。")
-            }
-            sqlite3_busy_timeout(opened, 5000)
-            _ = try? Self.execute(opened, "PRAGMA temp_store=MEMORY")
-            _ = try? Self.execute(opened, "PRAGMA synchronous=NORMAL")
-            var openedInfo = stat()
-            if stat(databaseURL.path, &openedInfo) == 0 {
-                connection = ConnectionHandle(opened, device: openedInfo.st_dev, inode: openedInfo.st_ino)
-            } else {
-                connection = ConnectionHandle(opened, device: 0, inode: 0)
-            }
-            db = opened
-        }
-        return try body(db)
+        try connection.withDatabase(body)
     }
 
     public init(directory: URL) throws {
         self.directory = directory
-        databaseURL = directory.appendingPathComponent("library.sqlite")
+        let dbURL = directory.appendingPathComponent("library.sqlite")
+        databaseURL = dbURL
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try Self.database(at: databaseURL) { db in
+        connection = SQLitePersistentHandle(
+            url: dbURL,
+            openFailure: ReaderError.message("无法打开本地书库。")
+        ) { db in
+            sqlite3_busy_timeout(db, 5000)
+            _ = try? Self.execute(db, "PRAGMA temp_store=MEMORY")
+            _ = try? Self.execute(db, "PRAGMA synchronous=NORMAL")
+        }
+        try connection.withDatabase { db in
             let version = try Self.integer(db, "PRAGMA user_version")
             guard (0...3).contains(version) else { throw ReaderError.message("书库来自更新版本，请升级应用。") }
             try Self.execute(db, "PRAGMA journal_mode=WAL")
@@ -577,7 +546,7 @@ public actor LibraryStore {
     }
 
     public func recordMemoryAudit(memoryID: UUID, action: String, trigger: String) throws {
-        let hash = SHA256.hash(data: Data(trigger.utf8)).map { String(format: "%02x", $0) }.joined()
+        let hash = SHA256.hex(trigger)
         try withDatabase { db in
             try LibraryRecords.statement(
                 db,

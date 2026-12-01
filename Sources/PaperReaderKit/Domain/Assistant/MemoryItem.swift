@@ -254,7 +254,7 @@ public struct MemoryItem: Identifiable, Codable, Sendable, Equatable {
     static func canonicalHash(_ text: String) -> String? {
         let key = MemoryDedupKey.key(text)
         guard key.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
-        return SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return SHA256.hex(key)
     }
 
     private static func fingerprint(_ text: String) -> String? {
@@ -267,6 +267,6 @@ public struct MemoryItem: Identifiable, Codable, Sendable, Equatable {
         var key = words[...]
         while let last = key.last, "。！？!?.… ".contains(last) { key = key.dropLast() }
         guard key.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
-        return SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return SHA256.hex(key)
     }
 }

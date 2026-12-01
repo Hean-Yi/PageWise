@@ -52,11 +52,6 @@ public struct ReaderPreference: Codable, Sendable, Equatable {
             )
     }
 
-    /// Reserve the optional extraction request for an ongoing reader-owned project or question.
-    public static func hasResearchSignal(in message: String) -> Bool {
-        !ResearchQuestionProposal.isOperational(message) && hasResearchIntentClause(in: message)
-    }
-
     public static func isReview(_ text: String) -> Bool {
         matches(
             text,

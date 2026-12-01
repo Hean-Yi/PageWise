@@ -59,7 +59,7 @@ struct AIReflowEvidence: Sendable {
         }
     }
 
-    static func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    static func hash(_ data: Data) -> String { SHA256.hex(data) }
 
     static func configurationDigest(_ settings: ModelSettings) throws -> String {
         let normalized = try settings.normalized()

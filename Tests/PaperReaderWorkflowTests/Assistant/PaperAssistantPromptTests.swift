@@ -377,9 +377,6 @@ private actor ScriptedPaperToolTransport: HTTPTransport {
 
     let paperTools = AgentProfile.paper().resolveTools(additions: ["search_reading_notes"])
     #expect(paperTools == ["read_paper", "search_reading_notes"])
-    #expect(AgentToolGroup.risk(for: "search_library") == .readOnly)
-    #expect(AgentToolGroup.risk(for: "propose_memory") == .memoryWrite)
-    #expect(AgentToolGroup.risk(for: "prepare_delete_paper") == .confirmationGated)
 
     let firstBytes = AgentClient.toolPayloadBytes(for: paperTools)
     let cachedBytes = AgentClient.toolPayloadBytes(for: paperTools)

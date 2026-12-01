@@ -273,7 +273,7 @@ public actor ResearchBriefIndex {
         let counterIDS = counterIDs.map(\.uuidString).sorted().joined(separator: ",")
         let payload =
             "\(kind)|\(label)|\(shelf?.uuidString ?? "")|\(canonicalTerms)|\(canonicalIDS)|\(questions)|\(counterIDS)"
-        let version = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+        let version = SHA256.hex(payload)
         return (identity, version)
     }
 

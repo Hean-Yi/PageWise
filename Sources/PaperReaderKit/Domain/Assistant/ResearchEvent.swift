@@ -249,6 +249,6 @@ enum ResearchEventBuilder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         guard let data = try? encoder.encode(value) else { return "unencodable" }
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return SHA256.hex(data)
     }
 }

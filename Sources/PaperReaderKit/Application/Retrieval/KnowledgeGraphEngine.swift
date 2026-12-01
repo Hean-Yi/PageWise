@@ -98,7 +98,7 @@ public enum KnowledgeGraphEngine {
             hasher.update(data: Data(note.id.uuidString.utf8))
             hasher.update(data: Data(String(note.modifiedAt.timeIntervalSince1970).utf8))
         }
-        return Data(hasher.finalize()).map { String(format: "%02x", $0) }.joined()
+        return hasher.finalize().hexString
     }
 
     /// Builds the zero-LLM deterministic structural graph from library papers, parsed references,
@@ -492,7 +492,7 @@ public enum KnowledgeGraphEngine {
     public static func noteRevisionHash(for note: ReadingNote) -> String {
         let raw = "\(note.id.uuidString)|\(note.modifiedAt.timeIntervalSince1970)|\(note.markdown)"
         let digest = SHA256.hash(data: Data(raw.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return digest.hexString
     }
 
     /// Verifies that an LLM-emitted `evidence_quote` is genuinely grounded in the source note body,

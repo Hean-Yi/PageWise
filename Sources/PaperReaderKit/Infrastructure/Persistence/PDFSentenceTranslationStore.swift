@@ -15,14 +15,9 @@ public actor PDFSentenceTranslationStore {
         }
     }
 
-    private struct Waiter {
-        let id: UUID
-        let continuation: CheckedContinuation<Void, any Error>
-    }
-
     private let directory: URL
-    // An entry means a writer holds this page. Other pages can progress independently.
-    private var waiters: [URL: [Waiter]] = [:]
+    // Serializes concurrent writes per page URL while allowing other pages to progress independently.
+    private let pageLock = KeyedAsyncLock<URL>()
     private var deletionGenerations: [String: UUID] = [:]
 
     public init(root: URL) {
@@ -144,36 +139,8 @@ public actor PDFSentenceTranslationStore {
         return result
     }
 
-    private func acquire(_ url: URL) async throws {
-        let id = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                if Task.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                } else if waiters[url] == nil {
-                    waiters[url] = []
-                    continuation.resume()
-                } else {
-                    waiters[url, default: []].append(Waiter(id: id, continuation: continuation))
-                }
-            }
-        } onCancel: {
-            Task { await self.cancelWaiter(id, for: url) }
-        }
-    }
-
-    private func cancelWaiter(_ id: UUID, for url: URL) {
-        guard let index = waiters[url]?.firstIndex(where: { $0.id == id }) else { return }
-        waiters[url]?.remove(at: index).continuation.resume(throwing: CancellationError())
-    }
-
-    private func release(_ url: URL) {
-        if waiters[url]?.isEmpty == false {
-            waiters[url]?.removeFirst().continuation.resume()
-        } else {
-            waiters[url] = nil
-        }
-    }
+    private func acquire(_ url: URL) async throws { try await pageLock.acquire(url) }
+    private func release(_ url: URL) { pageLock.release(url) }
 
     private func batches(for sentences: [PDFSourceSentence]) -> [[PDFSourceSentence]] {
         var result: [[PDFSourceSentence]] = []
@@ -234,7 +201,7 @@ public actor PDFSentenceTranslationStore {
     }
 
     private func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        SHA256.hex(data)
     }
 
     private func save(_ page: Page, to url: URL) throws {

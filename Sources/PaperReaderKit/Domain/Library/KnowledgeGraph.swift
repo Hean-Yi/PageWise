@@ -39,7 +39,6 @@ public struct KnowledgeGraphNode: Codable, Sendable, Equatable, Hashable, Identi
     }
 
     public static func paperNodeID(_ paperID: UUID) -> String { "paper:" + paperID.uuidString }
-    public static func noteNodeID(_ noteID: UUID) -> String { "note:" + noteID.uuidString }
     public static func entityNodeID(_ canonicalKey: String, shelfID: UUID? = nil) -> String {
         if let shelfID {
             return "entity:\(shelfID.uuidString):\(canonicalKey)"

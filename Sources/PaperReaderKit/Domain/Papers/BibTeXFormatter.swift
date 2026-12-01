@@ -107,10 +107,7 @@ public enum BibTeXFormatter {
             meta?.arxivID
             ?? extractArxivID(from: source?.candidateID)
             ?? extractArxivID(from: paper.sourceURL)
-        let year =
-            meta?.year.map(String.init)
-            ?? extractYear(from: arxivID)
-            ?? String(Calendar(identifier: .gregorian).component(.year, from: paper.addedAt))
+        let year = resolvedYear(for: paper)
         let key = meta?.citeKey ?? citeKey(for: paper, year: year)
         let entryType: String
         if let explicit = meta?.itemType, explicit != .misc {
@@ -154,14 +151,7 @@ public enum BibTeXFormatter {
     }
 
     public static func citeKey(for paper: Paper, year: String? = nil) -> String {
-        let resolvedYear =
-            year
-            ?? paper.bibliographic?.year.map(String.init)
-            ?? extractYear(
-                from: paper.bibliographic?.arxivID
-                    ?? extractArxivID(from: paper.onlineSource?.candidateID)
-                    ?? extractArxivID(from: paper.sourceURL))
-            ?? String(Calendar(identifier: .gregorian).component(.year, from: paper.addedAt))
+        let resolvedYear = year ?? Self.resolvedYear(for: paper)
         if let firstAuthor = paper.bibliographic?.firstAuthor {
             let surname =
                 firstAuthor

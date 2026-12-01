@@ -299,77 +299,48 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
 /// Disposable local store for `ImplicitFeedbackProfile` under `DerivedIndexes/implicit_feedback.json`.
 /// Serializes all read-modify-write mutations inside the actor so concurrent UI signals never lose updates.
 public actor ImplicitFeedbackStore {
-    private let fileURL: URL
-    private var cached: ImplicitFeedbackProfile?
+    private var storage: DerivedJSONProfileStorage<ImplicitFeedbackProfile>
 
     public init(root: URL) {
-        fileURL = root.appendingPathComponent("DerivedIndexes", isDirectory: true)
-            .appendingPathComponent("implicit_feedback.json")
+        storage = DerivedJSONProfileStorage(
+            root: root,
+            fileName: "implicit_feedback.json",
+            makeEmpty: { ImplicitFeedbackProfile() })
     }
 
-    public func load() -> ImplicitFeedbackProfile {
-        if let cached { return cached }
-        guard let data = try? Data(contentsOf: fileURL),
-            let profile = try? JSONDecoder().decode(ImplicitFeedbackProfile.self, from: data)
-        else {
-            let empty = ImplicitFeedbackProfile()
-            cached = empty
-            return empty
-        }
-        cached = profile
-        return profile
-    }
-
-    public func save(_ profile: ImplicitFeedbackProfile) {
-        cached = profile
-        persist(profile)
-    }
+    public func load() -> ImplicitFeedbackProfile { storage.load() }
+    public func save(_ profile: ImplicitFeedbackProfile) { storage.save(profile) }
+    public func reset() { storage.reset() }
 
     @discardableResult
     public func recordDimension(
         _ dimension: CloseReadingDimension, event: ImplicitFeedbackProfile.DimensionEvent,
         shelfID: UUID? = nil, at now: Date = Date()
     ) -> ImplicitFeedbackProfile {
-        var current = load()
-        current.recordDimension(dimension, event: event, shelfID: shelfID, at: now)
-        cached = current
-        persist(current)
-        return current
+        storage.mutate { current in
+            current.recordDimension(dimension, event: event, shelfID: shelfID, at: now)
+            return true
+        }
     }
 
     @discardableResult
     public func recordRetrievalClick(
         matchedLexical: Bool, matchedSemantic: Bool, shelfID: UUID? = nil, at now: Date = Date()
     ) -> ImplicitFeedbackProfile {
-        var current = load()
-        current.recordRetrievalClick(
-            matchedLexical: matchedLexical, matchedSemantic: matchedSemantic, shelfID: shelfID, at: now)
-        cached = current
-        persist(current)
-        return current
+        storage.mutate { current in
+            current.recordRetrievalClick(
+                matchedLexical: matchedLexical, matchedSemantic: matchedSemantic, shelfID: shelfID, at: now)
+            return true
+        }
     }
 
     @discardableResult
     public func recordGraphRelation(
         _ relation: KnowledgeGraphEdge.Relation, dismissed: Bool = false, shelfID: UUID? = nil, at now: Date = Date()
     ) -> ImplicitFeedbackProfile {
-        var current = load()
-        current.recordGraphRelation(relation, dismissed: dismissed, shelfID: shelfID, at: now)
-        cached = current
-        persist(current)
-        return current
-    }
-
-    public func reset() {
-        cached = ImplicitFeedbackProfile()
-        try? FileManager.default.removeItem(at: fileURL)
-    }
-
-    private func persist(_ profile: ImplicitFeedbackProfile) {
-        let dir = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(profile) {
-            try? data.write(to: fileURL, options: .atomic)
+        storage.mutate { current in
+            current.recordGraphRelation(relation, dismissed: dismissed, shelfID: shelfID, at: now)
+            return true
         }
     }
 }

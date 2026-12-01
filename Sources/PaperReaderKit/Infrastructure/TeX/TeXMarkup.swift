@@ -416,7 +416,7 @@ final class TeXMarkup {
     }
 
     private func anchor(_ label: String) -> String {
-        "tex-" + SHA256.hash(data: Data(label.utf8)).map { String(format: "%02x", $0) }.joined()
+        "tex-" + SHA256.hex(label)
     }
     private func escape(_ text: String) -> String {
         HTMLPaperParser.escape(text).replacingOccurrences(of: "'", with: "&#39;")

@@ -30,7 +30,7 @@ extension LibraryStore {
         try removeManagedPath(["Papers", id.uuidString])
         try removeManagedPath(["NoteBindings", id.uuidString + ".json"])
         if !keepDigest {
-            let key = SHA256.hash(data: Data(digest.utf8)).map { String(format: "%02x", $0) }.joined()
+            let key = SHA256.hex(digest)
             try removeManagedPath(["PDFTranslations", key])
             try removeManagedPath(["PaperAbstracts", "v1", key])
         }

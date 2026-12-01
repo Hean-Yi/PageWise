@@ -49,18 +49,10 @@ public struct AgentClient: AgentCompleting {
             settings: settings, key: key, messages: messages, stream: onPartial != nil,
             toolChoice: limits.maxToolCalls > 0 ? .auto : finalToolChoice, availableToolNames: limits.availableToolNames
         )
-        let maxRetries = max(0, min(3, limits.maxTransientRetries))
-        var attempt = 0
-        while true {
-            do {
-                return try await executeAttempt(
-                    request: request, messages: messages, limits: limits, onPartial: onPartial,
-                    onReasoning: onReasoning, canRetry: attempt < maxRetries)
-            } catch let retry as RetrySignal {
-                attempt += 1
-                try Task.checkCancellation()
-                try await Task.sleep(for: .milliseconds(retry.delayMilliseconds))
-            }
+        return try await ModelHTTPPolicy.withTransientRetries(maxRetries: limits.maxTransientRetries) { canRetry in
+            try await executeAttempt(
+                request: request, messages: messages, limits: limits, onPartial: onPartial,
+                onReasoning: onReasoning, canRetry: canRetry)
         }
     }
 
@@ -71,10 +63,6 @@ public struct AgentClient: AgentCompleting {
             guard !tools.isEmpty else { return 0 }
             return (try? JSONEncoder().encode(tools).count) ?? 0
         }
-    }
-
-    private struct RetrySignal: Error {
-        let delayMilliseconds: Int
     }
 
     private func executeAttempt(
@@ -122,7 +110,7 @@ public struct AgentClient: AgentCompleting {
             try Task.checkCancellation()
             if case .rateLimited = failure {
                 if canRetry, await !tracker.emitted {
-                    throw RetrySignal(delayMilliseconds: 500)
+                    throw ModelHTTPPolicy.RetrySignal(delayMilliseconds: 500)
                 }
                 throw ReaderError.message(failure.localizedDescription)
             }
@@ -132,8 +120,8 @@ public struct AgentClient: AgentCompleting {
             throw failure
         } catch let urlError as URLError {
             try Task.checkCancellation()
-            if canRetry, await !tracker.emitted, Self.isTransientNetworkError(urlError) {
-                throw RetrySignal(delayMilliseconds: 200)
+            if canRetry, await !tracker.emitted, ModelHTTPPolicy.isTransientNetworkError(urlError) {
+                throw ModelHTTPPolicy.RetrySignal(delayMilliseconds: 200)
             }
             throw ReaderError.message("模型网络请求未完成，请检查连接后重试。")
         } catch {
@@ -143,17 +131,17 @@ public struct AgentClient: AgentCompleting {
         try Task.checkCancellation()
         switch response.statusCode {
         case 200...299: break
-        case 401, 403: throw ReaderError.message("模型服务拒绝访问，请检查密钥、模型权限和 API 地址。")
+        case 401, 403: throw ModelHTTPPolicy.authDeniedError()
         case 429:
             if canRetry, await !tracker.emitted,
-                let delayMs = Self.retryAfterMilliseconds(response, fallback: 500)
+                let delayMs = ModelHTTPPolicy.retryAfterMilliseconds(response, fallback: 500)
             {
-                throw RetrySignal(delayMilliseconds: delayMs)
+                throw ModelHTTPPolicy.RetrySignal(delayMilliseconds: delayMs)
             }
             throw ReaderError.message("模型服务限流或额度不足，请稍后重试。")
         case 500, 502, 503, 504:
             if canRetry, await !tracker.emitted {
-                throw RetrySignal(delayMilliseconds: 300)
+                throw ModelHTTPPolicy.RetrySignal(delayMilliseconds: 300)
             }
             throw ReaderError.message("模型请求失败（HTTP \(response.statusCode)）；重试后仍未恢复。")
         default: throw ReaderError.message("模型请求失败（HTTP \(response.statusCode)）；没有自动重试。")
@@ -208,25 +196,6 @@ public struct AgentClient: AgentCompleting {
     private actor StreamingProgressFlag {
         private(set) var emitted = false
         func markEmitted() { emitted = true }
-    }
-
-    private static func isTransientNetworkError(_ error: URLError) -> Bool {
-        switch error.code {
-        case .timedOut, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func retryAfterMilliseconds(_ response: HTTPURLResponse, fallback: Int) -> Int? {
-        guard
-            let raw = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(
-                in: .whitespacesAndNewlines),
-            let seconds = Double(raw)
-        else { return fallback }
-        guard seconds <= 10 else { return nil }
-        return max(100, Int((seconds * 1000).rounded()))
     }
 
     private static func incompleteReply(_ failure: ModelStreamFailure) -> ReaderError {

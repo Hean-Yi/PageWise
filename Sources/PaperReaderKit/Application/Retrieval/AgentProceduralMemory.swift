@@ -322,32 +322,19 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
 /// Disposable local store for `AgentProceduralProfile` under `DerivedIndexes/procedural_memory.json`.
 /// Serializes all read-modify-write operations inside the actor to prevent concurrent snapshot overwrites.
 public actor AgentProceduralMemoryStore {
-    private let fileURL: URL
-    private var cached: AgentProceduralProfile?
+    private var storage: DerivedJSONProfileStorage<AgentProceduralProfile>
 
     public init(root: URL) {
-        fileURL = root.appendingPathComponent("DerivedIndexes", isDirectory: true)
-            .appendingPathComponent("procedural_memory.json")
+        storage = DerivedJSONProfileStorage(
+            root: root,
+            fileName: "procedural_memory.json",
+            makeEmpty: { AgentProceduralProfile() },
+            onLoad: { $0.prune() })
     }
 
-    public func load() -> AgentProceduralProfile {
-        if let cached { return cached }
-        guard let data = try? Data(contentsOf: fileURL),
-            var profile = try? JSONDecoder().decode(AgentProceduralProfile.self, from: data)
-        else {
-            let empty = AgentProceduralProfile()
-            cached = empty
-            return empty
-        }
-        profile.prune()
-        cached = profile
-        return profile
-    }
-
-    public func save(_ profile: AgentProceduralProfile) {
-        cached = profile
-        persist(profile)
-    }
+    public func load() -> AgentProceduralProfile { storage.load() }
+    public func save(_ profile: AgentProceduralProfile) { storage.save(profile) }
+    public func reset() { storage.reset() }
 
     @discardableResult
     public func record(
@@ -355,13 +342,12 @@ public actor AgentProceduralMemoryStore {
         errorKind: AgentToolErrorKind? = nil,
         turnID: UUID = UUID(), eventID: UUID = UUID(), at now: Date = Date()
     ) -> AgentProceduralProfile {
-        var current = load()
-        _ = current.record(
-            kind, scopeKey: scopeKey, target: target, errorKind: errorKind,
-            turnID: turnID, eventID: eventID, at: now)
-        cached = current
-        persist(current)
-        return current
+        storage.mutate { current in
+            _ = current.record(
+                kind, scopeKey: scopeKey, target: target, errorKind: errorKind,
+                turnID: turnID, eventID: eventID, at: now)
+            return true
+        }
     }
 
     @discardableResult
@@ -369,33 +355,14 @@ public actor AgentProceduralMemoryStore {
         _ kind: AgentProceduralProfile.SignalKind, scopeKey: String = "global", target: String,
         at now: Date = Date()
     ) -> AgentProceduralProfile {
-        var current = load()
-        current.recordPositiveOutcome(kind, scopeKey: scopeKey, target: target, at: now)
-        cached = current
-        persist(current)
-        return current
+        storage.mutate { current in
+            current.recordPositiveOutcome(kind, scopeKey: scopeKey, target: target, at: now)
+            return true
+        }
     }
 
     @discardableResult
     public func revokeLesson(id: UUID) -> AgentProceduralProfile {
-        var current = load()
-        if current.revokeLesson(id: id) {
-            cached = current
-            persist(current)
-        }
-        return current
-    }
-
-    public func reset() {
-        cached = AgentProceduralProfile()
-        try? FileManager.default.removeItem(at: fileURL)
-    }
-
-    private func persist(_ profile: AgentProceduralProfile) {
-        let dir = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(profile) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        storage.mutate { $0.revokeLesson(id: id) }
     }
 }

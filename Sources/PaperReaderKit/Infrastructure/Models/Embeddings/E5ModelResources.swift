@@ -57,7 +57,7 @@ enum E5ModelResources {
             try Task.checkCancellation()
             hash.update(data: data)
         }
-        guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == asset.digest else {
+        guard hash.finalize().hexString == asset.digest else {
             throw ReaderError.message("模型校验失败，请重新下载。")
         }
     }

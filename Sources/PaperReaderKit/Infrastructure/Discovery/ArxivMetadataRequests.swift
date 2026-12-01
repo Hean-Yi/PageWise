@@ -89,13 +89,11 @@ actor ArxivMetadataRequests {
     private var earliestStart = ContinuousClock.now
     private var cooldown: (until: Date, status: Int)?
     private var doiRetryAt: Date?
-    private enum Queue: Hashable {
+    private enum Queue: Hashable, Sendable {
         case search(String)
         case doi, atom
     }
-    private typealias Waiter = (id: UUID, continuation: CheckedContinuation<Void, any Error>)
-    // An entry exists while its owner holds the queue, even when nobody is waiting.
-    private var waiters: [Queue: [Waiter]] = [:]
+    private let queueLock = KeyedAsyncLock<Queue>()
 
     init(
         spacing: Duration = .seconds(3), maxAutomaticWait: TimeInterval = 15, throttleDelay: TimeInterval = 30,
@@ -241,34 +239,6 @@ actor ArxivMetadataRequests {
         return format.date(from: value)
     }
 
-    private func acquire(_ queue: Queue) async throws {
-        let id = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                if Task.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                } else if waiters[queue] == nil {
-                    waiters[queue] = []
-                    continuation.resume()
-                } else {
-                    waiters[queue]?.append((id, continuation))
-                }
-            }
-        } onCancel: {
-            Task { await self.cancelWaiter(id, in: queue) }
-        }
-    }
-
-    private func cancelWaiter(_ id: UUID, in queue: Queue) {
-        guard let index = waiters[queue]?.firstIndex(where: { $0.id == id }) else { return }
-        waiters[queue]?.remove(at: index).continuation.resume(throwing: CancellationError())
-    }
-
-    private func release(_ queue: Queue) {
-        if waiters[queue]?.isEmpty == false {
-            waiters[queue]?.removeFirst().continuation.resume()
-        } else {
-            waiters.removeValue(forKey: queue)
-        }
-    }
+    private func acquire(_ queue: Queue) async throws { try await queueLock.acquire(queue) }
+    private func release(_ queue: Queue) { queueLock.release(queue) }
 }

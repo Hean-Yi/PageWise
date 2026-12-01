@@ -28,8 +28,7 @@ actor ScholarlyIndexes {
     private var retryAfter: [PaperSearchSource: Date] = [:]
     private var dblpVerificationUntil: Date?
     private var cache: [URL: (expires: Date, records: [PaperCandidate])] = [:]
-    private typealias Waiter = (id: UUID, continuation: CheckedContinuation<Void, any Error>)
-    private var queues: [PaperSearchSource: [Waiter]] = [:]
+    private let sourceLock = KeyedAsyncLock<PaperSearchSource>()
 
     init(transport: any HTTPTransport = NetworkTransport()) { self.transport = transport }
 
@@ -199,34 +198,6 @@ actor ScholarlyIndexes {
     }
 
     // One active metadata request per service, with independently cancellable waiters.
-    private func acquire(_ source: PaperSearchSource) async throws {
-        let id = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                if Task.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                } else if queues[source] == nil {
-                    queues[source] = []
-                    continuation.resume()
-                } else {
-                    queues[source]?.append((id, continuation))
-                }
-            }
-        } onCancel: {
-            Task { await self.cancelWaiter(id, for: source) }
-        }
-    }
-
-    private func cancelWaiter(_ id: UUID, for source: PaperSearchSource) {
-        guard let index = queues[source]?.firstIndex(where: { $0.id == id }) else { return }
-        queues[source]?.remove(at: index).continuation.resume(throwing: CancellationError())
-    }
-
-    private func release(_ source: PaperSearchSource) {
-        if queues[source]?.isEmpty == false {
-            queues[source]?.removeFirst().continuation.resume()
-        } else {
-            queues.removeValue(forKey: source)
-        }
-    }
+    private func acquire(_ source: PaperSearchSource) async throws { try await sourceLock.acquire(source) }
+    private func release(_ source: PaperSearchSource) { sourceLock.release(source) }
 }

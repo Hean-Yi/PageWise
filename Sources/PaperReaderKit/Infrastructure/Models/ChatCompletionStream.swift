@@ -24,7 +24,7 @@ extension ModelClient {
         let response = try await transport.stream(for: request) { data in try await decoder.consume(data) }
         switch response.statusCode {
         case 200...299: break
-        case 401, 403: throw ReaderError.message("模型服务拒绝访问，请检查密钥、模型权限和 API 地址。")
+        case 401, 403: throw ModelHTTPPolicy.authDeniedError()
         case 429: throw ReaderError.message("模型服务限流或额度不足，请稍后重试。已完成段落已保留。")
         default: throw ReaderError.message("模型请求失败（HTTP \(response.statusCode)），未自动重试。")
         }

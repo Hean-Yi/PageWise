@@ -16,25 +16,9 @@ public struct ModelClient: Sendable {
             settings: settings, key: key,
             messages: [.init(role: "system", content: system), .init(role: "user", content: user)],
             maxOutputTokens: maxOutputTokens, jsonOutput: jsonOutput)
-        let maxRetries = max(0, min(3, maxTransientRetries))
-        var attempt = 0
-        while true {
-            do {
-                return try await completeOnce(
-                    request: request, jsonOutput: jsonOutput, canRetry: attempt < maxRetries)
-            } catch let retry as RetrySignal {
-                attempt += 1
-                guard attempt <= maxRetries else {
-                    throw ReaderError.message("模型服务暂时不可用，重试后仍未恢复。")
-                }
-                try Task.checkCancellation()
-                try await Task.sleep(for: .milliseconds(retry.delayMilliseconds))
-            }
+        return try await ModelHTTPPolicy.withTransientRetries(maxRetries: maxTransientRetries) { canRetry in
+            try await completeOnce(request: request, jsonOutput: jsonOutput, canRetry: canRetry)
         }
-    }
-
-    private struct RetrySignal: Error {
-        let delayMilliseconds: Int
     }
 
     private func completeOnce(request: URLRequest, jsonOutput: Bool, canRetry: Bool) async throws -> String {
@@ -44,22 +28,22 @@ public struct ModelClient: Sendable {
             (data, response) = try await transport.data(for: request)
         } catch let urlError as URLError {
             try Task.checkCancellation()
-            if canRetry, Self.isTransientNetworkError(urlError) {
-                throw RetrySignal(delayMilliseconds: 300)
+            if canRetry, ModelHTTPPolicy.isTransientNetworkError(urlError) {
+                throw ModelHTTPPolicy.RetrySignal(delayMilliseconds: 300)
             }
             throw ReaderError.message("模型网络请求未完成，请检查连接后重试。")
         }
         switch response.statusCode {
         case 200...299: break
-        case 401, 403: throw ReaderError.message("模型服务拒绝访问，请检查密钥、模型权限和 API 地址。")
+        case 401, 403: throw ModelHTTPPolicy.authDeniedError()
         case 408, 425, 429:
-            if canRetry, let delay = Self.retryAfterMilliseconds(response, fallback: 500) {
-                throw RetrySignal(delayMilliseconds: delay)
+            if canRetry, let delay = ModelHTTPPolicy.retryAfterMilliseconds(response, fallback: 500) {
+                throw ModelHTTPPolicy.RetrySignal(delayMilliseconds: delay)
             }
             throw ReaderError.message("模型服务限流或额度不足，请稍后重试。已完成内容已保留。")
         case 500...599:
-            if canRetry, let delay = Self.retryAfterMilliseconds(response, fallback: 400) {
-                throw RetrySignal(delayMilliseconds: delay)
+            if canRetry, let delay = ModelHTTPPolicy.retryAfterMilliseconds(response, fallback: 400) {
+                throw ModelHTTPPolicy.RetrySignal(delayMilliseconds: delay)
             }
             throw ReaderError.message("模型请求失败（HTTP \(response.statusCode)）；重试后仍未恢复。")
         default: throw ReaderError.message("模型请求失败（HTTP \(response.statusCode)）。未自动重试。")
@@ -84,26 +68,6 @@ public struct ModelClient: Sendable {
     }
 
     static let maximumResponseBytes = 2_000_000
-
-    private static func isTransientNetworkError(_ error: URLError) -> Bool {
-        switch error.code {
-        case .timedOut, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
-            .notConnectedToInternet:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func retryAfterMilliseconds(_ response: HTTPURLResponse, fallback: Int) -> Int? {
-        guard
-            let raw = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(
-                in: .whitespacesAndNewlines),
-            let seconds = Double(raw)
-        else { return fallback }
-        guard seconds <= 10 else { return nil }
-        return max(100, Int((seconds * 1000).rounded()))
-    }
 
     struct TruncatedCompletion: LocalizedError {
         var errorDescription: String? { "模型未返回完整文本，结果未保存；可调整模型或重试。" }

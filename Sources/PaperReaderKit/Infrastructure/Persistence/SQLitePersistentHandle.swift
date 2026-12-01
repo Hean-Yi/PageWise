@@ -12,14 +12,20 @@ final class SQLitePersistentHandle: @unchecked Sendable {
     }
 
     let url: URL
+    private let openFailure: any Error
     private let configure: (OpaquePointer) throws -> Void
     private let lock = NSLock()
     private var handle: OpaquePointer?
     private var identity: FileIdentity?
     private var configured = false
 
-    init(url: URL, configure: @escaping (OpaquePointer) throws -> Void) {
+    init(
+        url: URL,
+        openFailure: any Error = LibraryRecords.writeFailure,
+        configure: @escaping (OpaquePointer) throws -> Void
+    ) {
         self.url = url
+        self.openFailure = openFailure
         self.configure = configure
     }
 
@@ -59,13 +65,13 @@ final class SQLitePersistentHandle: @unchecked Sendable {
                 let db = opened
             else {
                 if let opened { sqlite3_close_v2(opened) }
-                throw LibraryRecords.writeFailure
+                throw openFailure
             }
             handle = db
             identity = Self.fileIdentity(at: url.path)
             configured = false
         }
-        guard let db = handle else { throw LibraryRecords.writeFailure }
+        guard let db = handle else { throw openFailure }
         if !configured {
             try configure(db)
             configured = true

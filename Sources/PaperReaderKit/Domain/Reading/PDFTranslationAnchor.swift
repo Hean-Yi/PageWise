@@ -4,7 +4,7 @@ import Foundation
 extension NoteAnchor {
     /// A new translation of the same passage has its own coordinate space.
     public static func pdfTranslationTarget(sentenceID: String, translation: String) -> String {
-        let digest = SHA256.hash(data: Data(translation.utf8)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hex(translation)
         return "pdf-translation:\(sentenceID):\(digest)"
     }
 

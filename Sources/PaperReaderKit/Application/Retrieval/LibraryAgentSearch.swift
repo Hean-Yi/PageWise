@@ -339,24 +339,14 @@ public actor LibraryAgentSearchIndex {
             return fusedBase.prefix(bounded).compactMap { byID[$0] }
         }
         // Unified 3-way RRF: lexical + semantic + graph PPR.
-        var rrfScores: [UUID: Double] = [:]
-        for (rank, id) in lexical.map(\.paperID).enumerated() {
-            rrfScores[id, default: 0] += lexicalWeight / Double(60 + rank)
-        }
-        for (rank, id) in hits.map(\.passage.sourceID).enumerated() {
-            rrfScores[id, default: 0] += semanticWeight / Double(60 + rank)
-        }
-        for (rank, id) in graphRankedIDs.enumerated() {
-            rrfScores[id, default: 0] += graphWeight / Double(60 + rank)
-        }
-        return
-            rrfScores
-            .sorted { lhs, rhs in
-                if lhs.value != rhs.value { return lhs.value > rhs.value }
-                return lhs.key.uuidString < rhs.key.uuidString
-            }
-            .prefix(bounded)
-            .compactMap { byID[$0.key] }
+        let fusedThreeWay = SemanticPassageIndex.fused(
+            lists: [
+                (ids: lexical.map(\.paperID), weight: lexicalWeight, support: [:]),
+                (ids: hits.map(\.passage.sourceID), weight: semanticWeight, support: [:]),
+                (ids: graphRankedIDs, weight: graphWeight, support: [:]),
+            ],
+            k: 60)
+        return fusedThreeWay.prefix(bounded).compactMap { byID[$0] }
     }
 }
 

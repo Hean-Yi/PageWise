@@ -89,7 +89,7 @@ public actor HTMLReadingStore {
         var retained = false
         defer { if !retained { for url in created { try? FileManager.default.removeItem(at: url) } } }
         func saveAsset(_ bytes: Data, ext: String) throws -> String {
-            let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            let hash = SHA256.hex(bytes)
             let name = "asset-\(hash).\(ext)"
             let file = folder.appendingPathComponent(name)
             if !FileManager.default.fileExists(atPath: file.path) {

@@ -290,31 +290,10 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
         }
     }
 
-    /// Extract a JSON object payload even when a lightweight model wraps it in Markdown code fences
-    /// or adds brief surrounding prose.
+    /// Extract a JSON object payload even when a lightweight model wraps it in `<think>` tags,
+    /// Markdown code fences, or brief surrounding prose.
     public static func extractJSONObject(from raw: String) -> Data? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.first == "{" && trimmed.last == "}" {
-            return Data(trimmed.utf8)
-        }
-        var candidate = trimmed
-        if candidate.hasPrefix("```") {
-            if let firstNewline = candidate.firstIndex(of: "\n") {
-                candidate = String(candidate[candidate.index(after: firstNewline)...])
-            }
-            if let closingFence = candidate.range(of: "```", options: .backwards) {
-                candidate = String(candidate[..<closingFence.lowerBound])
-            }
-            candidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-            if candidate.first == "{" && candidate.last == "}" {
-                return Data(candidate.utf8)
-            }
-        }
-        guard let start = candidate.firstIndex(of: "{"), let end = candidate.lastIndex(of: "}"), start < end else {
-            return nil
-        }
-        return Data(candidate[start...end].utf8)
+        ModelJSON.extractObject(from: raw).map { Data($0.utf8) }
     }
 
     mutating func accept(_ response: String, batch: [Candidate], prior: [Connection]) {

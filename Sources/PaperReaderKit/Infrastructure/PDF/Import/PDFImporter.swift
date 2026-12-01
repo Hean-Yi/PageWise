@@ -72,6 +72,6 @@ public actor PDFImporter {
                 throw ReaderError.message("无法读取 PDF，请先确认文件完整且已解锁。")
             }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return hasher.finalize().hexString
     }
 }

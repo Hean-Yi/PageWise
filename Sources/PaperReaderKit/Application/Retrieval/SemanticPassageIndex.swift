@@ -291,17 +291,36 @@ public actor SemanticPassageIndex {
     ) -> [UUID] {
         if semantic.isEmpty { return lexical }
         if lexical.isEmpty { return semantic }
+        return fused(
+            lists: [
+                (ids: lexical, weight: lexicalWeight, support: lexicalSupport),
+                (ids: semantic, weight: semanticWeight, support: [:]),
+            ],
+            k: 31,
+            tieBreakOrder: lexical)
+    }
+
+    /// Unified multi-way Reciprocal Rank Fusion shared across 2-way (lexical + semantic) and
+    /// 3-way (lexical + semantic + knowledge graph PPR) retrieval pipelines.
+    public nonisolated static func fused(
+        lists: [(ids: [UUID], weight: Double, support: [UUID: Double])],
+        k: Double = 60,
+        tieBreakOrder: [UUID]? = nil
+    ) -> [UUID] {
         var scores: [UUID: Double] = [:]
-        for (rank, id) in lexical.enumerated() {
-            scores[id, default: 0] += lexicalWeight * (lexicalSupport[id] ?? 1) / Double(31 + rank)
+        for list in lists where list.weight > 0 && !list.ids.isEmpty {
+            for (rank, id) in list.ids.enumerated() {
+                let boost = list.support[id] ?? 1.0
+                scores[id, default: 0] += list.weight * boost / (k + Double(rank))
+            }
         }
-        for (rank, id) in semantic.enumerated() {
-            scores[id, default: 0] += semanticWeight / Double(31 + rank)
-        }
-        let exactOrder = Dictionary(uniqueKeysWithValues: lexical.enumerated().map { ($1, $0) })
-        return scores.keys.sorted {
-            if scores[$0] != scores[$1] { return scores[$0]! > scores[$1]! }
-            return (exactOrder[$0] ?? Int.max) < (exactOrder[$1] ?? Int.max)
+        let exactOrder = tieBreakOrder.map { Dictionary(uniqueKeysWithValues: $0.enumerated().map { ($1, $0) }) }
+        return scores.keys.sorted { lhs, rhs in
+            if scores[lhs] != scores[rhs] { return scores[lhs]! > scores[rhs]! }
+            if let exactOrder {
+                return (exactOrder[lhs] ?? Int.max) < (exactOrder[rhs] ?? Int.max)
+            }
+            return lhs.uuidString < rhs.uuidString
         }
     }
 }

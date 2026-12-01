@@ -1,14 +1,6 @@
 import Foundation
 import os
 
-/// Risk classification for tools registered in the unified Agent Harness.
-public enum AgentToolRisk: String, Sendable, Equatable {
-    case readOnly
-    case memoryWrite
-    case libraryMutation
-    case confirmationGated
-}
-
 /// Structured error attribution for Agent tool invocations. Distinguishes agent-controllable
 /// validation/ordering mistakes from transient network faults or reader policy denials.
 public enum AgentToolErrorKind: String, Codable, Sendable, Equatable {
@@ -74,18 +66,6 @@ public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
                 "create_shelf", "rename_shelf", "move_papers", "tag_papers", "prepare_delete_shelf",
                 "prepare_delete_paper", "prepare_local_import",
             ]
-        }
-    }
-
-    public static func risk(for toolName: String) -> AgentToolRisk {
-        if AgentToolConcurrency.readOnlyTools.contains(toolName) { return .readOnly }
-        switch toolName {
-        case "remember_preference", "propose_memory", "revise_memory", "forget_memory", "propose_research_question":
-            return .memoryWrite
-        case "prepare_delete_paper", "prepare_delete_shelf", "prepare_local_import", "ask_user":
-            return .confirmationGated
-        default:
-            return .libraryMutation
         }
     }
 }

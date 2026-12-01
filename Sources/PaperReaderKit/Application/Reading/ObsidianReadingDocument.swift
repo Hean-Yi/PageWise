@@ -101,7 +101,7 @@ public enum ObsidianReadingDocument {
             }
             let marks = state.highlights.filter { $0.paperID == paper.id && !$0.text.isEmpty }.map { mark in
                 let location = Self.location(key: mark.pageKey, version: mark.contentVersion, in: paper)
-                let style = Self.color(mark.color ?? .yellow) + (mark.style == .underline ? "下划线" : "高亮")
+                let style = (mark.color ?? .yellow).label + (mark.style == .underline ? "下划线" : "高亮")
                 let version = mark.pageKey.hasPrefix("original-") ? paper.digest + ":original-0" : mark.contentVersion
                 // PDF marks can predate text offsets. Retain a row per mark even if its page and text
                 // match a note, while avoiding a second full copy of the same excerpt.
@@ -223,19 +223,6 @@ public enum ObsidianReadingDocument {
                 if position.mode != "original" { return "重排第 \(position.pageIndex + 1) 页" }
             }
             return "已保存的原文摘录"
-        }
-
-        private static func color(_ color: AnnotationColor) -> String {
-            switch color {
-            case .yellow: "黄色"
-            case .red: "红色"
-            case .green: "绿色"
-            case .blue: "蓝色"
-            case .purple: "紫色"
-            case .pink: "粉色"
-            case .orange: "橙色"
-            case .gray: "灰色"
-            }
         }
 
         private static func quote(_ text: String) -> String {

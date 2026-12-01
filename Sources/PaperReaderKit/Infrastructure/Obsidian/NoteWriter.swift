@@ -45,7 +45,7 @@ public enum NoteMerger {
     }
 
     public static func hash(_ text: String) -> String {
-        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        SHA256.hex(text)
     }
 }
 
@@ -198,7 +198,7 @@ public actor VaultService {
             .filter { $0.pathExtension == "png" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         return try files.map { file in
             let data = try Data(contentsOf: file)
-            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let digest = SHA256.hex(data)
             let name =
                 "\(paperID.uuidString)-\(file.deletingPathExtension().lastPathComponent)-\(digest.prefix(12)).png"
             let destination = assets.appendingPathComponent(name)
