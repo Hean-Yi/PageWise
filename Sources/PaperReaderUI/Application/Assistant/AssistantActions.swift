@@ -722,10 +722,12 @@ extension ReaderModel {
                 let others = state.papers.filter { $0.id != paper.id && !pendingImportIDs.contains($0.id) }
                 guard !others.isEmpty else { return .searchLibrary([]) }
                 let paperShelfID = state.paperShelfIDs[paper.id.uuidString]
+                let graphSnapshot = knowledgeGraphSnapshot
                 let matches = try await paperSearchIndex.search(
                     query, papers: others, limit: 5,
                     lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: paperShelfID),
-                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier(shelfID: paperShelfID))
+                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier(shelfID: paperShelfID),
+                    graph: graphSnapshot.activeEdges.isEmpty ? nil : graphSnapshot)
                 try Task.checkCancellation()
                 let resolved = matches.compactMap { hit -> PaperAssistantToolOutcome.LibraryHit? in
                     guard !hit.excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }

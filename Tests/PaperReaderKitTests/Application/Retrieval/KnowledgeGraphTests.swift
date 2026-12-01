@@ -147,6 +147,63 @@ import Testing
     #expect(invalidated.activeEdges.isEmpty)
 }
 
+@Test func persistentFTSReusesDiskIndexAndE5ConsolidatesSemanticEntityAliases() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let ftsURL = root.appendingPathComponent("DerivedIndexes/search.sqlite")
+    let paperID = UUID()
+
+    // 1. Persistent FTS5 writes to disk, skips redundant re-index on matching fingerprint, and deletes by rowid.
+    do {
+        let index = LibraryFTSIndex(url: ftsURL)
+        #expect(index.isAvailable)
+        index.replace(
+            paperID: paperID, title: "Graph RAG Survey",
+            passages: [(nil, 0, "Personalized PageRank enables multi-hop scholarly retrieval.")],
+            fingerprint: "fp-v1")
+        #expect(index.storedFingerprint(for: paperID) == "fp-v1")
+        #expect(index.search(terms: ["pagerank"], limit: 5).first?.paperID == paperID)
+    }
+    do {
+        let reopened = LibraryFTSIndex(url: ftsURL)
+        #expect(reopened.storedFingerprint(for: paperID) == "fp-v1")
+        #expect(reopened.search(terms: ["pagerank"], limit: 5).first?.paperID == paperID)
+        reopened.remove(paperID: paperID)
+        #expect(reopened.storedFingerprint(for: paperID) == nil)
+        #expect(reopened.search(terms: ["pagerank"], limit: 5).isEmpty)
+    }
+
+    // 2. Semantic entity alias consolidation via SemanticTextEncoder merges synonymous entities and redirects edges.
+    struct AliasEncoder: SemanticTextEncoder {
+        let identifier = "alias-test"
+        func isInstalled() async -> Bool { true }
+        func retrievalQuery(_ text: String) async throws -> (vector: [Float], minimum: Float)? { ([1, 0], 0.1) }
+        func encode(_ texts: [String], as role: SemanticTextRole) async throws -> [[Float]] {
+            texts.map { label in
+                if label.contains("FlashAttention-2") || label == "FA2" { return [1, 0] }
+                return [0, 1]
+            }
+        }
+    }
+    let nFull = KnowledgeGraphNode(
+        id: KnowledgeGraphNode.entityNodeID("flashattention2"), kind: .entity, entityType: .method,
+        label: "FlashAttention-2")
+    let nAlias = KnowledgeGraphNode(
+        id: KnowledgeGraphNode.entityNodeID("fa2"), kind: .entity, entityType: .method, label: "FA2")
+    let nOther = KnowledgeGraphNode(
+        id: KnowledgeGraphNode.entityNodeID("flashattention1"), kind: .entity, entityType: .method,
+        label: "FlashAttention-1")
+    let eAlias = KnowledgeGraphEdge(
+        sourceID: nAlias.id, targetID: nOther.id, layer: .semantic, relation: .improvesOver, weight: 1.3,
+        evidencePaperID: paperID, evidenceQuote: "FA2 faster than FA1")
+    let snapshot = KnowledgeGraphSnapshot(nodes: [nFull, nAlias, nOther], edges: [eAlias])
+    let consolidated = await KnowledgeGraphEngine.consolidateSemanticEntities(in: snapshot, encoder: AliasEncoder())
+    #expect(consolidated.nodes.count == 2)
+    #expect(!consolidated.nodes.contains { $0.id == nAlias.id })
+    #expect(consolidated.edges.first?.sourceID == nFull.id)
+    #expect(consolidated.edges.first?.targetID == nOther.id)
+}
+
 @Test func semanticClaimsEnforceGroundingMentionsBridgeShelfIsolationAndTombstones() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }

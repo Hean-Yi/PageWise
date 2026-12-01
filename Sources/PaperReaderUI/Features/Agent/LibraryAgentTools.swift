@@ -478,10 +478,12 @@ extension LibraryAgent {
             let limit = min(max(0, limits.maxResults), 20)
             let papers = reader.state.papers.filter { !reader.pendingImportIDs.contains($0.id) }
             let activeShelf = reader.activeShelfID
+            let graphSnapshot = reader.knowledgeGraphSnapshot
             let matches = try await reader.paperSearchIndex.search(
                 query, papers: papers, limit: limit + 1,
                 lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: activeShelf),
-                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier(shelfID: activeShelf))
+                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier(shelfID: activeShelf),
+                graph: graphSnapshot.activeEdges.isEmpty ? nil : graphSnapshot)
             try check(epoch)
             let pageCounts = Dictionary(
                 reader.state.papers.lazy.filter { !self.reader.pendingImportIDs.contains($0.id) }.map {

@@ -119,7 +119,7 @@ public actor LibraryAgentSearchIndex {
 
     private let root: URL?
 
-    private let fts = LibraryFTSIndex()
+    private let fts: LibraryFTSIndex
     private let semantic: SemanticPassageIndex
     private var passages: [SemanticPassage]?
     private var generation: UInt64 = 0
@@ -128,9 +128,14 @@ public actor LibraryAgentSearchIndex {
         root: URL? = nil, encoder: (any SemanticTextEncoder)? = nil, minimumScore: Float? = nil
     ) {
         self.root = root
+        fts = LibraryFTSIndex(url: root?.appendingPathComponent("DerivedIndexes/search.sqlite"))
         semantic = SemanticPassageIndex(
             encoder: encoder, cacheURL: root?.appendingPathComponent("DerivedIndexes/vectors.sqlite"),
             namespace: "papers", minimumScore: minimumScore)
+    }
+
+    private static func ftsFingerprint(for paper: Paper) -> String {
+        "\(paper.digest)|\(paper.title)|\(paper.blocks.count)|\(paper.pageCount)"
     }
 
     private func corpus() -> [SemanticPassage] {
@@ -165,7 +170,8 @@ public actor LibraryAgentSearchIndex {
         entries[paper.id] = entry
         fts.replace(
             paperID: paper.id, title: entry.title,
-            passages: entry.body.passages.map { ($0.blockID, $0.sourcePage, $0.text) })
+            passages: entry.body.passages.map { ($0.blockID, $0.sourcePage, $0.text) },
+            fingerprint: Self.ftsFingerprint(for: paper))
         changed()
     }
 
@@ -194,15 +200,19 @@ public actor LibraryAgentSearchIndex {
                 entries[paper.id] = entry
                 fts.replace(
                     paperID: paper.id, title: entry.title,
-                    passages: entry.body.passages.map { ($0.blockID, $0.sourcePage, $0.text) })
+                    passages: entry.body.passages.map { ($0.blockID, $0.sourcePage, $0.text) },
+                    fingerprint: Self.ftsFingerprint(for: paper))
                 changed()
             }
         }
     }
 
+    /// Unified three-way local retrieval fusing SQLite FTS5 BM25, 4-bit Core ML E5 semantic
+    /// vectors, and (when provided) 1-2 hop Knowledge Graph Personalized PageRank via one RRF pipeline.
     public func search(
         _ query: String, papers: [Paper], limit: Int = 8,
-        lexicalWeight: Double = 1.0, semanticWeight: Double = 1.0
+        lexicalWeight: Double = 1.0, semanticWeight: Double = 1.0,
+        graph: KnowledgeGraphSnapshot? = nil, graphWeight: Double = 0.65
     ) async throws -> [AgentSearchHit] {
         let terms = LibraryAgentSearch.terms(PaperCandidate.queryDOI(query) ?? query)
         guard !terms.isEmpty, limit > 0 else { return [] }
@@ -294,11 +304,57 @@ public actor LibraryAgentSearchIndex {
                 score: byID[key.sourceID]?.score ?? 1,
                 matchedLexical: lexicalSet.contains(key.sourceID), matchedSemantic: true)
         }
-        return SemanticPassageIndex.fused(
+        let fusedBase = SemanticPassageIndex.fused(
             lexical: lexical.map(\.paperID), semantic: hits.map(\.passage.sourceID),
-            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight
-        )
-        .prefix(bounded).compactMap { byID[$0] }
+            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
+        guard let graph, !graph.activeEdges.isEmpty, graphWeight > 0, !fusedBase.isEmpty else {
+            return fusedBase.prefix(bounded).compactMap { byID[$0] }
+        }
+        // Seed PPR with the top fused lexical+semantic hits so multi-hop cited/conflicting/note-linked
+        // papers merge naturally into the same ranked list without a separate parallel pipeline.
+        var seeds: [String: Double] = [:]
+        for (rank, pid) in fusedBase.prefix(6).enumerated() {
+            seeds[KnowledgeGraphNode.paperNodeID(pid)] = 1.0 / Double(1 + rank)
+        }
+        let pprHits = KnowledgeGraphEngine.personalizedPageRank(
+            seeds: seeds, in: graph, maxHops: 2, limit: bounded)
+        var graphRankedIDs: [UUID] = []
+        for hit in pprHits {
+            guard let pid = hit.paperID, entries[pid] != nil else { continue }
+            graphRankedIDs.append(pid)
+            if byID[pid] == nil, let entry = entries[pid] {
+                let via = hit.viaRelations.map(\.displayTitle).joined(separator: " → ")
+                let leadExcerpt = entry.body.passages.first.map { String($0.text.prefix(400)) } ?? ""
+                let prefix = via.isEmpty ? "" : "（图谱关联：\(via)）"
+                byID[pid] = AgentSearchHit(
+                    paperID: pid, title: entry.title, blockID: entry.body.passages.first?.blockID,
+                    sourcePage: entry.body.passages.first?.sourcePage.map { $0 + 1 },
+                    excerpt: prefix + leadExcerpt, score: 1,
+                    matchedLexical: false, matchedSemantic: false)
+            }
+        }
+        guard !graphRankedIDs.isEmpty else {
+            return fusedBase.prefix(bounded).compactMap { byID[$0] }
+        }
+        // Unified 3-way RRF: lexical + semantic + graph PPR.
+        var rrfScores: [UUID: Double] = [:]
+        for (rank, id) in lexical.map(\.paperID).enumerated() {
+            rrfScores[id, default: 0] += lexicalWeight / Double(60 + rank)
+        }
+        for (rank, id) in hits.map(\.passage.sourceID).enumerated() {
+            rrfScores[id, default: 0] += semanticWeight / Double(60 + rank)
+        }
+        for (rank, id) in graphRankedIDs.enumerated() {
+            rrfScores[id, default: 0] += graphWeight / Double(60 + rank)
+        }
+        return
+            rrfScores
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key.uuidString < rhs.key.uuidString
+            }
+            .prefix(bounded)
+            .compactMap { byID[$0.key] }
     }
 }
 

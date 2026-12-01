@@ -602,4 +602,70 @@ public enum KnowledgeGraphEngine {
         }
         return updated
     }
+
+    /// Reuses the bundled 4-bit E5 `SemanticTextEncoder` (zero LLM tokens) to merge synonymous
+    /// semantic entity nodes (e.g. "FlashAttention-2" vs "FA2" or bilingual aliases) of the same
+    /// `EntityType` whose cosine similarity meets `similarityThreshold`, redirecting all edges.
+    public static func consolidateSemanticEntities(
+        in snapshot: KnowledgeGraphSnapshot,
+        encoder: (any SemanticTextEncoder)?,
+        similarityThreshold: Float = 0.88
+    ) async -> KnowledgeGraphSnapshot {
+        guard let encoder, await encoder.isInstalled() else { return snapshot }
+        let entities = snapshot.nodes.filter { $0.kind == .entity }.sorted { lhs, rhs in
+            if lhs.label.count != rhs.label.count { return lhs.label.count > rhs.label.count }
+            return lhs.id < rhs.id
+        }
+        guard entities.count >= 2 else { return snapshot }
+        guard let rawVectors = try? await encoder.encode(entities.map(\.label), as: .passage),
+            rawVectors.count == entities.count
+        else { return snapshot }
+
+        let unitVectors: [[Float]] = rawVectors.map { vec in
+            let norm = sqrt(vec.reduce(0) { $0 + $1 * $1 })
+            guard norm > 1e-6 else { return vec }
+            return vec.map { $0 / norm }
+        }
+
+        // Greedy union-find by descending label length so canonical fuller names absorb short aliases.
+        var canonicalByID: [String: String] = [:]
+        for i in 0..<entities.count {
+            let target = entities[i]
+            if canonicalByID[target.id] != nil { continue }
+            for j in (i + 1)..<entities.count {
+                let candidate = entities[j]
+                guard canonicalByID[candidate.id] == nil,
+                    candidate.entityType == target.entityType,
+                    unitVectors[i].count == unitVectors[j].count,
+                    !unitVectors[i].isEmpty
+                else { continue }
+                var dot: Float = 0
+                for k in 0..<unitVectors[i].count { dot += unitVectors[i][k] * unitVectors[j][k] }
+                if dot >= similarityThreshold {
+                    canonicalByID[candidate.id] = target.id
+                }
+            }
+        }
+        guard !canonicalByID.isEmpty else { return snapshot }
+
+        let mergedNodes = snapshot.nodes.filter { canonicalByID[$0.id] == nil }
+        var dedupEdges: [String: KnowledgeGraphEdge] = [:]
+        for edge in snapshot.edges {
+            let newSource = canonicalByID[edge.sourceID] ?? edge.sourceID
+            let newTarget = canonicalByID[edge.targetID] ?? edge.targetID
+            guard newSource != newTarget else { continue }
+            let redirected = KnowledgeGraphEdge(
+                sourceID: newSource, targetID: newTarget, layer: edge.layer, relation: edge.relation,
+                weight: edge.weight, evidencePaperID: edge.evidencePaperID,
+                evidenceNoteID: edge.evidenceNoteID, evidencePage: edge.evidencePage,
+                evidenceQuote: edge.evidenceQuote, validFrom: edge.validFrom,
+                invalidAt: edge.invalidAt, sourceRevisionHash: edge.sourceRevisionHash)
+            if let existing = dedupEdges[redirected.id], existing.weight >= redirected.weight { continue }
+            dedupEdges[redirected.id] = redirected
+        }
+        return KnowledgeGraphSnapshot(
+            nodes: mergedNodes.sorted { $0.id < $1.id },
+            edges: dedupEdges.values.sorted { $0.id < $1.id },
+            fingerprint: snapshot.fingerprint)
+    }
 }

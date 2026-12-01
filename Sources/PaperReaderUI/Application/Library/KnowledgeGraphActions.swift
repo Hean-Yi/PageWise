@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import PaperReaderKit
 
 public struct KnowledgeGraphExplorationResult: Sendable, Equatable {
@@ -22,7 +23,8 @@ extension ReaderModel {
             knowledgeGraphSnapshot = loaded
             return loaded
         }
-        let referencesByPaper = Self.extractCachedReferenceEntries(from: state, excluding: pendingImportIDs)
+        let referencesByPaper = Self.extractCachedReferenceEntries(
+            from: state, root: root, excluding: pendingImportIDs)
         let structural = KnowledgeGraphEngine.buildStructuralSnapshot(
             from: state, referencesByPaper: referencesByPaper, excluding: pendingImportIDs)
         let validPaperIDs = Set(state.papers.filter { !pendingImportIDs.contains($0.id) }.map(\.id))
@@ -163,6 +165,14 @@ extension ReaderModel {
                 ?? knowledgeGraphSnapshot
         }
         if addedEdgeCount > 0 {
+            let consolidated = await KnowledgeGraphEngine.consolidateSemanticEntities(
+                in: knowledgeGraphSnapshot, encoder: DeviceSemanticEncoder.shared)
+            if consolidated != knowledgeGraphSnapshot {
+                knowledgeGraphSnapshot = try await knowledgeGraph.mergeSemantic(
+                    nodes: consolidated.nodes.filter { $0.kind == .entity },
+                    edges: consolidated.edges.filter { $0.layer == .semantic },
+                    validNoteHashes: validHashes)
+            }
             recordProceduralPositiveOutcome(.semanticGraphDismissed, shelfID: shelfID, target: "semantic_graph")
         }
         return addedEdgeCount
@@ -200,24 +210,44 @@ extension ReaderModel {
     }
 
     private static func extractCachedReferenceEntries(
-        from state: LibraryState, excluding pending: Set<UUID>
+        from state: LibraryState, root: URL, excluding pending: Set<UUID>
     ) -> [UUID: [String]] {
         var result: [UUID: [String]] = [:]
         for paper in state.papers where !pending.contains(paper.id) {
-            // Scan trailing text blocks that resemble bibliography entries (fast in-memory pass).
-            let trailing = paper.blocks.suffix(80).compactMap { block -> String? in
+            var entries: [String] = paper.blocks.suffix(80).compactMap { block -> String? in
                 let trimmed = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard trimmed.count >= 24, trimmed.count <= 600 else { return nil }
-                let hasCitationCue =
-                    trimmed.contains("arXiv:") || trimmed.contains("arxiv.org")
-                    || trimmed.contains("10.") || trimmed.first == "["
-                    || trimmed.contains("(20") || trimmed.contains("(19")
-                return hasCitationCue ? trimmed : nil
+                return Self.looksLikeReferenceEntry(trimmed) ? trimmed : nil
             }
-            if !trailing.isEmpty {
-                result[paper.id] = trailing
+            // For pure-original PDFs without extracted blocks, scan up to the last 3 PDF pages once.
+            if entries.isEmpty, paper.pageCount > 0 {
+                let pdfURL = root.appendingPathComponent(paper.originalPath)
+                if let document = PDFDocument(url: pdfURL) {
+                    let startPage = max(0, document.pageCount - 3)
+                    for pageIndex in startPage..<document.pageCount {
+                        guard let text = document.page(at: pageIndex)?.string else { continue }
+                        for rawLine in text.components(separatedBy: .newlines) {
+                            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard line.count >= 24, line.count <= 600, Self.looksLikeReferenceEntry(line) else {
+                                continue
+                            }
+                            entries.append(line)
+                            if entries.count >= 120 { break }
+                        }
+                        if entries.count >= 120 { break }
+                    }
+                }
+            }
+            if !entries.isEmpty {
+                result[paper.id] = entries
             }
         }
         return result
+    }
+
+    private static func looksLikeReferenceEntry(_ text: String) -> Bool {
+        text.contains("arXiv:") || text.contains("arxiv.org")
+            || text.contains("10.") || text.first == "["
+            || text.contains("(20") || text.contains("(19")
     }
 }
