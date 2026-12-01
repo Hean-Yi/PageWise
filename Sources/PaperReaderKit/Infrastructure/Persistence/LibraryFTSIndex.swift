@@ -85,6 +85,21 @@ final class LibraryFTSIndex {
 
     var isAvailable: Bool { db != nil }
 
+    func allPaperIDs() -> Set<UUID> {
+        guard let db else { return [] }
+        let sql = "SELECT paper_id FROM paper_fts_meta UNION SELECT DISTINCT paper_id FROM paper_fts_rows"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var ids = Set<UUID>()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let raw = columnText(stmt, index: 0), let id = UUID(uuidString: raw) {
+                ids.insert(id)
+            }
+        }
+        return ids
+    }
+
     func storedFingerprint(for paperID: UUID) -> String? {
         guard let db else { return nil }
         var stmt: OpaquePointer?

@@ -69,6 +69,7 @@ final class NoteReviewSession {
     private var nextCheck = Date.distantPast
     private var cursor: NoteReviewCursor
     private var foregroundWork = 0
+    @ObservationIgnored private var evaluatedRelationWatermarks: [UUID: Date] = [:]
     private static let pageSize = 8
     /// Test seam: production uses the configured model service.
     @ObservationIgnored var reviewOverride: (@MainActor (ReaderModel, NoteReviewInput) async throws -> String)?
@@ -255,9 +256,10 @@ final class NoteReviewSession {
                     .filter { $0.id != note.id && !cachedTargetIDs.contains($0.id) }
                     .map(\.modifiedAt)
                     .max() ?? .distantPast
-                // Invalidate cached relations when a newer note appeared after this note's last save,
-                // so newly written notes can establish relations with older notes.
-                let hasNewerUnseenNote = newestOtherNoteAt > note.modifiedAt && newestLibraryNoteAt > note.modifiedAt
+                // Invalidate cached relations once when a newer note appeared after this note was last
+                // evaluated, so newly written notes can link to older notes without thrashing on every pass.
+                let watermark = max(note.modifiedAt, evaluatedRelationWatermarks[note.id] ?? .distantPast)
+                let hasNewerUnseenNote = newestOtherNoteAt > watermark && newestLibraryNoteAt > watermark
                 if hasNewerUnseenNote {
                     cachedRelations = nil
                 } else {
@@ -288,6 +290,7 @@ final class NoteReviewSession {
                             targetModifiedAt: $0.note.modifiedAt)
                     }, sourceID: note.id, sourceModifiedAt: note.modifiedAt)
             }
+            evaluatedRelationWatermarks[note.id] = newestLibraryNoteAt
             let inputRelations = relations.prefix(4).map { other, overlap, kind in
                 NoteReviewInput.Relation(
                     noteID: other.id,

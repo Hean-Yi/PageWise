@@ -107,12 +107,9 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         }
     }
 
-    /// Structured attribution: prefers typed `ReaderError.toolValidation` / `AgentToolValidationError`,
+    /// Structured attribution: prefers typed `ReaderError.toolValidation`,
     /// falling back to conservative classification for untyped errors while excluding network/policy denials.
     public static func classifyToolError(_ error: any Error) -> AgentToolErrorKind? {
-        if let typed = error as? AgentToolValidationError {
-            return typed.kind.isAgentAttributable ? typed.kind : nil
-        }
         if case ReaderError.toolValidation(let kind, _) = error {
             return kind.isAgentAttributable ? kind : nil
         }

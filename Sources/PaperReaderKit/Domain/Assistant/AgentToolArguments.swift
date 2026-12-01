@@ -84,7 +84,7 @@ public enum AgentToolArguments: Sendable, Equatable {
         case "research_overview":
             try keys(["query", "shelf_id", "paper_id"], required: [])
             guard !(values["shelf_id"] != nil && values["paper_id"] != nil) else {
-                throw ReaderError.message("研究概览一次只能限定一个书架或一篇论文。")
+                throw ReaderError.toolValidation(.schemaInvalid, "研究概览一次只能限定一个书架或一篇论文。")
             }
             let scope: ResearchBrief.Scope
             if values["paper_id"] != nil {
@@ -122,12 +122,12 @@ public enum AgentToolArguments: Sendable, Equatable {
             try keys(["scope", "shelf_id", "offset"], required: ["scope"])
             guard let scope = AgentLibraryScope(rawValue: try string("scope", max: 16)),
                 (scope == .shelf) == (values["shelf_id"] != nil)
-            else { throw ReaderError.message("按单个书架查看时须给出其 ID。") }
+            else { throw ReaderError.toolValidation(.schemaInvalid, "按单个书架查看时须给出其 ID。") }
             var offset = 0
             if let raw = values["offset"] {
                 guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
                     (0...1_000_000).contains(n.doubleValue), n.doubleValue.rounded() == n.doubleValue
-                else { throw ReaderError.message("书库列表起点无效。") }
+                else { throw ReaderError.toolValidation(.schemaInvalid, "书库列表起点无效。") }
                 offset = n.intValue
             }
             return .library(.list(scope, shelf: scope == .shelf ? try uuid("shelf_id") : nil, offset: offset))
@@ -144,32 +144,38 @@ public enum AgentToolArguments: Sendable, Equatable {
         case "move_papers":
             try keys(["paper_ids", "destination"], required: ["paper_ids", "destination"])
             guard let raw = values["paper_ids"] as? [String], (1...50).contains(raw.count) else {
-                throw ReaderError.message("每次可移动一至五十篇已登记的论文。")
+                throw ReaderError.toolValidation(.schemaInvalid, "每次可移动一至五十篇已登记的论文。")
             }
             let ids = raw.compactMap(UUID.init(uuidString:))
-            guard Set(ids).count == raw.count else { throw ReaderError.message("论文 ID 无效或重复。") }
+            guard Set(ids).count == raw.count else {
+                throw ReaderError.toolValidation(.unregisteredID, "论文 ID 无效或重复。")
+            }
             let target = try string("destination", max: 36)
             return .library(.movePapers(ids, to: target == "unfiled" ? nil : try uuid("destination")))
         case "tag_papers":
             try keys(["paper_ids", "add_tags", "remove_tags"], required: ["paper_ids"])
             guard let raw = values["paper_ids"] as? [String], (1...50).contains(raw.count) else {
-                throw ReaderError.message("每次可为一至五十篇已登记的论文管理标签。")
+                throw ReaderError.toolValidation(.schemaInvalid, "每次可为一至五十篇已登记的论文管理标签。")
             }
             let ids = raw.compactMap(UUID.init(uuidString:))
-            guard Set(ids).count == raw.count else { throw ReaderError.message("论文 ID 无效或重复。") }
+            guard Set(ids).count == raw.count else {
+                throw ReaderError.toolValidation(.unregisteredID, "论文 ID 无效或重复。")
+            }
             func tagList(_ key: String) throws -> [String] {
                 guard let rawList = values[key] else { return [] }
                 guard let items = rawList as? [String], items.count <= 20 else {
-                    throw ReaderError.message("单次最多指定二十个标签。")
+                    throw ReaderError.toolValidation(.schemaInvalid, "单次最多指定二十个标签。")
                 }
                 let cleaned = items.compactMap(LibraryState.normalizedTag)
-                guard cleaned.count == items.count else { throw ReaderError.message("标签不能为空且长度不能超过 48 字。") }
+                guard cleaned.count == items.count else {
+                    throw ReaderError.toolValidation(.schemaInvalid, "标签不能为空且长度不能超过 48 字。")
+                }
                 return cleaned
             }
             let addTags = try tagList("add_tags")
             let removeTags = try tagList("remove_tags")
             guard !addTags.isEmpty || !removeTags.isEmpty else {
-                throw ReaderError.message("请提供要添加或移除的标签。")
+                throw ReaderError.toolValidation(.schemaInvalid, "请提供要添加或移除的标签。")
             }
             return .library(.tagPapers(ids, add: addTags, remove: removeTags))
         case "prepare_delete_shelf":
@@ -185,19 +191,19 @@ public enum AgentToolArguments: Sendable, Equatable {
             try keys(["markdown", "sources", "citations", "dimension"], required: ["markdown", "sources"])
             let markdown = try string("markdown", max: maxBytes)
             guard let rows = values["sources"] as? [[String: Any]], (1...8).contains(rows.count) else {
-                throw ReaderError.message("阅读笔记需要一至八处原文。")
+                throw ReaderError.toolValidation(.schemaInvalid, "阅读笔记需要一至八处原文。")
             }
             let sources = try rows.map { row -> Quotation in
                 guard Set(row.keys) == ["result_id", "quote"],
                     let raw = row["result_id"] as? String, let id = UUID(uuidString: raw),
                     let quote = row["quote"] as? String, !quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                else { throw ReaderError.message("请使用已登记的本地摘录和其中的原句。") }
+                else { throw ReaderError.toolValidation(.unregisteredID, "请使用已登记的本地摘录和其中的原句。") }
                 return Quotation(resultID: id, quote: quote)
             }
             var citations: [NoteCitation] = []
             if let value = values["citations"] {
                 guard let rows = value as? [[String: Any]], rows.count <= 8 else {
-                    throw ReaderError.message("每条笔记最多引用八处书库笔记。")
+                    throw ReaderError.toolValidation(.schemaInvalid, "每条笔记最多引用八处书库笔记。")
                 }
                 citations = try rows.map { row in
                     guard Set(row.keys) == ["result_id", "quote", "label"],
@@ -205,14 +211,14 @@ public enum AgentToolArguments: Sendable, Equatable {
                         let quote = row["quote"] as? String,
                         !quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                         let label = row["label"] as? String, (1...120).contains(label.count)
-                    else { throw ReaderError.message("引用需要已检索的笔记、其中的原句和链接文字。") }
+                    else { throw ReaderError.toolValidation(.unregisteredID, "引用需要已检索的笔记、其中的原句和链接文字。") }
                     return .init(passage: .init(resultID: id, quote: quote), label: label)
                 }
             }
             var dimension: CloseReadingDimension?
             if values["dimension"] != nil {
                 guard let parsed = CloseReadingDimension(rawValue: try string("dimension", max: 32))
-                else { throw ReaderError.message("未知的精读分析维度。") }
+                else { throw ReaderError.toolValidation(.schemaInvalid, "未知的精读分析维度。") }
                 dimension = parsed
             }
             return .createReadingNote(markdown: markdown, sources: sources, citations: citations, dimension: dimension)
@@ -222,14 +228,14 @@ public enum AgentToolArguments: Sendable, Equatable {
                 [.recommendation, .citation, .match].contains(purpose),
                 let rows = values["items"] as? [[String: Any]], !rows.isEmpty,
                 rows.count <= min(limits.maxResults, 20)
-            else { throw ReaderError.message("结果用途或展示项数无效。") }
+            else { throw ReaderError.toolValidation(.schemaInvalid, "结果用途或展示项数无效。") }
             let items = try rows.map { row -> Selection in
                 guard Set(row.keys).isSubset(of: ["result_id", "reason"]),
                     let raw = row["result_id"] as? String, let id = UUID(uuidString: raw)
-                else { throw ReaderError.message("请选择工具已经返回的结果标识。") }
+                else { throw ReaderError.toolValidation(.unregisteredID, "请选择工具已经返回的结果标识。") }
                 if let value = row["reason"] {
                     guard let reason = value as? String, reason.count <= 200 else {
-                        throw ReaderError.message("每项结果的理由应为不超过 200 字的短句。")
+                        throw ReaderError.toolValidation(.schemaInvalid, "每项结果的理由应为不超过 200 字的短句。")
                     }
                     let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
                     return Selection(id: id, reason: trimmed.isEmpty ? nil : trimmed)
@@ -278,13 +284,15 @@ public enum AgentToolArguments: Sendable, Equatable {
         case "search_online":
             try keys(["query", "limit", "source"], required: ["query"])
             let raw = values["source"] == nil ? "all" : try string("source", max: 24)
-            guard let scope = PaperSearchScope(rawValue: raw) else { throw ReaderError.message("检索来源无效。") }
+            guard let scope = PaperSearchScope(rawValue: raw) else {
+                throw ReaderError.toolValidation(.schemaInvalid, "检索来源无效。")
+            }
             return .searchOnline(try string("query", max: 512), limit: try searchLimit(), scope: scope)
         case "search_web":
             try keys(["query", "source", "limit"], required: ["query"])
             let raw = values["source"] == nil ? "all" : try string("source", max: 24)
             guard let scope = AcademicWebSearchScope(rawValue: raw) else {
-                throw ReaderError.message("外部学术来源仅支持 all、github 或 openreview。")
+                throw ReaderError.toolValidation(.schemaInvalid, "外部学术来源仅支持 all、github 或 openreview。")
             }
             return .searchWeb(try string("query", max: 512), scope: scope, limit: try searchLimit())
         case "recommend_related":
@@ -301,23 +309,23 @@ public enum AgentToolArguments: Sendable, Equatable {
             }
             if let list = values["candidate_ids"] {
                 guard let rawIDs = list as? [String], (1...12).contains(rawIDs.count) else {
-                    throw ReaderError.message("批量导入需要一至十二个已登记的 candidate_id。")
+                    throw ReaderError.toolValidation(.schemaInvalid, "批量导入需要一至十二个已登记的 candidate_id。")
                 }
                 for item in rawIDs {
                     let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty, trimmed.utf8.count <= 128 else {
-                        throw ReaderError.message("candidate_id 格式无效。")
+                        throw ReaderError.toolValidation(.schemaInvalid, "candidate_id 格式无效。")
                     }
                     if !ids.contains(trimmed) { ids.append(trimmed) }
                 }
             }
             guard !ids.isEmpty else {
-                throw ReaderError.message("请提供 candidate_id 或 candidate_ids。")
+                throw ReaderError.toolValidation(.schemaInvalid, "请提供 candidate_id 或 candidate_ids。")
             }
             var autoStart = false
             if let flag = values["auto_start"] {
                 guard let boolValue = flag as? Bool else {
-                    throw ReaderError.message("auto_start 必须是布尔值。")
+                    throw ReaderError.toolValidation(.schemaInvalid, "auto_start 必须是布尔值。")
                 }
                 autoStart = boolValue
             }
@@ -325,7 +333,7 @@ public enum AgentToolArguments: Sendable, Equatable {
             if values["shelf_id"] != nil {
                 let rawShelf = try string("shelf_id", max: 128)
                 guard let parsed = UUID(uuidString: rawShelf) else {
-                    throw ReaderError.message("shelf_id 格式无效。")
+                    throw ReaderError.toolValidation(.unregisteredID, "shelf_id 格式无效。")
                 }
                 shelfID = parsed
             }
@@ -338,14 +346,14 @@ public enum AgentToolArguments: Sendable, Equatable {
             try keys(["question", "options"], required: ["question", "options"])
             let question = try string("question", max: 512)
             guard let values = values["options"] as? [String], (2...4).contains(values.count) else {
-                throw ReaderError.message("请提供二至四个可选回答。")
+                throw ReaderError.toolValidation(.schemaInvalid, "请提供二至四个可选回答。")
             }
             let options = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             guard options.allSatisfy({ !$0.isEmpty && $0.count <= 60 && !$0.contains(where: \.isNewline) }),
                 Set(options.map { $0.lowercased() }).count == options.count
-            else { throw ReaderError.message("选项应简短、互不重复。") }
+            else { throw ReaderError.toolValidation(.schemaInvalid, "选项应简短、互不重复。") }
             return .askUser(.init(question: question, options: options))
-        default: throw ReaderError.message("不支持此工具；没有执行任何操作。")
+        default: throw ReaderError.toolValidation(.schemaInvalid, "不支持此工具；没有执行任何操作。")
         }
     }
 }

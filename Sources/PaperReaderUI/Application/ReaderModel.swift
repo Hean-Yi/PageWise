@@ -400,6 +400,7 @@ public final class ReaderModel {
                 guard let self else { return }
                 await self.readingNoteIndex.warm(notes: notes, paperTitles: titles)
                 try? await self.researchMemory.prepare(self.state)
+                _ = await self.refreshKnowledgeGraph()
             }
         } catch {
             loadFailure = error.localizedDescription

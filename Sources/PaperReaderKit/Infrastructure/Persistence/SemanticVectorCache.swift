@@ -1,5 +1,4 @@
 import CSQLite
-import Darwin
 import Foundation
 
 /// This database is disposable. Keys include the encoder revision, source ID and exact passage.
@@ -13,66 +12,12 @@ import Foundation
 final class SemanticVectorCache: @unchecked Sendable {
     let url: URL
     let namespace: String
-
-    private struct FileIdentity: Equatable {
-        let dev: dev_t
-        let ino: ino_t
-    }
-
-    private let lock = NSLock()
-    private var handle: OpaquePointer?
-    private var identity: FileIdentity?
-    private var configured = false
+    private let connection: SQLitePersistentHandle
 
     init(url: URL, namespace: String = "default") {
         self.url = url
         self.namespace = namespace
-    }
-
-    deinit {
-        lock.lock()
-        if let db = handle {
-            sqlite3_close_v2(db)
-            handle = nil
-        }
-        lock.unlock()
-    }
-
-    private static func fileIdentity(at path: String) -> FileIdentity? {
-        var info = stat()
-        guard stat(path, &info) == 0 else { return nil }
-        return FileIdentity(dev: info.st_dev, ino: info.st_ino)
-    }
-
-    private func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        let currentIdentity = Self.fileIdentity(at: url.path)
-        if let db = handle, currentIdentity != identity {
-            sqlite3_close_v2(db)
-            handle = nil
-            identity = nil
-            configured = false
-        }
-        if handle == nil {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            var opened: OpaquePointer?
-            guard
-                sqlite3_open_v2(
-                    url.path, &opened, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
-                    == SQLITE_OK,
-                let db = opened
-            else {
-                if let opened { sqlite3_close_v2(opened) }
-                throw LibraryRecords.writeFailure
-            }
-            handle = db
-            identity = Self.fileIdentity(at: url.path)
-            configured = false
-        }
-        guard let db = handle else { throw LibraryRecords.writeFailure }
-        if !configured {
+        self.connection = SQLitePersistentHandle(url: url) { db in
             // Only takes effect while the file is still empty; existing caches keep their page size.
             try LibraryStore.execute(db, "PRAGMA page_size=16384")
             try LibraryStore.execute(db, "PRAGMA journal_mode=WAL")
@@ -80,9 +25,11 @@ final class SemanticVectorCache: @unchecked Sendable {
             try LibraryStore.execute(db, "PRAGMA busy_timeout=5000")
             try LibraryStore.execute(db, "PRAGMA cache_size=-32768")
             try LibraryStore.execute(db, "PRAGMA secure_delete=ON")
-            configured = true
         }
-        return try body(db)
+    }
+
+    private func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try connection.withDatabase(body)
     }
 
     func load(writer: String? = nil) throws -> SemanticVectorMatrix {

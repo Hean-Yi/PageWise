@@ -29,20 +29,6 @@ public enum AgentToolErrorKind: String, Codable, Sendable, Equatable {
     }
 }
 
-/// Typed tool validation error carrying a structured attribution kind so procedural self-improvement
-/// never relies on fragile Chinese substring matching.
-public struct AgentToolValidationError: Error, LocalizedError, Sendable, Equatable {
-    public let kind: AgentToolErrorKind
-    public let message: String
-
-    public init(_ kind: AgentToolErrorKind, _ message: String) {
-        self.kind = kind
-        self.message = message
-    }
-
-    public var errorDescription: String? { message }
-}
-
 /// Composable capability groups so different Agent modes (Library, Paper, future Survey/Review)
 /// share one Harness and Tool Registry while declaring distinct tool budgets and prompts.
 public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
@@ -64,10 +50,7 @@ public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
 
     public static func violatesSingleCallConstraint(_ calls: [AgentToolCall]) -> Bool {
         guard calls.count > 1 else { return false }
-        return calls.contains {
-            singleCallOnlyTools.contains($0.function.name)
-                || risk(for: $0.function.name) == .memoryWrite
-        }
+        return calls.contains { singleCallOnlyTools.contains($0.function.name) }
     }
 
     public var toolNames: Set<String> {

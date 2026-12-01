@@ -390,88 +390,21 @@ extension LibraryAgent {
                 paperID: paperID, query: query, depth: depth, relations: relations,
                 shelfID: activeShelf, limit: min(max(1, limits.maxResults), 12))
             try check(epoch)
-            var registered: Set<UUID> = Set(exploration.seedPaperIDs)
+            let payload = try reader.buildGraphExplorationPayload(
+                exploration: exploration,
+                activeShelfID: activeShelf,
+                maxBytes: limits.maxToolResultBytes,
+                includeSeedPaperIDs: true,
+                nonEmptyHint: "引用正文细节前请用 read_paper 核对原文。")
             var recalledVersions = ChatSourceVersions()
-            let noteByID = Dictionary(
-                uniqueKeysWithValues: reader.state.readingNotes
-                    .filter { $0.deletedAt == nil }
-                    .map { ($0.id, $0) })
-            var rows: [[String: Any]] = []
-            var seenPaperIDs = Set<UUID>()
-            for neighbor in exploration.directNeighbors {
-                var row: [String: Any] = [
-                    "result_id": neighbor.id,
-                    "node_kind": neighbor.node.kind.rawValue,
-                    "title": neighbor.node.label,
-                    "relation": neighbor.relation.rawValue,
-                    "relation_label": neighbor.relation.displayTitle,
-                    "direction": neighbor.direction.rawValue,
-                    "hops": 1,
-                ]
-                if let targetPaperID = neighbor.node.paperID {
-                    row["paper_id"] = targetPaperID.uuidString
-                    registered.insert(targetPaperID)
-                    seenPaperIDs.insert(targetPaperID)
-                    if let activeShelf,
-                        let targetShelf = reader.state.paperShelfIDs[targetPaperID.uuidString],
-                        targetShelf != activeShelf
-                    {
-                        row["cross_shelf"] = true
-                    }
-                }
-                if let noteID = neighbor.evidenceNoteID, let note = noteByID[noteID] {
-                    recalledVersions.include(note)
-                }
-                if let page = neighbor.evidencePage { row["source_page"] = page }
-                if let quote = neighbor.evidenceQuote { row["evidence"] = quote }
-                rows.append(row)
-            }
-            for hit in exploration.multiHopHits {
-                if let pid = hit.paperID, seenPaperIDs.contains(pid) { continue }
-                var row: [String: Any] = [
-                    "result_id": hit.nodeID,
-                    "title": hit.label,
-                    "hops": hit.hops,
-                    "score": (hit.score * 1000).rounded() / 1000,
-                    "via": hit.viaRelations.map(\.displayTitle).joined(separator: " → "),
-                ]
-                if let pid = hit.paperID {
-                    row["paper_id"] = pid.uuidString
-                    registered.insert(pid)
-                    seenPaperIDs.insert(pid)
-                    if let activeShelf,
-                        let targetShelf = reader.state.paperShelfIDs[pid.uuidString],
-                        targetShelf != activeShelf
-                    {
-                        row["cross_shelf"] = true
-                    }
-                }
-                rows.append(row)
-            }
-            var truncated = false
-            func buildPayload(_ currentRows: [[String: Any]]) -> [String: Any] {
-                [
-                    "ok": true,
-                    "data_only": true,
-                    "seed_paper_ids": exploration.seedPaperIDs.map(\.uuidString),
-                    "results": currentRows,
-                    "truncated": truncated,
-                    "message": currentRows.isEmpty
-                        ? "当前本地图谱中未找到直接或二跳关联论文。"
-                        : "已从本地学术图谱召回 \(currentRows.count) 条关联线索；引用正文细节前请用 read_paper 核对原文。",
-                ]
-            }
-            var data = try JSONSerialization.data(withJSONObject: buildPayload(rows), options: [.sortedKeys])
-            while data.count > limits.maxToolResultBytes, !rows.isEmpty {
-                rows.removeLast()
-                truncated = true
-                data = try JSONSerialization.data(withJSONObject: buildPayload(rows), options: [.sortedKeys])
+            for note in payload.recalledNotes {
+                recalledVersions.include(note)
             }
             return AgentToolOutcome(
-                content: String(decoding: data, as: UTF8.self),
+                content: payload.json,
                 cards: [],
-                truncated: truncated,
-                registeredPaperIDs: registered,
+                truncated: payload.truncated,
+                registeredPaperIDs: payload.registeredPaperIDs,
                 recalledVersions: recalledVersions)
         case .searchLibrary(let query):
             onSubject(query)

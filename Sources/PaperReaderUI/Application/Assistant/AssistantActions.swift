@@ -802,10 +802,7 @@ extension ReaderModel {
         } catch is CancellationError {
             return .cancelled
         } catch {
-            let message =
-                (error as? AgentToolValidationError)?.localizedDescription
-                ?? (error as? ReaderError)?.localizedDescription
-                ?? "工具执行失败。"
+            let message = (error as? ReaderError)?.localizedDescription ?? "工具执行失败。"
             return .error(message, AgentProceduralProfile.classifyToolError(error))
         }
     }
@@ -874,79 +871,16 @@ extension ReaderModel {
             }
             return try Self.encodeBoundedToolResults(added, maxBytes: limits.maxToolResultBytes, evidence: &evidence)
         case .explorePaperGraph(let exploration, let paperShelfID):
-            let noteByID = Dictionary(
-                uniqueKeysWithValues: state.readingNotes
-                    .filter { $0.deletedAt == nil }
-                    .map { ($0.id, $0) })
-            var rows: [[String: Any]] = []
-            var seenPaperIDs = Set<UUID>()
-            for neighbor in exploration.directNeighbors {
-                var row: [String: Any] = [
-                    "result_id": neighbor.id,
-                    "node_kind": neighbor.node.kind.rawValue,
-                    "title": neighbor.node.label,
-                    "relation": neighbor.relation.rawValue,
-                    "relation_label": neighbor.relation.displayTitle,
-                    "direction": neighbor.direction.rawValue,
-                    "hops": 1,
-                ]
-                if let targetPaperID = neighbor.node.paperID {
-                    row["paper_id"] = targetPaperID.uuidString
-                    seenPaperIDs.insert(targetPaperID)
-                    if let paperShelfID,
-                        let targetShelf = state.paperShelfIDs[targetPaperID.uuidString],
-                        targetShelf != paperShelfID
-                    {
-                        row["cross_shelf"] = true
-                    }
-                }
-                if let noteID = neighbor.evidenceNoteID, let note = noteByID[noteID] {
-                    sources.include(note)
-                }
-                if let page = neighbor.evidencePage { row["source_page"] = page }
-                if let quote = neighbor.evidenceQuote { row["evidence"] = quote }
-                rows.append(row)
+            let payload = try buildGraphExplorationPayload(
+                exploration: exploration,
+                activeShelfID: paperShelfID,
+                maxBytes: limits.maxToolResultBytes,
+                includeSeedPaperIDs: false,
+                nonEmptyHint: "他篇正文细节非当前论文主证据。")
+            for note in payload.recalledNotes {
+                sources.include(note)
             }
-            for hit in exploration.multiHopHits {
-                if let pid = hit.paperID, seenPaperIDs.contains(pid) { continue }
-                var row: [String: Any] = [
-                    "result_id": hit.nodeID,
-                    "title": hit.label,
-                    "hops": hit.hops,
-                    "score": (hit.score * 1000).rounded() / 1000,
-                    "via": hit.viaRelations.map(\.displayTitle).joined(separator: " → "),
-                ]
-                if let pid = hit.paperID {
-                    row["paper_id"] = pid.uuidString
-                    seenPaperIDs.insert(pid)
-                    if let paperShelfID,
-                        let targetShelf = state.paperShelfIDs[pid.uuidString],
-                        targetShelf != paperShelfID
-                    {
-                        row["cross_shelf"] = true
-                    }
-                }
-                rows.append(row)
-            }
-            var truncated = false
-            func buildPayload(_ currentRows: [[String: Any]]) -> [String: Any] {
-                [
-                    "ok": true,
-                    "data_only": true,
-                    "results": currentRows,
-                    "truncated": truncated,
-                    "message": currentRows.isEmpty
-                        ? "当前本地图谱中未找到直接或二跳关联论文。"
-                        : "已从本地学术图谱召回 \(currentRows.count) 条关联线索；他篇正文细节非当前论文主证据。",
-                ]
-            }
-            var data = try JSONSerialization.data(withJSONObject: buildPayload(rows), options: [.sortedKeys])
-            while data.count > limits.maxToolResultBytes, !rows.isEmpty {
-                rows.removeLast()
-                truncated = true
-                data = try JSONSerialization.data(withJSONObject: buildPayload(rows), options: [.sortedKeys])
-            }
-            return String(decoding: data, as: UTF8.self)
+            return payload.json
         case .rememberPreference:
             return #"{"ok":true,"status":"pending_turn"}"#
         case .proposeMemory(let proposal):

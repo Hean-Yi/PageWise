@@ -61,12 +61,22 @@ public final class LibraryAgent {
             let saved = try? JSONDecoder().decode([PersistedTurn].self, from: data),
             !saved.isEmpty
         else { return }
-        turns = saved.suffix(20).map { item in
+        let recent = Array(saved.suffix(20))
+        turns = recent.map { item in
             var turn = AgentTurn(question: item.question)
             turn.id = item.id
             turn.answer = item.answer
             return turn
         }
+        // Rebuild plain user/assistant history pairs (without provider-specific tool signatures)
+        // so follow-up questions after an app restart retain conversational context.
+        history = recent.suffix(max(0, limits.maxHistoryTurns)).map { item in
+            [
+                AgentMessage(role: "user", content: item.question),
+                AgentMessage(role: "assistant", content: item.answer),
+            ]
+        }
+        historySettings = reader.modelSettings
     }
 
     private func persistCompletedTurns() {
@@ -479,7 +489,6 @@ public final class LibraryAgent {
 
     static func safeError(_ error: any Error, fallback: String) -> String {
         // Only application-authored messages can be displayed; transport/server text is never echoed.
-        if let known = error as? AgentToolValidationError { return known.localizedDescription }
         if let known = error as? ReaderError { return known.localizedDescription }
         if let known = error as? ArxivQueryError { return known.localizedDescription }
         if let known = error as? FederatedSearchError { return known.localizedDescription }
@@ -779,10 +788,10 @@ public final class LibraryAgent {
             do {
                 try self.check(epoch)
                 if mixedCardBatch {
-                    throw AgentToolValidationError(.singleCallViolation, "请先完成检索和归类，再单独请求确认卡。")
+                    throw ReaderError.toolValidation(.singleCallViolation, "请先完成检索和归类，再单独请求确认卡。")
                 }
                 if invalidSingleCallBatch {
-                    throw AgentToolValidationError(.singleCallViolation, "包含需单独调用的工具，整批未执行，请拆分后重新调用。")
+                    throw ReaderError.toolValidation(.singleCallViolation, "包含需单独调用的工具，整批未执行，请拆分后重新调用。")
                 }
                 let outcome = try await self.execute(
                     call, epoch: epoch, noteRequest: noteRequest, recommendationSeed: seed,

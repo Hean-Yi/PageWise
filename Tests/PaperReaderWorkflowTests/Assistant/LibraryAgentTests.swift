@@ -2495,3 +2495,33 @@ private func libraryPayload(_ messages: [AgentMessage], _ call: String) throws -
     #expect(agent.turns.last?.error == nil)
     #expect(reader.state.memories.first { $0.id == item.id }?.deleted == true)
 }
+
+@Test @MainActor func restoredPersistedTurnsSupplyFollowUpHistoryContext() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try await makeAgentReader(root)
+
+    let firstClient = ScriptedLibraryModel { _, _ in
+        .init(role: "assistant", content: "FlashAttention-2 通过减少 HBM 读写显著降低显存带宽开销。")
+    }
+    let firstAgent = LibraryAgent(reader: reader, client: firstClient, discovery: AgentDiscoveryFixture())
+    firstAgent.send("FlashAttention-2 的核心优势是什么？")
+    try await eventually { !firstAgent.isRunning }
+    #expect(firstAgent.turns.count == 1)
+
+    let secondClient = ScriptedLibraryModel { _, _ in
+        .init(role: "assistant", content: "它还改进了 warp 间的工作划分。")
+    }
+    let secondAgent = LibraryAgent(reader: reader, client: secondClient, discovery: AgentDiscoveryFixture())
+    secondAgent.restorePersistedTurnsIfEmpty()
+    #expect(secondAgent.turns.count == 1)
+
+    secondAgent.send("它在并行划分上还有什么改进？")
+    try await eventually { !secondAgent.isRunning }
+    let firstRequest = try #require(await secondClient.requests.first)
+    #expect(firstRequest.contains { $0.role == "user" && $0.content == "FlashAttention-2 的核心优势是什么？" })
+    #expect(
+        firstRequest.contains {
+            $0.role == "assistant" && $0.content == "FlashAttention-2 通过减少 HBM 读写显著降低显存带宽开销。"
+        })
+}

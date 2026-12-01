@@ -324,3 +324,102 @@ import Testing
         .semanticGraphDismissed, scopeKey: "shelf:\(shelfA.uuidString)", target: "semantic_graph", at: now)
     #expect(procedural.semanticGraphHint(shelfID: shelfA, at: now) == nil)
 }
+
+private struct ConstantTestEncoder: SemanticTextEncoder {
+    let identifier = "test-constant-v1"
+    func isInstalled() async -> Bool { true }
+    func encode(_ texts: [String], as _: SemanticTextRole) async throws -> [[Float]] {
+        texts.map { _ in [1.0, 0.0, 0.0] }
+    }
+}
+
+@Test func entityConsolidationRespectsShelfIsolationAndReplaceSemanticLayerRemovesOldAliases() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let shelfA = UUID()
+    let shelfB = UUID()
+    let paperA = UUID()
+    let paperB = UUID()
+    let noteA = ReadingNote(paperID: paperA, contentVersion: "v1", anchors: [], markdown: "FA2 and FlashAttention-2")
+    let noteB = ReadingNote(paperID: paperB, contentVersion: "v1", anchors: [], markdown: "FlashAttention-2")
+    let hashA = KnowledgeGraphEngine.noteRevisionHash(for: noteA)
+    let hashB = KnowledgeGraphEngine.noteRevisionHash(for: noteB)
+    let validHashes = [noteA.id: hashA, noteB.id: hashB]
+
+    let canonicalA = KnowledgeGraphNode(
+        id: KnowledgeGraphNode.entityNodeID("flashattention 2", shelfID: shelfA),
+        kind: .entity, entityType: .method, label: "FlashAttention-2", shelfID: shelfA)
+    let aliasA = KnowledgeGraphNode(
+        id: KnowledgeGraphNode.entityNodeID("fa2", shelfID: shelfA),
+        kind: .entity, entityType: .method, label: "FA2", shelfID: shelfA)
+    let entityB = KnowledgeGraphNode(
+        id: KnowledgeGraphNode.entityNodeID("flashattention 2", shelfID: shelfB),
+        kind: .entity, entityType: .method, label: "FlashAttention-2", shelfID: shelfB)
+
+    let edgeCanonicalA = KnowledgeGraphEdge(
+        sourceID: KnowledgeGraphNode.paperNodeID(paperA), targetID: canonicalA.id,
+        layer: .semantic, relation: .mentions, weight: 0.9,
+        evidencePaperID: paperA, evidenceNoteID: noteA.id, sourceRevisionHash: hashA)
+    let edgeAliasA = KnowledgeGraphEdge(
+        sourceID: KnowledgeGraphNode.paperNodeID(paperA), targetID: aliasA.id,
+        layer: .semantic, relation: .mentions, weight: 0.8,
+        evidencePaperID: paperA, evidenceNoteID: noteA.id, sourceRevisionHash: hashA)
+    let edgeB = KnowledgeGraphEdge(
+        sourceID: KnowledgeGraphNode.paperNodeID(paperB), targetID: entityB.id,
+        layer: .semantic, relation: .mentions, weight: 0.9,
+        evidencePaperID: paperB, evidenceNoteID: noteB.id, sourceRevisionHash: hashB)
+
+    let store = KnowledgeGraphStore(root: root)
+    let initial = try await store.mergeSemantic(
+        nodes: [canonicalA, aliasA, entityB],
+        edges: [edgeCanonicalA, edgeAliasA, edgeB],
+        validNoteHashes: validHashes,
+        scannedHashes: [hashA, hashB])
+    #expect(initial.nodes.filter { $0.kind == .entity }.count == 3)
+
+    let consolidated = await KnowledgeGraphEngine.consolidateSemanticEntities(
+        in: initial, encoder: ConstantTestEncoder())
+    let consolidatedEntities = consolidated.nodes.filter { $0.kind == .entity }
+    // Shelf A's FA2 merges into Shelf A's FlashAttention-2, while Shelf B remains strictly isolated.
+    #expect(consolidatedEntities.count == 2)
+    #expect(consolidatedEntities.contains { $0.id == canonicalA.id })
+    #expect(!consolidatedEntities.contains { $0.id == aliasA.id })
+    #expect(consolidatedEntities.contains { $0.id == entityB.id })
+    #expect(consolidated.scannedNoteHashes == initial.scannedNoteHashes)
+
+    // Replacing the semantic layer must remove absorbed alias nodes & superseded edges instead of duplicating them.
+    let persisted = try await store.replaceSemanticLayer(
+        nodes: consolidatedEntities,
+        edges: consolidated.edges.filter { $0.layer == .semantic },
+        validNoteHashes: validHashes)
+    #expect(persisted.nodes.filter { $0.kind == .entity }.count == 2)
+    #expect(!persisted.nodes.contains { $0.id == aliasA.id })
+    #expect(persisted.activeEdges.count == 2)
+}
+
+@Test func persistentFTSPrunesDeletedPapersAcrossColdRestart() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let keeper = Paper(
+        id: UUID(), title: "Sparse Attention Mechanisms", digest: "k1", originalPath: "k1.pdf",
+        pageCount: 1, blocks: [TextBlock(sourcePage: 0, text: "Sparse attention scales to long context.")],
+        warnings: [], canReflow: false)
+    let doomed = Paper(
+        id: UUID(), title: "Quantum Frobnication Protocol", digest: "d1", originalPath: "d1.pdf",
+        pageCount: 1, blocks: [TextBlock(sourcePage: 0, text: "Unique xylophonic frobnication benchmark.")],
+        warnings: [], canReflow: false)
+
+    let firstIndex = LibraryAgentSearchIndex(root: root, encoder: nil)
+    let initialHits = try await firstIndex.search("frobnication", papers: [keeper, doomed], limit: 5)
+    #expect(initialHits.map(\.paperID) == [doomed.id])
+
+    // Simulate a cold restart after `doomed` was deleted from the library.
+    let restartedIndex = LibraryAgentSearchIndex(root: root, encoder: nil)
+    let ghostHits = try await restartedIndex.search("frobnication", papers: [keeper], limit: 5)
+    #expect(ghostHits.isEmpty)
+
+    let liveHits = try await restartedIndex.search("sparse", papers: [keeper], limit: 5)
+    #expect(liveHits.map(\.paperID) == [keeper.id])
+}

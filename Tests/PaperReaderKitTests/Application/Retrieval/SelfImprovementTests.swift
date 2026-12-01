@@ -273,16 +273,16 @@ private struct FixedVectorSemanticEncoder: SemanticTextEncoder {
 @Test func typedToolErrorAttributionDrivesTargetedHintsAndNoteReviewClosure() {
     #expect(
         AgentProceduralProfile.classifyToolError(
-            AgentToolValidationError(.unregisteredID, "需要已登记的书库 ID。")) == .unregisteredID)
+            ReaderError.toolValidation(.unregisteredID, "需要已登记的书库 ID。")) == .unregisteredID)
     #expect(
         AgentProceduralProfile.classifyToolError(
-            AgentToolValidationError(.singleCallViolation, "包含需单独调用的工具")) == .singleCallViolation)
+            ReaderError.toolValidation(.singleCallViolation, "包含需单独调用的工具")) == .singleCallViolation)
     #expect(
         AgentProceduralProfile.classifyToolError(
-            AgentToolValidationError(.policyDenied, "本轮未开放修订研究记忆。")) == nil)
+            ReaderError.toolValidation(.policyDenied, "本轮未开放修订研究记忆。")) == nil)
     #expect(
         AgentProceduralProfile.classifyToolError(
-            AgentToolValidationError(.transientNetwork, "网络超时")) == nil)
+            ReaderError.toolValidation(.transientNetwork, "网络超时")) == nil)
 
     var profile = AgentProceduralProfile()
     let shelfID = UUID()

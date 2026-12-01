@@ -188,7 +188,8 @@ public actor LibraryAgentSearchIndex {
     public func refresh(_ papers: [Paper]) throws {
         try Task.checkCancellation()
         let live = Set(papers.map(\.id))
-        for id in entries.keys where !live.contains(id) {
+        let staleIDs = Set(entries.keys).union(fts.allPaperIDs()).subtracting(live)
+        for id in staleIDs {
             entries[id] = nil
             fts.remove(paperID: id)
             changed()
@@ -225,8 +226,9 @@ public actor LibraryAgentSearchIndex {
         let lexical: [AgentSearchHit]
         if identifier == nil, fts.isAvailable {
             func toAgentHits(_ hits: [LibraryFTSIndex.Hit]) -> [AgentSearchHit] {
-                hits.map { hit in
-                    AgentSearchHit(
+                hits.compactMap { hit in
+                    guard entries[hit.paperID] != nil else { return nil }
+                    return AgentSearchHit(
                         paperID: hit.paperID, title: hit.title, blockID: hit.blockID,
                         sourcePage: hit.sourcePage, excerpt: hit.excerpt, score: hit.score)
                 }

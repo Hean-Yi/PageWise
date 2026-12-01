@@ -1,73 +1,27 @@
 import CSQLite
-import Darwin
 import Foundation
 
 /// Disposable SQLite store for the local scholarly knowledge graph under
 /// `DerivedIndexes/knowledge_graph.sqlite`. Reuses a persistent WAL connection with inode/device
 /// validation and can be wiped and rebuilt deterministically from the main library database.
 public actor KnowledgeGraphStore {
-    private struct FileIdentity: Equatable {
-        let dev: dev_t
-        let ino: ino_t
-    }
-
     private let url: URL
-    private nonisolated(unsafe) var handle: OpaquePointer?
-    private var identity: FileIdentity?
-    private var configured = false
+    private let connection: SQLitePersistentHandle
 
     public init(root: URL) {
-        url = root.appendingPathComponent("DerivedIndexes", isDirectory: true)
+        let dbURL = root.appendingPathComponent("DerivedIndexes", isDirectory: true)
             .appendingPathComponent("knowledge_graph.sqlite")
-    }
-
-    deinit {
-        if let db = handle {
-            sqlite3_close_v2(db)
-            handle = nil
-        }
-    }
-
-    private static func fileIdentity(at path: String) -> FileIdentity? {
-        var info = stat()
-        guard stat(path, &info) == 0 else { return nil }
-        return FileIdentity(dev: info.st_dev, ino: info.st_ino)
-    }
-
-    private func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
-        let currentIdentity = Self.fileIdentity(at: url.path)
-        if let db = handle, currentIdentity != identity {
-            sqlite3_close_v2(db)
-            handle = nil
-            identity = nil
-            configured = false
-        }
-        if handle == nil {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            var opened: OpaquePointer?
-            guard
-                sqlite3_open_v2(
-                    url.path, &opened, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
-                    == SQLITE_OK,
-                let db = opened
-            else {
-                if let opened { sqlite3_close_v2(opened) }
-                throw LibraryRecords.writeFailure
-            }
-            handle = db
-            identity = Self.fileIdentity(at: url.path)
-            configured = false
-        }
-        guard let db = handle else { throw LibraryRecords.writeFailure }
-        if !configured {
+        self.url = dbURL
+        self.connection = SQLitePersistentHandle(url: dbURL) { db in
             try LibraryStore.execute(db, "PRAGMA journal_mode=WAL")
             try LibraryStore.execute(db, "PRAGMA synchronous=NORMAL")
             try LibraryStore.execute(db, "PRAGMA busy_timeout=5000")
             try Self.prepareSchema(db)
-            configured = true
         }
-        return try body(db)
+    }
+
+    private func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try connection.withDatabase(body)
     }
 
     private static func prepareSchema(_ db: OpaquePointer) throws {
@@ -246,6 +200,42 @@ public actor KnowledgeGraphStore {
         return merged
     }
 
+    /// Atomically replaces the entire semantic layer (entity nodes and semantic edges) while
+    /// preserving the structural skeleton, scanned note hashes, and dismissed tombstones.
+    /// Used after entity alias consolidation so absorbed aliases and superseded edges are removed
+    /// instead of coexisting with their canonical replacements.
+    public func replaceSemanticLayer(
+        nodes semanticNodes: [KnowledgeGraphNode],
+        edges semanticEdges: [KnowledgeGraphEdge],
+        validNoteHashes: [UUID: String],
+        at now: Date = Date()
+    ) throws -> KnowledgeGraphSnapshot {
+        let current = try loadSnapshot()
+        let dismissed = current.dismissedEdgeIDs
+        let structuralNodes = current.nodes.filter { $0.kind != .entity }
+        let structuralEdges = current.edges.filter { $0.layer != .semantic }
+        let candidateSemantic = KnowledgeGraphEngine.invalidateStaleSemanticEdges(
+            in: KnowledgeGraphSnapshot(
+                nodes: semanticNodes.filter { $0.kind == .entity },
+                edges: semanticEdges.filter { $0.layer == .semantic && !dismissed.contains($0.id) },
+                dismissedEdgeIDs: dismissed),
+            validNoteHashes: validNoteHashes,
+            at: now)
+        let activeSemanticEdges = candidateSemantic.activeEdges
+        let activeEntityIDs = Set(activeSemanticEdges.flatMap { [$0.sourceID, $0.targetID] })
+        let liveEntityNodes = candidateSemantic.nodes.filter { activeEntityIDs.contains($0.id) }
+        let liveNoteHashValues = Set(validNoteHashes.values)
+        let retainedScanned = current.scannedNoteHashes.intersection(liveNoteHashValues)
+        let replaced = KnowledgeGraphSnapshot(
+            nodes: (structuralNodes + liveEntityNodes).sorted { $0.id < $1.id },
+            edges: (structuralEdges + activeSemanticEdges).sorted { $0.id < $1.id },
+            fingerprint: current.fingerprint,
+            scannedNoteHashes: retainedScanned,
+            dismissedEdgeIDs: dismissed)
+        try persistFullSnapshot(replaced)
+        return replaced
+    }
+
     /// Records note revision hashes that were scanned for semantic claims (including empty results)
     /// so repeated extraction triggers never burn tokens on already-inspected notes.
     public func recordScannedNoteHashes(
@@ -289,12 +279,7 @@ public actor KnowledgeGraphStore {
     }
 
     public func reset() {
-        if let db = handle {
-            sqlite3_close_v2(db)
-            handle = nil
-            identity = nil
-            configured = false
-        }
+        connection.close()
         try? FileManager.default.removeItem(at: url)
         try? FileManager.default.removeItem(atPath: url.path + "-wal")
         try? FileManager.default.removeItem(atPath: url.path + "-shm")

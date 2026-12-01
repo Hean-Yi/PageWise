@@ -636,6 +636,7 @@ public enum KnowledgeGraphEngine {
                 let candidate = entities[j]
                 guard canonicalByID[candidate.id] == nil,
                     candidate.entityType == target.entityType,
+                    candidate.shelfID == target.shelfID,
                     unitVectors[i].count == unitVectors[j].count,
                     !unitVectors[i].isEmpty
                 else { continue }
@@ -666,6 +667,8 @@ public enum KnowledgeGraphEngine {
         return KnowledgeGraphSnapshot(
             nodes: mergedNodes.sorted { $0.id < $1.id },
             edges: dedupEdges.values.sorted { $0.id < $1.id },
-            fingerprint: snapshot.fingerprint)
+            fingerprint: snapshot.fingerprint,
+            scannedNoteHashes: snapshot.scannedNoteHashes,
+            dismissedEdgeIDs: snapshot.dismissedEdgeIDs)
     }
 }

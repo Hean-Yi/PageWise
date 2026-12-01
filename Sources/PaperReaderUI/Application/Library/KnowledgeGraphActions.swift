@@ -168,7 +168,7 @@ extension ReaderModel {
             let consolidated = await KnowledgeGraphEngine.consolidateSemanticEntities(
                 in: knowledgeGraphSnapshot, encoder: DeviceSemanticEncoder.shared)
             if consolidated != knowledgeGraphSnapshot {
-                knowledgeGraphSnapshot = try await knowledgeGraph.mergeSemantic(
+                knowledgeGraphSnapshot = try await knowledgeGraph.replaceSemanticLayer(
                     nodes: consolidated.nodes.filter { $0.kind == .entity },
                     edges: consolidated.edges.filter { $0.layer == .semantic },
                     validNoteHashes: validHashes)
@@ -200,6 +200,112 @@ extension ReaderModel {
         knowledgeGraphSnapshot = KnowledgeGraphSnapshot()
         _ = await refreshKnowledgeGraph(force: true)
         status = "已重建本地知识图谱"
+    }
+
+    public struct GraphExplorationPayload: Sendable {
+        public let json: String
+        public let truncated: Bool
+        public let registeredPaperIDs: Set<UUID>
+        public let recalledNotes: [ReadingNote]
+    }
+
+    /// Serializes a `KnowledgeGraphExplorationResult` into a byte-bounded JSON tool response shared by
+    /// both `LibraryAgent` and the paper-level assistant, avoiding duplicate row formatting.
+    public func buildGraphExplorationPayload(
+        exploration: KnowledgeGraphExplorationResult,
+        activeShelfID: UUID?,
+        maxBytes: Int,
+        includeSeedPaperIDs: Bool,
+        nonEmptyHint: String
+    ) throws -> GraphExplorationPayload {
+        var registered = Set(exploration.seedPaperIDs)
+        var recalledNotes: [ReadingNote] = []
+        var recalledNoteIDs = Set<UUID>()
+        let noteByID = Dictionary(
+            uniqueKeysWithValues: state.readingNotes
+                .filter { $0.deletedAt == nil }
+                .map { ($0.id, $0) })
+        var rows: [[String: Any]] = []
+        var seenPaperIDs = Set<UUID>()
+        for neighbor in exploration.directNeighbors {
+            var row: [String: Any] = [
+                "result_id": neighbor.id,
+                "node_kind": neighbor.node.kind.rawValue,
+                "title": neighbor.node.label,
+                "relation": neighbor.relation.rawValue,
+                "relation_label": neighbor.relation.displayTitle,
+                "direction": neighbor.direction.rawValue,
+                "hops": 1,
+            ]
+            if let targetPaperID = neighbor.node.paperID {
+                row["paper_id"] = targetPaperID.uuidString
+                registered.insert(targetPaperID)
+                seenPaperIDs.insert(targetPaperID)
+                if let activeShelfID,
+                    let targetShelf = state.paperShelfIDs[targetPaperID.uuidString],
+                    targetShelf != activeShelfID
+                {
+                    row["cross_shelf"] = true
+                }
+            }
+            if let noteID = neighbor.evidenceNoteID, let note = noteByID[noteID],
+                recalledNoteIDs.insert(noteID).inserted
+            {
+                recalledNotes.append(note)
+            }
+            if let page = neighbor.evidencePage { row["source_page"] = page }
+            if let quote = neighbor.evidenceQuote { row["evidence"] = quote }
+            rows.append(row)
+        }
+        for hit in exploration.multiHopHits {
+            if let pid = hit.paperID, seenPaperIDs.contains(pid) { continue }
+            var row: [String: Any] = [
+                "result_id": hit.nodeID,
+                "title": hit.label,
+                "hops": hit.hops,
+                "score": (hit.score * 1000).rounded() / 1000,
+                "via": hit.viaRelations.map(\.displayTitle).joined(separator: " → "),
+            ]
+            if let pid = hit.paperID {
+                row["paper_id"] = pid.uuidString
+                registered.insert(pid)
+                seenPaperIDs.insert(pid)
+                if let activeShelfID,
+                    let targetShelf = state.paperShelfIDs[pid.uuidString],
+                    targetShelf != activeShelfID
+                {
+                    row["cross_shelf"] = true
+                }
+            }
+            rows.append(row)
+        }
+        var truncated = false
+        func buildPayload(_ currentRows: [[String: Any]]) -> [String: Any] {
+            var body: [String: Any] = [
+                "ok": true,
+                "data_only": true,
+                "results": currentRows,
+                "truncated": truncated,
+                "message": currentRows.isEmpty
+                    ? "当前本地图谱中未找到直接或二跳关联论文。"
+                    : "已从本地学术图谱召回 \(currentRows.count) 条关联线索；\(nonEmptyHint)",
+            ]
+            if includeSeedPaperIDs {
+                body["seed_paper_ids"] = exploration.seedPaperIDs.map(\.uuidString)
+            }
+            return body
+        }
+        var data = try JSONSerialization.data(withJSONObject: buildPayload(rows), options: [.sortedKeys])
+        while data.count > maxBytes, !rows.isEmpty {
+            rows.removeLast()
+            truncated = true
+            data = try JSONSerialization.data(withJSONObject: buildPayload(rows), options: [.sortedKeys])
+        }
+        return GraphExplorationPayload(
+            json: String(decoding: data, as: UTF8.self),
+            truncated: truncated,
+            registeredPaperIDs: registered,
+            recalledNotes: recalledNotes)
     }
 
     private static func activeNoteRevisionHashes(in state: LibraryState) -> [UUID: String] {
