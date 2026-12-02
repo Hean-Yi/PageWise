@@ -290,6 +290,9 @@ public enum AgentContextCompactor {
             }
             return result
         }
-        return String(describing: value).prefix(160)
+        if value is NSNull {
+            return value
+        }
+        return String(String(describing: value).prefix(160))
     }
 }

@@ -198,6 +198,9 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
         for group in connectionsBefore where !revised.contains(group) {
             reviewed.subtract(group.members)
         }
+        for item in items where !item.isActive && item.supersededBy != nil {
+            reviewed.insert(item.id)
+        }
         versions = next
     }
 

@@ -189,7 +189,9 @@ extension LibraryAgent {
                 mutation, cancellable: true, sources: &sources, recalledMemoryIDs: &recalledIDs)
             try check(epoch)
             guard outcome.ok else { throw ReaderError.message("来源已变化或保存失败，此次未修改记忆。") }
-            if outcome.changedItem != nil || recalledSources != nil {
+            if recalledSources == nil {
+                if outcome.changedItem != nil { remember(sources) }
+            } else {
                 recalledSources = sources
             }
             onSubject("研究记忆已静默修订")

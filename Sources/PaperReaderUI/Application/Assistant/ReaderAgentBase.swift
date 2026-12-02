@@ -129,8 +129,7 @@ open class ReaderAgentBase {
         let canForget = hasActiveResearchMemory || ReaderModel.hasExplicitForgetIntent(question)
         let canRevise = hasActiveResearchMemory || ReaderModel.hasExplicitRevisionIntent(question)
         if canForget { additions.insert(AgentToolName.forgetMemory.rawValue) }
-        if canRevise && (canProposeMemory || hasActiveResearchMemory || ReaderModel.hasExplicitRevisionIntent(question))
-        {
+        if canRevise {
             additions.insert(AgentToolName.reviseMemory.rawValue)
         }
         return (additions, canProposeMemory, canForget || canRevise)
