@@ -24,7 +24,7 @@
   - 修复设置页「完成」按钮误拦截 Return、书目预览编辑态 Esc 静默丢稿、多选模式跨书架残留隐藏选中项、隐藏 `⇧⌘V` 劫持系统粘贴、设置页打开时 `⌘O`/`⌘F` 冲突、引导/下载中 Esc 误取消；收紧 `importedPaperID` 标题去重（复用 `LibraryQuery.titleKey` 保留 `C++` 等符号、要求长度 ≥ 16 且无冲突 DOI）。
 
 - **全仓最小化冗余代码治理**
-  - 将「最小化冗余代码（单一事实来源）」正式写入 `AGENTS.md` 与 `docs/engineering.md`；统一 `SQLitePersistentHandle`、`KeyedAsyncLock`、`ModelHTTPPolicy`、`DerivedJSONProfileStorage`、`SHA256.hex`、`ReaderClipboard`、`FlowLayout`、`BackgroundMaintenanceGate`、`BibTeXActions.citationMenuItems`、`buildGraphExplorationPayload` 与 `AssistantSharedViews`，并清理全仓零调用死代码。
+  - **全仓最小化冗余代码治理与双入口 Harness 整合**：将「最小化冗余代码（单一事实来源）」正式写入 `AGENTS.md` 与 `docs/engineering.md`；统一 `SQLitePersistentHandle`、`KeyedAsyncLock`、`ModelHTTPPolicy`、`DerivedJSONProfileStorage`、`SHA256.hex`、`ReaderClipboard`、`FlowLayout`、`BackgroundMaintenanceGate`、`BibTeXActions.citationMenuItems`、`buildGraphExplorationPayload`、`AssistantSharedViews`、`AgentToolCall.deduplicateIDs` 与 `encodeBoundedToolJSON`；引入 `AgentToolName` 收口全部 27 个工具元数据与中文展示名，并抽象公共基类 `ReaderAgentBase` 将 `LibraryAgent` 与 `PaperAssistantAgent` 整合为两个专职子类，同步清理全仓零调用死代码。
 
 ### 回归验证与未覆盖边界
 - **自动化验证**：`xcrun swift-format lint --strict` 零警告通过；`PaperReaderKitTests`（471 项）、`LiveHarnessMemorySleepTests`（10 项真实 DeepSeek API）、`BatchImportTests`、`KnowledgeGraphTests`（11 项）、`PDFDisplayTests`、`PDFCanvasNavigationTests`、`PDFReadingNoteTests`、`WorkspaceWorkflowTests`、`LibraryAgentTests` 等核心套件全部通过（`LocalRetrievalHeldOutTests` 4 项需本地模型权重默认跳过）；macOS `xcodebuild` 构建通过。

@@ -4,12 +4,11 @@ import PaperReaderKit
 
 /// A transient, bounded library conversation. Only registered cards can cause user actions.
 @MainActor @Observable
-public final class LibraryAgent {
+public final class LibraryAgent: ReaderAgentBase {
     public private(set) var turns: [AgentTurn] = []
     public private(set) var isRunning = false
     private(set) var followUpCardID: UUID?
     public private(set) var pinnedPaperIDs: [UUID] = []
-    let reader: ReaderModel
     let client: any AgentCompleting
     let discovery: any PaperDiscovery
     let webSearch: any AcademicWebSearching
@@ -46,7 +45,6 @@ public final class LibraryAgent {
         webSearch: any AcademicWebSearching = AcademicWebSearch.shared,
         limits: AgentLimits = .init()
     ) {
-        self.reader = reader
         self.client = client
         self.discovery = discovery
         self.webSearch = webSearch
@@ -54,6 +52,7 @@ public final class LibraryAgent {
         self.sessionFileURL = reader.root
             .appendingPathComponent("DerivedIndexes", isDirectory: true)
             .appendingPathComponent("agent_sessions.json")
+        super.init(reader: reader)
     }
 
     public func restorePersistedTurnsIfEmpty() {
@@ -242,11 +241,6 @@ public final class LibraryAgent {
             updateTurn(turn.id) { $0.error = "请先将这篇论文导入书库，再在原文旁记笔记。" }
             return
         }
-        reader.touch()
-        let sleep = reader.memorySleep
-        let noteReview = reader.noteReview
-        sleep.beginForegroundWork()
-        noteReview.beginForegroundWork()
         isRunning = true
         activeTurnID = turn.id
         let currentEpoch = epoch
@@ -274,10 +268,6 @@ public final class LibraryAgent {
             seed = nil
         }
         runTask = Task { [weak self] in
-            defer {
-                sleep.endForegroundWork()
-                noteReview.endForegroundWork()
-            }
             guard let self else { return }
             defer {
                 if self.activeTurnID == turn.id {
@@ -286,16 +276,20 @@ public final class LibraryAgent {
                     self.activeTurnID = nil
                 }
             }
-            do {
-                let message = try Self.userMessage(
-                    question, reference: reference, pinnedPapers: pinnedPapers, previous: previous)
-                try await self.run(
-                    message, turnID: turn.id, epoch: currentEpoch, noteRequest: request, reference: reference,
-                    seed: seed, organization: organization)
-            } catch is CancellationError {
-            } catch {
-                guard self.epoch == currentEpoch, !Task.isCancelled else { return }
-                self.updateTurn(turn.id) { $0.error = Self.safeError(error, fallback: "书库 Agent 未能完成请求，请重试。") }
+            await self.withForegroundWork {
+                do {
+                    let message = try Self.userMessage(
+                        question, reference: reference, pinnedPapers: pinnedPapers, previous: previous)
+                    try await self.run(
+                        message, turnID: turn.id, epoch: currentEpoch, noteRequest: request, reference: reference,
+                        seed: seed, organization: organization)
+                } catch is CancellationError {
+                } catch {
+                    guard self.epoch == currentEpoch, !Task.isCancelled else { return }
+                    self.updateTurn(turn.id) {
+                        $0.error = Self.safeError(error, fallback: "书库 Agent 未能完成请求，请重试。")
+                    }
+                }
             }
         }
     }
@@ -304,12 +298,9 @@ public final class LibraryAgent {
         _ question: String, reference: AgentCard?, pinnedPapers: [Paper] = [], previous: AgentTurn?
     ) throws -> String {
         var result = question
-        if !pinnedPapers.isEmpty {
-            let lines = pinnedPapers.map { paper in
-                "- 《\(paper.displayTitle)》（paper_id=\(paper.id.uuidString)，共 \(paper.pageCount) 页）"
-            }
-            result += "\n\n读者通过 @ 显式选定对比或参考的本地论文（已登记 paper_id，可直接调用 read_paper 核对原页）：\n" + lines.joined(separator: "\n")
-        }
+        result += Self.formatPinnedPapersSection(
+            papers: pinnedPapers,
+            header: "读者通过 @ 显式选定对比或参考的本地论文（已登记 paper_id，可直接调用 read_paper 核对原页）：")
         if let reference {
             var record = [
                 "result_id": reference.id.uuidString, "title": String(reference.title.prefix(300)),
@@ -495,11 +486,7 @@ public final class LibraryAgent {
     }
 
     static func safeError(_ error: any Error, fallback: String) -> String {
-        // Only application-authored messages can be displayed; transport/server text is never echoed.
-        if let known = error as? ReaderError { return known.localizedDescription }
-        if let known = error as? ArxivQueryError { return known.localizedDescription }
-        if let known = error as? FederatedSearchError { return known.localizedDescription }
-        return fallback
+        safeUserError(error, fallback: fallback)
     }
 
     private func run(
@@ -567,31 +554,18 @@ public final class LibraryAgent {
             remember(note)
         }
         historySettings = settings
-        let preferences = reader.preferences(for: ownQuestion, paperID: paperID, overrides: overrides)
-        var versions = ChatSourceVersions()
-        for preference in preferences { versions.include(preference) }
         updateTurn(turnID) { $0.suppliedPreferences = ChatSourceVersions() }
         let shelfID = paperID.flatMap { reader.state.paperShelfIDs[$0.uuidString] } ?? reader.activeShelfID
-        var effectiveMemory: EffectiveResearchMemory?
-        if useMemory, organization.isEmpty,
-            reader.state.memories.contains(where: { !$0.deleted && !$0.isResponsePreference }),
-            !ResearchQuestionProposal.isOperational(ownQuestion)
-        {
-            let found = try await reader.researchMemory.relevant(
-                to: ownQuestion, paperID: paperID, shelfID: shelfID, state: reader.state,
-                excluding: reader.pendingImportIDs,
-                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: shelfID),
-                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier(shelfID: shelfID))
-            let effective = try await reader.effectiveSleepMemory(
-                question: ownQuestion, paperID: paperID, recalled: found)
-            if !effective.sources.isEmpty { versions.sleepRevision = reader.memorySleep.edition.revision }
-            for source in effective.sources { versions.include(source) }
-            effectiveMemory = effective
-        }
-        let personalContext = reader.composePersonalContext(
-            style: preferences, effective: effectiveMemory, shelfID: shelfID,
-            useMemory: useMemory && organization.isEmpty,
+        let shouldRecallMemory =
+            organization.isEmpty
+            && reader.state.memories.contains(where: { !$0.deleted && !$0.isResponsePreference })
+            && !ResearchQuestionProposal.isOperational(ownQuestion)
+        let prepared = try await preparePersonalMemoryContext(
+            question: ownQuestion, paperID: paperID, shelfID: shelfID, overrides: overrides,
+            scope: nil, includeMemory: shouldRecallMemory, filterLiveMemories: false,
             memoryHeader: "个人研究背景（仅供参考）：\n")
+        let versions = prepared.versions
+        let personalContext = prepared.personalContext
         var instructions = Self.instructions
         if !ReaderPreference.declaredClauses(in: ownQuestion).isEmpty {
             instructions += "\n读者明确表达长期回答偏好时，可用 remember_preference 原样引用本轮声明，随后继续回答；本轮任务与工具权限仍由当前请求决定。"
@@ -961,7 +935,10 @@ public final class LibraryAgent {
         // immediately; if earlier non-memory tools also ran in this turn (composite request such as
         // listing papers + remembering a research direction) or if a write failed, continue so the
         // model can answer the reader's primary question or recover from the error.
-        let silentMemoryTools: Set<String> = ["propose_memory", "revise_memory", "forget_memory"]
+        let silentMemoryTools: Set<String> = [
+            AgentToolName.proposeMemory.rawValue, AgentToolName.reviseMemory.rawValue,
+            AgentToolName.forgetMemory.rawValue,
+        ]
         let allSucceeded = results.allSatisfy {
             if case .success = $0 { return true }
             return false

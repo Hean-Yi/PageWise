@@ -57,18 +57,24 @@ extension ReaderModel {
     public func clearPaperAssistantPinnedPapers() {
         paperAssistantPinnedPaperIDs.removeAll()
     }
+}
 
+/// Specialized `ReaderAgentBase` subclass for in-reader paper Q&A, citation grounding, and cross-paper lookup.
+@MainActor
+public final class PaperAssistantAgent: ReaderAgentBase {}
+
+extension ReaderModel {
     public func ask(_ question: String) async {
         guard !Task.isCancelled, let paper, !busyAI,
             !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
-        touch()
-        memorySleep.beginForegroundWork()
-        noteReview.beginForegroundWork()
-        defer {
-            memorySleep.endForegroundWork()
-            noteReview.endForegroundWork()
+        let agent = PaperAssistantAgent(reader: self)
+        await agent.withForegroundWork {
+            await performPaperAssistantAsk(question, paper: paper, agent: agent)
         }
+    }
+
+    private func performPaperAssistantAsk(_ question: String, paper: Paper, agent: PaperAssistantAgent) async {
         if CloseReadingIntent.isRequested(question) {
             await showCloseReading(paper.id, focus: question)
             return
@@ -223,31 +229,25 @@ extension ReaderModel {
             }
             let shelfID = state.paperShelfIDs[paper.id.uuidString]
             let memoryScope: ResearchBrief.Scope = shelfID.map(ResearchBrief.Scope.shelf) ?? .library
-            let recalledMemory =
-                useMemory
-                ? try await researchMemory.relevant(
-                    to: question, paperID: paper.id, shelfID: shelfID,
-                    scope: memoryScope, state: state,
-                    lexicalWeight: implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: shelfID),
-                    semanticWeight: implicitFeedbackProfile.semanticWeightMultiplier(shelfID: shelfID))
-                : []
-            let style = preferences(for: question, paperID: paper.id, overrides: overrides)
+            let prepared = try await agent.preparePersonalMemoryContext(
+                question: question, paperID: paper.id, shelfID: shelfID, overrides: overrides,
+                scope: memoryScope, includeMemory: true, filterLiveMemories: true,
+                memoryHeader: "读者背景（非学术证据）：",
+                beforeSleepValidation: { [weak self] in
+                    guard let self else { throw CancellationError() }
+                    guard self.lastPaperDeletion[paper.id] == deletion else { throw CancellationError() }
+                    try self.validateAssistantBackground(sources, paperID: paper.id)
+                })
             guard lastPaperDeletion[paper.id] == deletion else { return }
-            try validateAssistantBackground(sources, paperID: paper.id)
-            let liveMemory = recalledMemory.filter { candidate in
-                state.memories.contains { $0.id == candidate.id && !$0.deleted && $0.text == candidate.text }
-            }
-            let effective = try await effectiveSleepMemory(
-                question: question, paperID: paper.id, recalled: liveMemory, scope: memoryScope)
-            var personalSources = ChatSourceVersions()
-            if !effective.sources.isEmpty { personalSources.sleepRevision = memorySleep.edition.revision }
-            for memory in effective.sources + style { personalSources.include(memory) }
+            let style = prepared.preferences
+            let personalSources = prepared.versions
+            let effective =
+                prepared.effective
+                ?? EffectiveResearchMemory(entries: [], originals: [], sources: [])
             try validateAssistantBackground(sources, paperID: paper.id)
             try validateAssistantBackground(personalSources, paperID: paper.id)
             let declarations = ReaderPreference.declaredClauses(in: question)
-            let personalContext = composePersonalContext(
-                style: style, effective: effective, shelfID: shelfID, useMemory: useMemory,
-                memoryHeader: "读者背景（非学术证据）：")
+            let personalContext = prepared.personalContext
             let canProposeMemory =
                 useMemory && declarations.isEmpty && ReaderPreference.permitsExtraction(question)
                 && !ResearchQuestionProposal.isRecallRequest(question)
@@ -295,13 +295,9 @@ extension ReaderModel {
                 id == paper.id || pendingImportIDs.contains(id) ? nil : state.papers.first { $0.id == id }
             }
             paperAssistantPinnedPaperIDs.removeAll()
-            let pinnedCompareSection: String =
-                pinnedComparePapers.isEmpty
-                ? ""
-                : "\n\n读者通过 @ 显式选定横向对比的书库论文（仅作对比参考，不可替代本篇证据；可直接调用 read_paper 读取其原页）：\n"
-                    + pinnedComparePapers.map {
-                        "- 《\($0.displayTitle)》（paper_id=\($0.id.uuidString)，共 \($0.pageCount) 页）"
-                    }.joined(separator: "\n")
+            let pinnedCompareSection = ReaderAgentBase.formatPinnedPapersSection(
+                papers: pinnedComparePapers,
+                header: "读者通过 @ 显式选定横向对比的书库论文（仅作对比参考，不可替代本篇证据；可直接调用 read_paper 读取其原页）：")
             func paperPrompt(selection: String, evidence: [Evidence], scope: String) -> String {
                 "当前论文：\(paper.title)（共 \(paper.pageCount) 页）\n选中文字：\(selection)\n问题：\(question)\(pinnedCompareSection)\n\n检索证据（\(scope)）：\n"
                     + sourceContext(evidence, scope: scope)
@@ -428,7 +424,7 @@ extension ReaderModel {
                     }
                 },
                 executeBatch: { @MainActor calls, _ in
-                    let statusLabel = Self.paperAssistantToolStatus(for: calls)
+                    let statusLabel = ReaderAgentBase.activityStatusLabel(for: calls)
                     self.assistantActivityStatus = statusLabel
                     collectedToolTrace.append(
                         statusLabel.replacingOccurrences(of: "正在", with: "").replacingOccurrences(of: "…", with: ""))
@@ -465,19 +461,17 @@ extension ReaderModel {
                         guard self.lastPaperDeletion[paper.id] == deletion else { throw CancellationError() }
                         switch outcome {
                         case .error(_, let errorKind):
-                            if let errorKind, errorKind.isAgentAttributable {
-                                self.recordProceduralSignal(
-                                    .toolValidationError, shelfID: paperShelfID,
-                                    target: call.function.name, errorKind: errorKind, turnID: turnID)
-                            }
+                            agent.recordToolProceduralFeedback(
+                                toolName: call.function.name, errorKind: errorKind, shelfID: paperShelfID,
+                                turnID: turnID)
                         case .cancelled:
                             break
                         default:
-                            self.recordProceduralPositiveOutcome(
-                                .toolValidationError, shelfID: paperShelfID, target: call.function.name)
+                            agent.recordToolProceduralFeedback(
+                                toolName: call.function.name, errorKind: nil, shelfID: paperShelfID, turnID: turnID)
                         }
                         let reply = try await self.mergePaperAssistantToolOutcome(
-                            outcome, paper: paper, limits: paperLimits, evidence: &liveEvidence,
+                            outcome, agent: agent, paper: paper, limits: paperLimits, evidence: &liveEvidence,
                             sources: &liveSources, recalledMemoryIDs: &recalledMemoryIDs,
                             discoveredPaperIDs: &discoveredPaperIDs,
                             pendingTurnProposals: &pendingTurnProposals)
@@ -555,7 +549,8 @@ extension ReaderModel {
         } catch is CancellationError {
         } catch {
             lastAssistantFailure = PaperAssistantFailure(
-                paperID: paper.id, question: question, message: error.localizedDescription)
+                paperID: paper.id, question: question,
+                message: ReaderAgentBase.safeUserError(error, fallback: "AI 回答失败，请重试。"))
         }
     }
 
@@ -616,27 +611,6 @@ extension ReaderModel {
             }
         }
         return result
-    }
-
-    private static func paperAssistantToolStatus(for calls: [AgentToolCall]) -> String {
-        guard let first = calls.first else { return "正在处理工具请求…" }
-        if calls.count > 1 { return "正在并行检索 \(calls.count) 项资料…" }
-        switch first.function.name {
-        case "read_paper":
-            if let data = first.function.arguments.data(using: .utf8),
-                let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                let page = object["source_page"] as? Int
-            {
-                return "正在阅读原文第 \(page) 页…"
-            }
-            return "正在阅读论文原页…"
-        case "search_reading_notes": return "正在检索阅读笔记…"
-        case "search_library": return "正在检索书库其他论文…"
-        case "explore_paper_graph": return "正在探索本地知识图谱…"
-        case "remember_preference": return "正在核对回答偏好…"
-        case "propose_memory", "revise_memory", "forget_memory": return "正在维护研究记忆…"
-        default: return "正在处理请求…"
-        }
     }
 
     private static func nextCitationID(in evidence: [Evidence]) -> String {
@@ -809,7 +783,7 @@ extension ReaderModel {
     }
 
     private func mergePaperAssistantToolOutcome(
-        _ outcome: PaperAssistantToolOutcome, paper: Paper, limits: AgentLimits,
+        _ outcome: PaperAssistantToolOutcome, agent: PaperAssistantAgent, paper: Paper, limits: AgentLimits,
         evidence: inout [Evidence], sources: inout ChatSourceVersions,
         recalledMemoryIDs: inout Set<UUID>,
         discoveredPaperIDs: inout Set<UUID>,
@@ -903,30 +877,9 @@ extension ReaderModel {
             pendingTurnProposals.append(proposal)
             return #"{"ok":true,"status":"pending_turn"}"#
         case .mutateMemory(let mutation):
-            guard await save(cancellable: true, memoryMutation: mutation) else {
-                return AgentMemoryToolExecutor.errorPayload("研究记忆状态已变化或保存失败，请重新核对最新版本。")
-            }
-            switch mutation.operation {
-            case .revise(let oldID, _, _, _, let replacementID, _):
-                let updated =
-                    state.memories.first { $0.id == replacementID && $0.isActive }
-                    ?? state.memories.first { $0.id == oldID && $0.isActive }
-                if let updated {
-                    sources.replaceMemory(oldID, with: updated)
-                    recalledMemoryIDs.remove(oldID)
-                    recalledMemoryIDs.insert(updated.id)
-                } else {
-                    sources.removeMemory(oldID)
-                    recalledMemoryIDs.remove(oldID)
-                }
-                return AgentMemoryToolExecutor.reviseReceipt(oldID: oldID, updated: updated)
-            case .forget(let oldID, _, _):
-                sources.removeMemory(oldID)
-                recalledMemoryIDs.remove(oldID)
-                return AgentMemoryToolExecutor.forgetReceipt(memoryID: oldID)
-            case .supersede, .unsupersede:
-                return AgentMemoryToolExecutor.errorPayload("不支持的记忆变更操作。")
-            }
+            return await agent.commitMemoryMutation(
+                mutation, cancellable: true, sources: &sources, recalledMemoryIDs: &recalledMemoryIDs
+            ).receipt
         }
     }
 

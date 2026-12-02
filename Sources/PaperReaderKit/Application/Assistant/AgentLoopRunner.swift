@@ -1,10 +1,7 @@
 import Foundation
 
 public enum AgentToolConcurrency {
-    public static let readOnlyTools: Set<String> = [
-        "search_library", "search_reading_notes", "search_online", "search_web", "recommend_related",
-        "read_paper", "list_library", "research_overview", "explore_paper_graph",
-    ]
+    public static let readOnlyTools: Set<String> = AgentToolName.readOnlyNames
 
     public static func canRunConcurrently(_ calls: [AgentToolCall]) -> Bool {
         calls.count > 1 && calls.allSatisfy { readOnlyTools.contains($0.function.name) }
@@ -80,9 +77,7 @@ public enum AgentLoopRunner {
         var roundSignatures: [String] = []
         var seenSearchResultIDs: Set<String> = []
         var consecutiveNoGainReadRounds = 0
-        let searchReadTools: Set<String> = [
-            "search_library", "search_reading_notes", "search_online", "search_web", "recommend_related",
-        ]
+        let searchReadTools: Set<String> = AgentToolName.searchReadNames
 
         toolLoop: while true {
             try await beforeRequest()

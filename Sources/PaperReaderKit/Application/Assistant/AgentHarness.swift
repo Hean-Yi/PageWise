@@ -35,10 +35,7 @@ public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
 
     /// Tools that must execute alone in their own round so side effects, confirmations, or
     /// memory writes cannot interleave with unrelated calls.
-    public static let singleCallOnlyTools: Set<String> = [
-        "ask_user", "create_reading_note", "close_read_paper", "propose_research_question",
-        "remember_preference", "propose_memory", "revise_memory", "forget_memory",
-    ]
+    public static let singleCallOnlyTools: Set<String> = AgentToolName.singleCallNames
 
     public static func violatesSingleCallConstraint(_ calls: [AgentToolCall]) -> Bool {
         guard calls.count > 1 else { return false }

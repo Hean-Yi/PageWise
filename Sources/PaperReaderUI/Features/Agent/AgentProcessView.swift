@@ -189,36 +189,7 @@ struct AgentProcessView: View {
     }
 
     private func name(of activity: AgentActivity) -> String {
-        switch activity.toolName {
-        case "research_overview": "查看研究方向"
-        case "remember_preference": "记录回答偏好"
-        case "propose_research_question": "记录待追踪问题"
-        case "propose_memory": "维护研究记忆"
-        case "revise_memory": "修订研究记忆"
-        case "forget_memory": "删除研究记忆"
-        case "list_library": "查看馆藏"
-        case "create_shelf": "新建书架"
-        case "rename_shelf": "重命名书架"
-        case "move_papers": "整理论文归属"
-        case "tag_papers": "管理论文标签"
-        case "prepare_delete_shelf": "准备移除书架"
-        case "prepare_delete_paper": "准备删除论文"
-        case "prepare_local_import": "准备导入本地 PDF"
-        case "search_library": "检索书库"
-        case "explore_paper_graph": "探索关联脉络"
-        case "search_reading_notes": "检索笔记"
-        case "search_online": "在线检索论文"
-        case "search_web": "检索外部学术扩展（GitHub / OpenReview）"
-        case "recommend_related": "检索相关论文"
-        case "read_paper": "阅读原文"
-        case "prepare_import": "准备导入"
-        case "open_paper": "定位论文"
-        case "present_results": "选定结果"
-        case "ask_user": "询问偏好"
-        case "close_read_paper": "精读论文"
-        case "create_reading_note": "在原文记笔记"
-        default: "调用工具"
-        }
+        AgentToolName(rawValue: activity.toolName)?.displayTitle ?? "调用工具"
     }
 }
 
