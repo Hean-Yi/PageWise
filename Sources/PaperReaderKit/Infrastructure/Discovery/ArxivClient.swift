@@ -141,15 +141,17 @@ public actor ArxivClient: PaperDiscovery {
         let words = clean.split { !$0.isLetter && !$0.isNumber }.prefix(16)
         guard !words.isEmpty else { return [] }
         guard words.reduce(0, { $0 + $1.utf8.count }) <= 4_096 else { throw ArxivQueryError.invalidQuery }
-        let titleQuery = words.map { "ti:\"\($0)\"" }.joined(separator: " AND ")
+        let searchQuery = words.map { "all:\"\($0)\"" }.joined(separator: " AND ")
         var components = URLComponents(string: "https://export.arxiv.org/api/query")!
         components.queryItems = [
-            .init(name: "search_query", value: titleQuery),
+            .init(name: "search_query", value: searchQuery),
+            .init(name: "sortBy", value: "relevance"),
+            .init(name: "sortOrder", value: "descending"),
             .init(name: "max_results", value: String(limit)),
         ]
         guard let url = components.url else { throw ArxivQueryError.invalidQuery }
         return try await metadataRequests.results(
-            for: url, using: transport, searchKey: titleQuery.lowercased(), limit: limit,
+            for: url, using: transport, searchKey: searchQuery.lowercased(), limit: limit,
             doiQuery: words.joined(separator: " "))
     }
 

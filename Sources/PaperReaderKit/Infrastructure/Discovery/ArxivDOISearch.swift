@@ -24,7 +24,7 @@ enum ArxivDOISearch {
         var components = URLComponents(string: "https://api.datacite.org/dois")!
         components.queryItems = [
             .init(name: "prefix", value: "10.48550"),
-            .init(name: "query", value: "titles.title:(\(terms))"),
+            .init(name: "query", value: "titles.title:(\(terms)) OR descriptions.description:(\(terms))"),
             .init(name: "sort", value: "relevance"),
             .init(name: "page[size]", value: String(limit)),
             .init(name: "disable-facets", value: "true"),

@@ -58,7 +58,10 @@ private func doiRow(_ id: String, landing: String? = nil, version: String? = "2"
     #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
     #expect(components.scheme == "https" && components.host == "api.datacite.org" && components.path == "/dois")
     #expect(values["prefix"] == "10.48550" && values["page[size]"] == "40")
-    #expect(values["query"] == #"titles.title:("on" AND "policy" AND "self" AND "distillation")"#)
+    #expect(
+        values["query"]
+            == #"titles.title:("on" AND "policy" AND "self" AND "distillation") OR descriptions.description:("on" AND "policy" AND "self" AND "distillation")"#
+    )
     #expect(
         results.map(\.id) == [
             "https://arxiv.org/abs/2601.00123v2", "https://arxiv.org/abs/hep-th/0001234",

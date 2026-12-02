@@ -250,6 +250,25 @@ func agentArgumentsRejectUnknownExtraAndInvalidTypes(_ tool: String, _ json: Str
     }
 }
 
+@Test func createReadingNoteAllowsUpToTwelveSourcesForMultiPaperComparison() throws {
+    let makeJSON: (Int) throws -> String = { count in
+        let sources = (0..<count).map { index in
+            ["result_id": UUID().uuidString, "quote": "Grounded passage \(index)."]
+        }
+        let payload: [String: Any] = ["markdown": "## 对比矩阵\n内容", "sources": sources]
+        return String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+    }
+    let parsed = try AgentToolArguments.parse(name: "create_reading_note", json: try makeJSON(12), limits: .init())
+    guard case .createReadingNote(_, let sources, _, _) = parsed else {
+        Issue.record("Expected createReadingNote arguments")
+        return
+    }
+    #expect(sources.count == 12)
+    #expect(throws: (any Error).self) {
+        _ = try AgentToolArguments.parse(name: "create_reading_note", json: try makeJSON(13), limits: .init())
+    }
+}
+
 @Test func resultSelectionRejectsMalformedIDsUnknownFieldsAndOversizedLists() throws {
     let id = UUID().uuidString
     let row = ["result_id": id]

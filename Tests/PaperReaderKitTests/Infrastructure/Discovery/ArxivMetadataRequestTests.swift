@@ -11,6 +11,7 @@ private actor MetadataTransport: HTTPTransport {
     private var replies: [Reply]
     private let latency: Duration
     private(set) var starts: [ContinuousClock.Instant] = []
+    private(set) var requestedURLs: [URL] = []
     private var active = 0
     private(set) var peak = 0
 
@@ -21,6 +22,7 @@ private actor MetadataTransport: HTTPTransport {
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         starts.append(.now)
+        if let url = request.url { requestedURLs.append(url) }
         active += 1
         peak = max(active, peak)
         defer { active -= 1 }
@@ -233,4 +235,23 @@ private struct AtomSearchFixture {
     search.cancel()
     await #expect(throws: CancellationError.self) { try await search.value }
     #expect(await transport.starts.count == 1)
+}
+
+@Test func arxivSearchesAllMetadataSortedByRelevance() async throws {
+    let feed = """
+        <feed><entry><id>http://arxiv.org/abs/1706.03762v7</id><title>Attention Is All You Need</title>
+        <link href="http://arxiv.org/pdf/1706.03762v7" type="application/pdf"/></entry></feed>
+        """
+    let transport = MetadataTransport([.http(200, body: #"{"data":[]}"#), .http(200, body: feed)])
+    let client = ArxivClient(transport: transport)
+    let results = try await client.search("transformer attention", limit: 10)
+    #expect(results.map(\.title) == ["Attention Is All You Need"])
+    let url = try #require(await transport.requestedURLs.first { $0.host == "export.arxiv.org" })
+    let items = Dictionary(
+        uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+            .map { ($0.name, $0.value ?? "") })
+    #expect(items["search_query"] == #"all:"transformer" AND all:"attention""#)
+    #expect(items["sortBy"] == "relevance")
+    #expect(items["sortOrder"] == "descending")
+    #expect(items["max_results"] == "10")
 }

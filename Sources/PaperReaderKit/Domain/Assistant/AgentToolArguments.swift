@@ -190,8 +190,8 @@ public enum AgentToolArguments: Sendable, Equatable {
         case "create_reading_note":
             try keys(["markdown", "sources", "citations", "dimension"], required: ["markdown", "sources"])
             let markdown = try string("markdown", max: maxBytes)
-            guard let rows = values["sources"] as? [[String: Any]], (1...8).contains(rows.count) else {
-                throw ReaderError.toolValidation(.schemaInvalid, "阅读笔记需要一至八处原文。")
+            guard let rows = values["sources"] as? [[String: Any]], (1...12).contains(rows.count) else {
+                throw ReaderError.toolValidation(.schemaInvalid, "阅读笔记需要一至十二处原文。")
             }
             let sources = try rows.map { row -> Quotation in
                 guard Set(row.keys) == ["result_id", "quote"],

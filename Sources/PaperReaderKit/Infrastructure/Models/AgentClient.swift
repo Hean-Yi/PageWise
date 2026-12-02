@@ -451,15 +451,20 @@ public struct AgentClient: AgentCompleting {
                     "source_page": .init(type: "integer", description: "One-based original page"),
                 ], ["paper_id", "source_page"]),
             make(
-                "search_online", "Find papers by title, author or topic across arXiv, Crossref and DBLP in one call.",
+                "search_online",
+                "Find papers across arXiv (title + abstract relevance), Crossref and DBLP in one call. Returns titles, authors, years, and abstracts when available.",
                 [
-                    "query": .init(type: "string", description: "Title, DOI or research keywords"),
+                    "query": .init(
+                        type: "string",
+                        description:
+                            "Exact title/DOI, OR 2-5 concise English academic terms/method names for topic & foundational paper discovery"
+                    ),
                     "source": .init(
                         type: "string", description: "Default all. Restrict only when the reader names a source.",
                         choices: ["all", "arxiv", "crossref", "dblp"]),
                     "limit": .init(
                         type: "integer",
-                        description: "Start with 3 hits for a known title. For discovery, size to the request."),
+                        description: "Start with 3 hits for a known title. For topic discovery, request 8-15 hits."),
                 ], ["query"]),
             make(
                 "search_web",
@@ -533,7 +538,7 @@ public struct AgentClient: AgentCompleting {
                     "sources": .init(
                         type: "array",
                         description:
-                            "One to eight exact original passages from read_paper or search_library. For multi-paper comparisons, include passages from the primary paper and each compared paper.",
+                            "One to twelve exact original passages from read_paper or search_library. For multi-paper comparisons, include grounded passages from the primary paper and EVERY compared paper (covering methods, experiments, and limitations).",
                         items: .init(
                             type: "object",
                             properties: [

@@ -16,6 +16,7 @@
 - **Agent Harness、自进化闭环与真实 API 端到端实测**
   - 统一强类型工具校验错误 `ReaderError.toolValidation`（删除冗余 `AgentToolValidationError`），升级 `AgentProceduralMemory` 按 `AgentToolErrorKind` 生成精准提示，闭合 `NoteReview` 笔记回滚教训（`noteReviewHint`）与跨入口正向结果衰减；`AgentBatchDispatcher` 升级为写操作因果屏障并发调度；`ChatCompletionStream` 兼容单/多工具省略 `index`、重复 `tool_call.id`、帧内 429 重试与非流式 `<think>` 路由；书库助理支持 `DerivedIndexes/agent_sessions.json` 轻量派生持久化与重启后对话上下文续接。
   - 修复论文助读 `search_library` 误删当前论文 FTS 索引及并发 `CancellationError` 静默吞答、`list_library` 未排除 `pendingImportIDs`、`shouldStopEarly` 早停轮次补齐 `assistant` 收尾并落盘、`prepare_import` 书架校验与 `search_web` 字节上限。
+  - **相关检索、全文核对与多篇对比笔记链路升级**：`ArxivDOISearch`（DataCite）与 `ArxivClient`（arXiv Atom）均由纯标题严格与查询升级为「标题 + 摘要」相关性检索（`sortBy=relevance`）；`recommend_related` 补齐本地论文 `DOI / arXiv ID` 种子；`candidateCard` 向模型透传在线候选 `abstractText`；强化书库 Agent 与论文助读的「内容脉络优先」提示词协议（本地命中须并行 `read_paper` 核对正文，禁止停在“仅元数据，未核实全文”；在线候选基于摘要按奠基工作 → 核心方法 → 演进路线梳理）；`create_reading_note` 支持最多 12 处跨论文原文摘录并在保存后直接于对话区呈现完整对比笔记与回跳卡片。
   - 验证：真实 DeepSeek API 隔离库实跑 `LiveHarnessMemorySleepTests` **全部 9 项通过**（Harness 并发/权限/KV 前缀稳定、记忆生命周期与手改保护、MemorySleep 精准归纳、自进化闭环、免 Key GitHub 检索、多篇对比落笔记与跨论文深链、对话直驱批量导入、知识图谱语义抽取+探索、论文助读 3 路并发工具+重启追问）。
 
 - **阅读性能、交互流畅度与安全边界加固**

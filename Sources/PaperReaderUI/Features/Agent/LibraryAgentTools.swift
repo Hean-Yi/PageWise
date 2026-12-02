@@ -345,7 +345,8 @@ extension LibraryAgent {
             item.excerpt = String(note.anchors.first?.text.prefix(300) ?? "")
             item.sourcePage = note.anchors.first?.readingPageIndex.map { $0 + 1 }
             // The mutation has committed. Its receipt must fit even when the tool's excerpt budget is very small.
-            return AgentToolOutcome(content: #"{"ok":true,"saved":true}"#, cards: [item], truncated: false)
+            return AgentToolOutcome(
+                content: #"{"ok":true,"saved":true}"#, cards: [item], truncated: false, message: linked.markdown)
         case .presentResults(let purpose, let items):
             var seen = Set<AgentSourceTarget>()
             var selected: [AgentPresentedResult] = []
@@ -689,6 +690,9 @@ extension LibraryAgent {
             separator: " · ")
         card.candidateID = id
         card.sourceURL = candidate.landingURL
+        if let abstract = candidate.abstractText?.trimmingCharacters(in: .whitespacesAndNewlines), !abstract.isEmpty {
+            card.excerpt = String(abstract.prefix(600))
+        }
         if candidates[id] != nil,
             let previous = turns.reversed().lazy.compactMap({ $0.cards.last { $0.candidateID == id } }).first
         {
