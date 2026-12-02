@@ -70,11 +70,19 @@ public enum AgentToolName: String, CaseIterable, Sendable {
     /// Silent memory maintenance tools that may complete a turn without requiring a follow-up prose round.
     public var isSilentMemoryMutation: Bool {
         switch self {
-        case .proposeMemory, .reviseMemory, .forgetMemory, .rememberPreference:
+        case .proposeMemory, .reviseMemory, .forgetMemory:
             true
         default:
             false
         }
+    }
+
+    public func maxArgumentBytes(default base: Int) -> Int {
+        self == .createReadingNote ? max(base, 16_384) : base
+    }
+
+    public func maxOutputTokens(default base: Int) -> Int {
+        self == .createReadingNote ? max(base, 8_192) : base
     }
 
     /// Reader-facing Chinese label used consistently across both Library Agent and Paper Assistant UIs.

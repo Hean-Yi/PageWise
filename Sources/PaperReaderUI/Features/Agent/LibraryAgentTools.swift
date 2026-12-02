@@ -183,29 +183,17 @@ extension LibraryAgent {
             }
             let mutation = try reader.buildMemoryRevisionMutation(
                 memoryID: memoryID, statement: statement, expectedRevision: expectedRevision, question: turn.question)
-            guard await reader.save(cancellable: true, memoryMutation: mutation) else {
-                try check(epoch)
-                throw ReaderError.message("来源已变化或保存失败，此次未修改记忆。")
-            }
+            var sources = recalledSources ?? ChatSourceVersions()
+            var recalledIDs = sources.memoryIDs
+            let outcome = await commitMemoryMutation(
+                mutation, cancellable: true, sources: &sources, recalledMemoryIDs: &recalledIDs)
             try check(epoch)
-            let updated =
-                mutation.replacementID.flatMap { id in reader.state.memories.first { $0.id == id && $0.isActive } }
-                ?? reader.state.memories.first { $0.id == memoryID && $0.isActive }
-            if let updated {
-                if recalledSources == nil {
-                    var versions = ChatSourceVersions()
-                    versions.include(updated)
-                    remember(versions)
-                } else {
-                    recalledSources?.replaceMemory(memoryID, with: updated)
-                }
-            } else {
-                recalledSources?.removeMemory(memoryID)
+            guard outcome.ok else { throw ReaderError.message("来源已变化或保存失败，此次未修改记忆。") }
+            if outcome.changedItem != nil || recalledSources != nil {
+                recalledSources = sources
             }
             onSubject("研究记忆已静默修订")
-            return AgentToolOutcome(
-                content: AgentMemoryToolExecutor.reviseReceipt(oldID: memoryID, updated: updated),
-                cards: [], truncated: false, message: nil)
+            return AgentToolOutcome(content: outcome.receipt, cards: [], truncated: false, message: nil)
         case .forgetMemory(let memoryID, let expectedRevision):
             guard let turn = activeTurn, limits.availableToolNames?.contains(call.function.name) != false else {
                 throw ReaderError.message("本轮没有明确要求删除这条记忆。")
@@ -213,16 +201,15 @@ extension LibraryAgent {
             let mutation = try reader.buildMemoryForgetMutation(
                 memoryID: memoryID, expectedRevision: expectedRevision, question: turn.question,
                 recalledIDs: recalledSources?.memoryIDs ?? [])
-            guard await reader.save(cancellable: true, memoryMutation: mutation) else {
-                try check(epoch)
-                throw ReaderError.message("来源已变化或保存失败，此次未删除记忆。")
-            }
+            var sources = recalledSources ?? ChatSourceVersions()
+            var recalledIDs = sources.memoryIDs
+            let outcome = await commitMemoryMutation(
+                mutation, cancellable: true, sources: &sources, recalledMemoryIDs: &recalledIDs)
             try check(epoch)
-            recalledSources?.removeMemory(memoryID)
+            guard outcome.ok else { throw ReaderError.message("来源已变化或保存失败，此次未删除记忆。") }
+            if recalledSources != nil { recalledSources = sources }
             onSubject("研究记忆已静默删除")
-            return AgentToolOutcome(
-                content: AgentMemoryToolExecutor.forgetReceipt(memoryID: memoryID), cards: [], truncated: false,
-                message: nil)
+            return AgentToolOutcome(content: outcome.receipt, cards: [], truncated: false, message: nil)
         case .library(let operation):
             guard call.function.name == "list_library" || organization.contains(call.function.name),
                 limits.availableToolNames?.contains(call.function.name) != false

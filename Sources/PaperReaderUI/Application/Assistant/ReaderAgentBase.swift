@@ -102,6 +102,40 @@ open class ReaderAgentBase {
             recalledMemoryIDs: Set(effectiveMemory?.sources.map(\.id) ?? []))
     }
 
+    /// Unified memory-tool permission gate shared by both `LibraryAgent` and `PaperAssistantAgent`.
+    func resolveMemoryToolAdditions(
+        for question: String, hasActiveResearchMemory: Bool, allowExplicitKeywordPropose: Bool
+    ) -> (additions: Set<String>, canProposeMemory: Bool, canMutateMemory: Bool) {
+        let useMemory = ReaderPreference.permitsRecall(question)
+        let declarations = ReaderPreference.declaredClauses(in: question)
+        let isRecall = ResearchQuestionProposal.isRecallRequest(question)
+        var additions: Set<String> = []
+        if !declarations.isEmpty {
+            additions.insert(AgentToolName.rememberPreference.rawValue)
+        }
+        guard useMemory, !isRecall else { return (additions, false, false) }
+        let explicitKeyword =
+            allowExplicitKeywordPropose
+            && (ResearchQuestionProposal.isWriteRequest(question)
+                || ReaderPreference.hasResearchIntentClause(in: question)
+                || question.range(of: #"(?i)记忆|记住|记录|更正|修订|memory"#, options: .regularExpression) != nil)
+        let canProposeMemory =
+            ReaderPreference.permitsExtraction(question)
+            && (explicitKeyword
+                || (!ResearchQuestionProposal.isOperational(question) && declarations.isEmpty))
+        if canProposeMemory {
+            additions.insert(AgentToolName.proposeMemory.rawValue)
+        }
+        let canForget = hasActiveResearchMemory || ReaderModel.hasExplicitForgetIntent(question)
+        let canRevise = hasActiveResearchMemory || ReaderModel.hasExplicitRevisionIntent(question)
+        if canForget { additions.insert(AgentToolName.forgetMemory.rawValue) }
+        if canRevise && (canProposeMemory || hasActiveResearchMemory || ReaderModel.hasExplicitRevisionIntent(question))
+        {
+            additions.insert(AgentToolName.reviseMemory.rawValue)
+        }
+        return (additions, canProposeMemory, canForget || canRevise)
+    }
+
     // MARK: - Shared Memory Mutation Execution & Version Sync
 
     func commitMemoryMutation(

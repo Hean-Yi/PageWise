@@ -77,11 +77,14 @@ public enum AgentToolArguments: Sendable, Equatable {
             }
             return id
         }
-        switch name {
-        case "remember_preference":
+        guard let tool = AgentToolName(rawValue: name) else {
+            throw ReaderError.toolValidation(.schemaInvalid, "不支持此工具；没有执行任何操作。")
+        }
+        switch tool {
+        case .rememberPreference:
             try keys(["quote"], required: ["quote"])
             return .rememberPreference(quote: try string("quote", max: 960))
-        case "research_overview":
+        case .researchOverview:
             try keys(["query", "shelf_id", "paper_id"], required: [])
             guard !(values["shelf_id"] != nil && values["paper_id"] != nil) else {
                 throw ReaderError.toolValidation(.schemaInvalid, "研究概览一次只能限定一个书架或一篇论文。")
@@ -96,29 +99,29 @@ public enum AgentToolArguments: Sendable, Equatable {
             }
             return .researchOverview(
                 query: values["query"] == nil ? nil : try string("query", max: 500), scope: scope)
-        case "propose_research_question":
+        case .proposeResearchQuestion:
             try keys(["question", "note_result_id", "quote"], required: ["question", "quote"])
             return .proposeResearchQuestion(
                 question: try string("question", max: 800),
                 noteResult: values["note_result_id"] == nil ? nil : try uuid("note_result_id"),
                 quote: try string("quote", max: 960))
-        case "propose_memory":
+        case .proposeMemory:
             try keys(["statement", "note_result_id", "quote"], required: ["statement", "quote"])
             return .proposeMemory(
                 statement: try string("statement", max: 800),
                 noteResult: values["note_result_id"] == nil ? nil : try uuid("note_result_id"),
                 quote: try string("quote", max: 960))
-        case "revise_memory":
+        case .reviseMemory:
             try keys(["memory_id", "statement", "expected_revision"], required: ["memory_id", "statement"])
             return .reviseMemory(
                 memoryID: try uuid("memory_id"), statement: try string("statement", max: 800),
                 expectedRevision: values["expected_revision"] == nil ? nil : try string("expected_revision", max: 64))
-        case "forget_memory":
+        case .forgetMemory:
             try keys(["memory_id", "expected_revision"], required: ["memory_id"])
             return .forgetMemory(
                 memoryID: try uuid("memory_id"),
                 expectedRevision: values["expected_revision"] == nil ? nil : try string("expected_revision", max: 64))
-        case "list_library":
+        case .listLibrary:
             try keys(["scope", "shelf_id", "offset"], required: ["scope"])
             guard let scope = AgentLibraryScope(rawValue: try string("scope", max: 16)),
                 (scope == .shelf) == (values["shelf_id"] != nil)
@@ -131,17 +134,17 @@ public enum AgentToolArguments: Sendable, Equatable {
                 offset = n.intValue
             }
             return .library(.list(scope, shelf: scope == .shelf ? try uuid("shelf_id") : nil, offset: offset))
-        case "prepare_local_import":
+        case .prepareLocalImport:
             try keys(["destination"], required: ["destination"])
             let target = try string("destination", max: 36)
             return .library(.prepareLocalImport(target == "unfiled" ? nil : try uuid("destination")))
-        case "create_shelf":
+        case .createShelf:
             try keys(["name"], required: ["name"])
             return .library(.createShelf(try string("name", max: 240)))
-        case "rename_shelf":
+        case .renameShelf:
             try keys(["shelf_id", "name"], required: ["shelf_id", "name"])
             return .library(.renameShelf(try uuid("shelf_id"), try string("name", max: 240)))
-        case "move_papers":
+        case .movePapers:
             try keys(["paper_ids", "destination"], required: ["paper_ids", "destination"])
             guard let raw = values["paper_ids"] as? [String], (1...50).contains(raw.count) else {
                 throw ReaderError.toolValidation(.schemaInvalid, "每次可移动一至五十篇已登记的论文。")
@@ -152,7 +155,7 @@ public enum AgentToolArguments: Sendable, Equatable {
             }
             let target = try string("destination", max: 36)
             return .library(.movePapers(ids, to: target == "unfiled" ? nil : try uuid("destination")))
-        case "tag_papers":
+        case .tagPapers:
             try keys(["paper_ids", "add_tags", "remove_tags"], required: ["paper_ids"])
             guard let raw = values["paper_ids"] as? [String], (1...50).contains(raw.count) else {
                 throw ReaderError.toolValidation(.schemaInvalid, "每次可为一至五十篇已登记的论文管理标签。")
@@ -178,16 +181,16 @@ public enum AgentToolArguments: Sendable, Equatable {
                 throw ReaderError.toolValidation(.schemaInvalid, "请提供要添加或移除的标签。")
             }
             return .library(.tagPapers(ids, add: addTags, remove: removeTags))
-        case "prepare_delete_shelf":
+        case .prepareDeleteShelf:
             try keys(["shelf_id"], required: ["shelf_id"])
             return .library(.prepareDeleteShelf(try uuid("shelf_id")))
-        case "prepare_delete_paper":
+        case .prepareDeletePaper:
             try keys(["paper_id"], required: ["paper_id"])
             return .library(.prepareDeletePaper(try uuid("paper_id")))
-        case "close_read_paper":
+        case .closeReadPaper:
             try keys(["paper_id"], required: ["paper_id"])
             return .closeReadPaper(try string("paper_id", max: 128))
-        case "create_reading_note":
+        case .createReadingNote:
             try keys(["markdown", "sources", "citations", "dimension"], required: ["markdown", "sources"])
             let markdown = try string("markdown", max: maxBytes)
             guard let rows = values["sources"] as? [[String: Any]], (1...12).contains(rows.count) else {
@@ -222,7 +225,7 @@ public enum AgentToolArguments: Sendable, Equatable {
                 dimension = parsed
             }
             return .createReadingNote(markdown: markdown, sources: sources, citations: citations, dimension: dimension)
-        case "present_results":
+        case .presentResults:
             try keys(["purpose", "items"], required: ["purpose", "items"])
             guard let purpose = AgentPresentedResult.Purpose(rawValue: try string("purpose", max: 32)),
                 [.recommendation, .citation, .match].contains(purpose),
@@ -243,13 +246,13 @@ public enum AgentToolArguments: Sendable, Equatable {
                 return Selection(id: id, reason: nil)
             }
             return .presentResults(purpose, items)
-        case "search_reading_notes":
+        case .searchReadingNotes:
             try keys(["query"], required: ["query"])
             return .searchReadingNotes(try string("query", max: 512))
-        case "search_library":
+        case .searchLibrary:
             try keys(["query"], required: ["query"])
             return .searchLibrary(try string("query", max: 512))
-        case "explore_paper_graph":
+        case .explorePaperGraph:
             try keys(["paper_id", "query", "depth", "relations"], required: [])
             let paperID = values["paper_id"] == nil ? nil : try uuid("paper_id")
             let query = values["query"] == nil ? nil : try string("query", max: 240)
@@ -283,27 +286,27 @@ public enum AgentToolArguments: Sendable, Equatable {
                 relations = parsed
             }
             return .explorePaperGraph(paperID: paperID, query: query, depth: depth, relations: relations)
-        case "search_online":
+        case .searchOnline:
             try keys(["query", "limit", "source"], required: ["query"])
             let raw = values["source"] == nil ? "all" : try string("source", max: 24)
             guard let scope = PaperSearchScope(rawValue: raw) else {
                 throw ReaderError.toolValidation(.schemaInvalid, "检索来源无效。")
             }
             return .searchOnline(try string("query", max: 512), limit: try searchLimit(), scope: scope)
-        case "search_web":
+        case .searchWeb:
             try keys(["query", "source", "limit"], required: ["query"])
             let raw = values["source"] == nil ? "all" : try string("source", max: 24)
             guard let scope = AcademicWebSearchScope(rawValue: raw) else {
                 throw ReaderError.toolValidation(.schemaInvalid, "外部学术来源仅支持 all、github 或 openreview。")
             }
             return .searchWeb(try string("query", max: 512), scope: scope, limit: try searchLimit())
-        case "recommend_related":
+        case .recommendRelated:
             try keys(["limit"], required: [])
             return .recommendRelated(limit: try searchLimit())
-        case "read_paper":
+        case .readPaper:
             try keys(["paper_id", "source_page"], required: ["paper_id", "source_page"])
             return .readPaper(id: try string("paper_id", max: 128), sourcePage: try page())
-        case "prepare_import":
+        case .prepareImport:
             try keys(["candidate_id", "candidate_ids", "auto_start", "shelf_id"], required: [])
             var ids: [String] = []
             if values["candidate_id"] != nil {
@@ -333,11 +336,11 @@ public enum AgentToolArguments: Sendable, Equatable {
             }
             let shelfID: UUID? = values["shelf_id"] == nil ? nil : try uuid("shelf_id")
             return .prepareImport(candidateIDs: ids, autoStart: autoStart, shelfID: shelfID)
-        case "open_paper":
+        case .openPaper:
             try keys(["paper_id", "source_page"], required: ["paper_id"])
             return .openPaper(
                 id: try string("paper_id", max: 128), sourcePage: values["source_page"] == nil ? nil : try page())
-        case "ask_user":
+        case .askUser:
             try keys(["question", "options"], required: ["question", "options"])
             let question = try string("question", max: 512)
             guard let values = values["options"] as? [String], (2...4).contains(values.count) else {
@@ -348,7 +351,6 @@ public enum AgentToolArguments: Sendable, Equatable {
                 Set(options.map { $0.lowercased() }).count == options.count
             else { throw ReaderError.toolValidation(.schemaInvalid, "选项应简短、互不重复。") }
             return .askUser(.init(question: question, options: options))
-        default: throw ReaderError.toolValidation(.schemaInvalid, "不支持此工具；没有执行任何操作。")
         }
     }
 }

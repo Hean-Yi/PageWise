@@ -138,7 +138,7 @@ public struct AgentLimits: Sendable {
     public var maxArgumentBytes = 4_096
 
     public func maxArgumentBytes(for toolName: String) -> Int {
-        toolName == "create_reading_note" ? max(maxArgumentBytes, 16_384) : maxArgumentBytes
+        AgentToolName(rawValue: toolName)?.maxArgumentBytes(default: maxArgumentBytes) ?? maxArgumentBytes
     }
     public var maxResponseBytes = 1_000_000
     public var maxContextBytes = 80_000

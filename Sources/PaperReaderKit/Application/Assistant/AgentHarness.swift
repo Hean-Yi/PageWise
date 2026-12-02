@@ -42,28 +42,32 @@ public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
         return calls.contains { singleCallOnlyTools.contains($0.function.name) }
     }
 
-    public var toolNames: Set<String> {
+    public var tools: Set<AgentToolName> {
         switch self {
         case .reading:
-            ["read_paper"]
+            [.readPaper]
         case .librarySearch:
-            ["search_library", "search_reading_notes", "list_library", "research_overview", "explore_paper_graph"]
+            [.searchLibrary, .searchReadingNotes, .listLibrary, .researchOverview, .explorePaperGraph]
         case .onlineDiscovery:
-            ["search_online", "recommend_related", "prepare_import"]
+            [.searchOnline, .recommendRelated, .prepareImport]
         case .webExtension:
-            ["search_web"]
+            [.searchWeb]
         case .presentation:
-            ["present_results", "open_paper", "ask_user"]
+            [.presentResults, .openPaper, .askUser]
         case .memoryMaintenance:
-            ["remember_preference", "propose_memory", "revise_memory", "forget_memory", "propose_research_question"]
+            [.rememberPreference, .proposeMemory, .reviseMemory, .forgetMemory, .proposeResearchQuestion]
         case .closeReading:
-            ["close_read_paper", "create_reading_note"]
+            [.closeReadPaper, .createReadingNote]
         case .libraryOrganization:
             [
-                "create_shelf", "rename_shelf", "move_papers", "tag_papers", "prepare_delete_shelf",
-                "prepare_delete_paper", "prepare_local_import",
+                .createShelf, .renameShelf, .movePapers, .tagPapers, .prepareDeleteShelf,
+                .prepareDeletePaper, .prepareLocalImport,
             ]
         }
+    }
+
+    public var toolNames: Set<String> {
+        Set(tools.map(\.rawValue))
     }
 }
 

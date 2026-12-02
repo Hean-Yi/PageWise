@@ -85,7 +85,7 @@ extension LibraryAgent {
             [.unprepared, .ready, .failed, .cancelled].contains(card.importState),
             !card.hasDownload || card.importState == .failed
         else { return }
-        updateCandidateCards(id, state: .failed, error: Self.safeError(error, fallback: "无法读取所选文件，请重新选择 PDF。"))
+        updateCandidateCards(id, state: .failed, error: Self.safeUserError(error, fallback: "无法读取所选文件，请重新选择 PDF。"))
     }
 
     func currentImportCard(_ original: AgentCard, candidate: PaperCandidate? = nil) -> AgentCard {
@@ -165,7 +165,7 @@ extension LibraryAgent {
             } catch is CancellationError {} catch {
                 guard self.epoch == currentEpoch, self.importTokens[id] == token, !Task.isCancelled else { return }
                 self.updateCandidateCards(
-                    id, state: .failed, error: Self.safeError(error, fallback: "论文导入未完成，请重试。"))
+                    id, state: .failed, error: Self.safeUserError(error, fallback: "论文导入未完成，请重试。"))
             }
         }
     }

@@ -142,7 +142,7 @@ public final class LibraryAgent: ReaderAgentBase {
         guard let paper = reader.paper else { return }
         paperRegistry.insert(paper.id)
         send(
-            "请为当前正在阅读的论文《\(paper.displayTitle)》（paper_id=\(paper.id.uuidString)，共 \(paper.pageCount) 页）查找相关研究：第 1 轮并行参考本篇第 1 页、Related Work/尾页 References（按页码直接 read_paper）并结合本地图谱与在线推荐，再按需发起至多 1 轮并行在线检索扩展近期成果；本地已入库相关论文粗读第 1 页把握定位，在线候选读完摘要并剔除噪声，按内容脉络（奠基与 Ref 溯源 → 核心方法分支 → 近期演进）梳理，并提醒下载到本地后可进行全篇深读。",
+            "请为当前正在阅读的论文《\(paper.displayTitle)》（paper_id=\(paper.id.uuidString)，共 \(paper.pageCount) 页）查找相关研究并按内容脉络梳理推荐。",
             referencing: nil, respondsToClarification: false)
     }
 
@@ -152,7 +152,7 @@ public final class LibraryAgent: ReaderAgentBase {
         guard valid.count >= 2 else { return }
         pinnedPaperIDs = Array(valid.prefix(6))
         send(
-            "请深入核对这几篇本地论文的正文全篇主要内容（不限定页数；跳过 Related Work 相关工作节，并行细读每篇的问题定义、核心方法、实验设置与核心结果、最后总结与局限，必要时再读附录，不必联网补查），按内容脉络生成一份高质量的结构化 Markdown 对比综述笔记（涵盖核心结论与演进脉络、结构化对比矩阵表、分维度机制/实验/局限深度拆解、跨论文分歧与可延续研究问题），并保存为阅读笔记。",
+            "请深入核对这几篇本地论文的正文全篇主要内容（不必联网补查），按内容脉络生成一份高质量的结构化 Markdown 对比综述笔记，并保存为阅读笔记。",
             referencing: nil, respondsToClarification: false)
     }
 
@@ -294,7 +294,7 @@ public final class LibraryAgent: ReaderAgentBase {
                 } catch {
                     guard self.epoch == currentEpoch, !Task.isCancelled else { return }
                     self.updateTurn(turn.id) {
-                        $0.error = Self.safeError(error, fallback: "书库 Agent 未能完成请求，请重试。")
+                        $0.error = Self.safeUserError(error, fallback: "书库 Agent 未能完成请求，请重试。")
                     }
                 }
             }
@@ -490,10 +490,6 @@ public final class LibraryAgent: ReaderAgentBase {
     private static func isTransientOrConfigError(_ message: String) -> Bool {
         let nonAgent = ["网络", "超时", "限流", "取消", "密钥", "拒绝访问", "HTTP ", "未连接", "未配置"]
         return nonAgent.contains { message.contains($0) }
-    }
-
-    static func safeError(_ error: any Error, fallback: String) -> String {
-        safeUserError(error, fallback: fallback)
     }
 
     private func run(
@@ -906,7 +902,7 @@ public final class LibraryAgent: ReaderAgentBase {
                     throw CancellationError()
                 } catch {
                     try check(epoch)
-                    let message = Self.safeError(error, fallback: "工具执行失败，请稍后重试。")
+                    let message = Self.safeUserError(error, fallback: "工具执行失败，请稍后重试。")
                     updateTurn(turnID) { turn in
                         if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
                             turn.activities[row].status = .failed
@@ -936,10 +932,7 @@ public final class LibraryAgent: ReaderAgentBase {
         // immediately; if earlier non-memory tools also ran in this turn (composite request such as
         // listing papers + remembering a research direction) or if a write failed, continue so the
         // model can answer the reader's primary question or recover from the error.
-        let silentMemoryTools: Set<String> = [
-            AgentToolName.proposeMemory.rawValue, AgentToolName.reviseMemory.rawValue,
-            AgentToolName.forgetMemory.rawValue,
-        ]
+        let silentMemoryTools = AgentToolName.silentMemoryNames
         let allSucceeded = results.allSatisfy {
             if case .success = $0 { return true }
             return false
@@ -984,46 +977,31 @@ public final class LibraryAgent: ReaderAgentBase {
         // Keep read/navigation/presentation/import-card tools stable from round 1 via the shared
         // AgentProfile so tool schemas never mutate mid-turn and invalidate the provider KV cache.
         var additions = organization
-        var exclusions: Set<String> = canRecommend ? [] : ["recommend_related"]
-        if let turn = activeTurn, !ReaderPreference.declaredClauses(in: turn.question).isEmpty {
-            additions.insert("remember_preference")
-        }
-        if let turn = activeTurn, permitsResearchProposal(in: turn) {
-            additions.insert("propose_research_question")
-        }
+        var exclusions: Set<String> = canRecommend ? [] : [AgentToolName.recommendRelated.rawValue]
         let hasActiveResearchMemory = reader.state.memories.contains { $0.isActive && !$0.isResponsePreference }
-        if let turn = activeTurn, ReaderPreference.permitsRecall(turn.question),
-            !ResearchQuestionProposal.isRecallRequest(turn.question),
-            hasActiveResearchMemory || ReaderModel.hasExplicitForgetIntent(turn.question)
-        {
-            additions.insert("forget_memory")
-        }
-        if let turn = activeTurn, ReaderPreference.permitsExtraction(turn.question),
-            !ResearchQuestionProposal.isRecallRequest(turn.question),
-            ResearchQuestionProposal.isWriteRequest(turn.question)
-                || ReaderPreference.hasResearchIntentClause(in: turn.question)
-                || turn.question.range(
-                    of: #"(?i)记忆|记住|记录|更正|修订|memory"#, options: .regularExpression) != nil
-                || (!ResearchQuestionProposal.isOperational(turn.question)
-                    && ReaderPreference.declaredClauses(in: turn.question).isEmpty)
-        {
-            additions.insert("propose_memory")
-            if hasActiveResearchMemory || ReaderModel.hasExplicitRevisionIntent(turn.question) {
-                additions.insert("revise_memory")
+        if let turn = activeTurn {
+            let memoryGate = resolveMemoryToolAdditions(
+                for: turn.question, hasActiveResearchMemory: hasActiveResearchMemory,
+                allowExplicitKeywordPropose: true)
+            additions.formUnion(memoryGate.additions)
+            if permitsResearchProposal(in: turn) {
+                additions.insert(AgentToolName.proposeResearchQuestion.rawValue)
             }
-        }
-        if let turn = activeTurn, AcademicWebSearch.isRequested(in: turn.question) {
-            additions.insert("search_web")
+            if AcademicWebSearch.isRequested(in: turn.question) {
+                additions.insert(AgentToolName.searchWeb.rawValue)
+            }
+            if !ReaderPreference.permitsRecall(turn.question) {
+                exclusions.formUnion([
+                    AgentToolName.researchOverview.rawValue, AgentToolName.searchReadingNotes.rawValue,
+                    AgentToolName.proposeResearchQuestion.rawValue, AgentToolName.proposeMemory.rawValue,
+                    AgentToolName.reviseMemory.rawValue, AgentToolName.forgetMemory.rawValue,
+                ])
+            }
         }
         if let noteRequest {
             additions.insert(
-                CloseReadingIntent.isRequested(noteRequest.instruction) ? "close_read_paper" : "create_reading_note")
-        }
-        if let turn = activeTurn, !ReaderPreference.permitsRecall(turn.question) {
-            exclusions.formUnion([
-                "research_overview", "search_reading_notes", "propose_research_question", "propose_memory",
-                "revise_memory", "forget_memory",
-            ])
+                CloseReadingIntent.isRequested(noteRequest.instruction)
+                    ? AgentToolName.closeReadPaper.rawValue : AgentToolName.createReadingNote.rawValue)
         }
         return AgentProfile.library(limits: limits).resolveTools(
             additions: additions, exclusions: exclusions, hardCap: limits.availableToolNames)

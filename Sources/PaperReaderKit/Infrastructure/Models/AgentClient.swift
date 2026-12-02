@@ -45,7 +45,10 @@ public struct AgentClient: AgentCompleting {
         guard try JSONEncoder().encode(messages).count + toolBytes <= limits.maxContextBytes else {
             throw ReaderError.message("本次上下文已达到上限，请新建对话或缩小查找范围。")
         }
-        let maxOutputTokens = limits.availableToolNames?.contains("create_reading_note") == true ? 8_192 : 4_096
+        let maxOutputTokens =
+            (limits.availableToolNames ?? []).compactMap(AgentToolName.init(rawValue:)).reduce(4_096) {
+                max($0, $1.maxOutputTokens(default: 4_096))
+            }
         let request = try ChatCompletionRequest.make(
             settings: settings, key: key, messages: messages, stream: onPartial != nil,
             maxOutputTokens: maxOutputTokens,

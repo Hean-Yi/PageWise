@@ -61,20 +61,23 @@ extension ReaderModel {
 
 /// Specialized `ReaderAgentBase` subclass for in-reader paper Q&A, citation grounding, and cross-paper lookup.
 @MainActor
-public final class PaperAssistantAgent: ReaderAgentBase {}
+public final class PaperAssistantAgent: ReaderAgentBase {
+    public func ask(_ question: String) async {
+        guard !Task.isCancelled, let paper = reader.paper, !reader.busyAI,
+            !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+        await withForegroundWork {
+            await reader.performPaperAssistantAsk(question, paper: paper, agent: self)
+        }
+    }
+}
 
 extension ReaderModel {
     public func ask(_ question: String) async {
-        guard !Task.isCancelled, let paper, !busyAI,
-            !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return }
-        let agent = PaperAssistantAgent(reader: self)
-        await agent.withForegroundWork {
-            await performPaperAssistantAsk(question, paper: paper, agent: agent)
-        }
+        await PaperAssistantAgent(reader: self).ask(question)
     }
 
-    private func performPaperAssistantAsk(_ question: String, paper: Paper, agent: PaperAssistantAgent) async {
+    fileprivate func performPaperAssistantAsk(_ question: String, paper: Paper, agent: PaperAssistantAgent) async {
         if CloseReadingIntent.isRequested(question) {
             await showCloseReading(paper.id, focus: question)
             return
@@ -248,23 +251,22 @@ extension ReaderModel {
             try validateAssistantBackground(personalSources, paperID: paper.id)
             let declarations = ReaderPreference.declaredClauses(in: question)
             let personalContext = prepared.personalContext
-            let canProposeMemory =
-                useMemory && declarations.isEmpty && ReaderPreference.permitsExtraction(question)
-                && !ResearchQuestionProposal.isRecallRequest(question)
-                && !ResearchQuestionProposal.isOperational(question)
-            let canMutateMemory =
-                useMemory && !ResearchQuestionProposal.isRecallRequest(question)
-                && (state.memories.contains(where: { $0.isActive && !$0.isResponsePreference })
-                    || Self.hasExplicitRevisionIntent(question) || Self.hasExplicitForgetIntent(question))
+            let hasActiveResearchMemory = state.memories.contains { $0.isActive && !$0.isResponsePreference }
+            let memoryGate = agent.resolveMemoryToolAdditions(
+                for: question, hasActiveResearchMemory: hasActiveResearchMemory,
+                allowExplicitKeywordPropose: false)
+            let canProposeMemory = memoryGate.canProposeMemory
+            let canMutateMemory = memoryGate.canMutateMemory
             let hasOtherPapers = state.papers.contains {
                 $0.id != paper.id && !pendingImportIDs.contains($0.id)
             }
-            var paperToolAdditions: Set<String> = []
-            if useMemory { paperToolAdditions.insert("search_reading_notes") }
-            if useMemory && hasOtherPapers { paperToolAdditions.formUnion(["search_library", "explore_paper_graph"]) }
-            if !declarations.isEmpty { paperToolAdditions.insert("remember_preference") }
-            if canProposeMemory { paperToolAdditions.insert("propose_memory") }
-            if canMutateMemory { paperToolAdditions.formUnion(["revise_memory", "forget_memory"]) }
+            var paperToolAdditions = memoryGate.additions
+            if useMemory { paperToolAdditions.insert(AgentToolName.searchReadingNotes.rawValue) }
+            if useMemory && hasOtherPapers {
+                paperToolAdditions.formUnion([
+                    AgentToolName.searchLibrary.rawValue, AgentToolName.explorePaperGraph.rawValue,
+                ])
+            }
             let paperProfile = AgentProfile.paper()
             let allowedTools = paperProfile.resolveTools(additions: paperToolAdditions)
             let paperLimits = paperProfile.limits
