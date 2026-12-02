@@ -172,7 +172,10 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
 
     static func eligible(_ state: LibraryState) -> [MemoryItem] {
         let origins = ResearchMemoryOrigins(state: state, excluding: [])
-        return state.memories.filter { $0.isActive && !$0.isResponsePreference && origins.resolve($0) != nil }.sorted {
+        return state.memories.filter {
+            !$0.deleted && ($0.isActive || $0.supersededBy != nil) && !$0.isResponsePreference
+                && origins.resolve($0) != nil
+        }.sorted {
             let left = scopeKey(for: $0, origins: origins, state: state).key
             let right = scopeKey(for: $1, origins: origins, state: state).key
             if left != right { return left < right }
@@ -200,7 +203,7 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
 
     func batch(_ items: [MemoryItem], state: LibraryState, semantic: SemanticPassageIndex? = nil) async -> [Candidate] {
         guard hasPendingReview else { return [] }
-        let remaining = items.filter { !reviewed.contains($0.id) }
+        let remaining = items.filter { $0.isActive && !reviewed.contains($0.id) }
         guard !remaining.isEmpty else { return [] }
         let origins = ResearchMemoryOrigins(state: state, for: items)
         let pendingScopes = Array(Set(remaining.map { Self.scopeKey(for: $0, origins: origins, state: state).key }))
@@ -209,7 +212,8 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
         let changed = Array(
             remaining.filter { Self.scopeKey(for: $0, origins: origins, state: state).key == targetScope }.prefix(20))
         let earlier = items.filter {
-            reviewed.contains($0.id) && Self.scopeKey(for: $0, origins: origins, state: state).key == targetScope
+            $0.isActive && reviewed.contains($0.id)
+                && Self.scopeKey(for: $0, origins: origins, state: state).key == targetScope
         }
         var semanticScores: [UUID: Double] = [:]
         if let semantic, !changed.isEmpty, !earlier.isEmpty {

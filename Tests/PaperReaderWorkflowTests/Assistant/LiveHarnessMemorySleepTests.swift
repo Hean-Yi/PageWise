@@ -866,3 +866,106 @@ private func writeMultiPageLivePDF(pages: [String], to url: URL) throws {
     #expect(compareTurn.answer.count > 120)
     #expect(compareTurn.answer.contains("FlashAttention-2") && compareTurn.answer.contains("PagedAttention"))
 }
+
+/// Live Test 11: Verifies MemorySleep `superseded` consolidation survives `applySleepSupersedence`
+/// + subsequent `reconcile` without signature self-destruction, and `undoLastConsolidation` restores it.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func liveMemorySleepSupersedenceReconcileStabilityAndUndo() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+
+    var older = MemoryItem(
+        agentStatement: "评测推理引擎吞吐时先用 FP16 精度做默认基线",
+        sourceID: UUID(), source: .reader(quote: "评测推理引擎吞吐时先用 FP16 精度做默认基线"))
+    older.createdAt = Date(timeIntervalSinceReferenceDate: 1_000_010)
+    var newer = MemoryItem(
+        agentStatement: "不再使用 FP16，改为统一使用 BF16 + 4-bit KV Cache 量化作为默认评测基线",
+        sourceID: UUID(), source: .reader(quote: "不再使用 FP16，改为统一使用 BF16 + 4-bit KV Cache 量化作为默认评测基线"))
+    newer.createdAt = Date(timeIntervalSinceReferenceDate: 1_000_060)
+    reader.state.memories = [older, newer]
+    _ = await reader.save()
+
+    let sleepStore = MemorySleepStore(store: reader.store)
+    let edition = try await sleepStore.run { input in
+        try await reader.reviewSleepBatch(input)
+    }
+    await reader.applySleepSupersedence(edition)
+    let supersedence = edition.connections.first { $0.kind == .superseded }
+    // Verify signature stability: reconciling after `applySleepSupersedence` must NOT wipe the connection.
+    let beforeReconcileCount = edition.connections.count
+    var reconciled = try await sleepStore.load()
+    _ = try reconciled.reconcile(reader.state.memories)
+    let afterReconcileCount = reconciled.connections.count
+    print(
+        "LIVE_SLEEP_SUPERSEDE",
+        "beforeReconcile=\(beforeReconcileCount)",
+        "afterReconcile=\(afterReconcileCount)",
+        "kinds=\(edition.connections.map(\.kind.rawValue))")
+    #expect(beforeReconcileCount >= 1)
+    #expect(afterReconcileCount == beforeReconcileCount)
+    if supersedence != nil {
+        let undone = try await sleepStore.undoLastConsolidation()
+        if let undone, !undone.revertedSuperseded.isEmpty {
+            await reader.revertSleepSupersedence(undone.revertedSuperseded)
+        }
+        let restored = reader.state.memories.first { $0.id == older.id }
+        #expect(restored?.supersededBy == nil && restored?.invalidAt == nil)
+    }
+}
+
+/// Live Test 12: Verifies `PaperAssistantAgent` (`ReaderAgentBase` subclass) with `@` pinned cross-paper
+/// comparison and explicit in-reader `revise_memory` maintenance via real DeepSeek API.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func livePaperAssistantPinnedCompareAndMemoryRevision() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try AttentionFixture.write(to: root.appendingPathComponent("fa2_pa.pdf"))
+    try AttentionFixture.write(to: root.appendingPathComponent("paged_pa.pdf"))
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+
+    let paperA = Paper(
+        title: "FlashAttention-2 Kernel Optimization", digest: "live-pa-pin-a", originalPath: "fa2_pa.pdf",
+        pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: "FlashAttention-2 reaches 230 TFLOPs/s via warp work partitioning.")],
+        warnings: [], canReflow: true)
+    let paperB = Paper(
+        title: "PagedAttention Serving", digest: "live-pa-pin-b", originalPath: "paged_pa.pdf",
+        pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: "PagedAttention keeps KV cache waste below 4% via block tables.")],
+        warnings: [], canReflow: true)
+    let existingMemory = MemoryItem(
+        text: "AI 整理（待核实）：重点关注 FlashAttention-2 的训练算力利用率。",
+        sourceID: UUID())
+    reader.state.papers = [paperA, paperB]
+    reader.state.memories = [existingMemory]
+    reader.select(paperA.id)
+    _ = await reader.save()
+
+    reader.togglePaperAssistantPinnedPaper(paperB.id)
+    await reader.ask(
+        "请用 read_paper 核对我通过 @ 选定的 PagedAttention 原文，对比它和当前论文的核心优化指标，并把我的那条研究记忆更正为「同时关注训练算力利用率与推理期 KV 显存浪费」。"
+    )
+    let turn = try #require(reader.currentChats.last)
+    let revised = reader.state.memories.first { $0.isActive && $0.text.contains("KV") }
+    print(
+        "LIVE_PA_PIN_REVISE",
+        "answerLen=\(turn.answer.count)",
+        "traces=\(turn.toolTrace ?? [])",
+        "revisedMemory=\(revised?.text ?? "nil")",
+        "failure=\(reader.lastAssistantFailure?.message ?? "none")")
+    #expect(reader.lastAssistantFailure == nil)
+    #expect(!turn.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    #expect(turn.answer.contains("4%") || turn.answer.contains("PagedAttention"))
+    #expect(revised != nil)
+}
