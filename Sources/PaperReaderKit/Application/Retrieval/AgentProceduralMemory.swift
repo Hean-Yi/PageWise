@@ -199,7 +199,11 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
     ) -> Bool {
         let normalizedScope = scopeKey.isEmpty ? "global" : scopeKey
         let lookupKey = "\(kind.rawValue)|\(normalizedScope)|\(target)"
-        guard let index = lessons.firstIndex(where: { $0.key == lookupKey }) else { return false }
+        let fallbackGlobalKey = "\(kind.rawValue)|global|\(target)"
+        guard
+            let index = lessons.firstIndex(where: { $0.key == lookupKey })
+                ?? (normalizedScope != "global" ? lessons.firstIndex(where: { $0.key == fallbackGlobalKey }) : nil)
+        else { return false }
         let prior = lessons[index].decayedWeight(at: now)
         lessons[index].weight = prior * 0.65
         lessons[index].positiveCount += 1

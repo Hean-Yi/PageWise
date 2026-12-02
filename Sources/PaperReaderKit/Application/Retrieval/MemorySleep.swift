@@ -69,11 +69,14 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
     public init() {}
 
     static func signature(_ item: MemoryItem) throws -> Data {
-        // Recall telemetry (`lastRecalledAt`, `recallCount`) is salience metadata, not a content
-        // revision. Exclude it so reading a memory never invalidates consolidated connections.
+        // Recall telemetry (`lastRecalledAt`, `recallCount`) and Sleep-applied supersedence fields
+        // (`invalidAt`, `supersededBy`) are lifecycle metadata, not reader content revisions.
+        // Exclude them so reading or applying Sleep supersedence never invalidates consolidated connections.
         var normalized = item
         normalized.lastRecalledAt = nil
         normalized.recallCount = nil
+        normalized.invalidAt = nil
+        normalized.supersededBy = nil
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         return Data(SHA256.hash(data: try encoder.encode(normalized)))

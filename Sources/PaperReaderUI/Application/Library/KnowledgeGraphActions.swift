@@ -178,7 +178,6 @@ extension ReaderModel {
                     edges: consolidated.edges.filter { $0.layer == .semantic },
                     validNoteHashes: validHashes)
             }
-            recordProceduralPositiveOutcome(.semanticGraphDismissed, shelfID: shelfID, target: "semantic_graph")
         }
         return addedEdgeCount
     }

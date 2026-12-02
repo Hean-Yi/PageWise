@@ -213,15 +213,22 @@ public final class LibraryAgent: ReaderAgentBase {
         turn.referencedCardID = cardID
         turn.referencedCardTitle = reference?.displayTitle
         if let clarificationID { updateTurn(clarificationID) { $0.clarification?.reply = question } }
-        if let lastTurn = turns.last, let previousError = lastTurn.error,
-            lastTurn.question.trimmingCharacters(in: .whitespacesAndNewlines) == question,
-            !Self.isTransientOrConfigError(previousError)
-        {
-            let scopeShelfID =
-                (reference?.paperID ?? reader.selectedPaperID).flatMap { reader.state.shelfID(for: $0) }
-                ?? reader.activeShelfID
-            reader.recordProceduralSignal(
-                .assistantRetried, shelfID: scopeShelfID, target: "answer_focus", turnID: turn.id)
+        let scopeShelfID =
+            (reference?.paperID ?? reader.selectedPaperID).flatMap { reader.state.shelfID(for: $0) }
+            ?? reader.activeShelfID
+        if let lastTurn = turns.last {
+            if let previousError = lastTurn.error,
+                lastTurn.question.trimmingCharacters(in: .whitespacesAndNewlines) == question,
+                !Self.isTransientOrConfigError(previousError)
+            {
+                reader.recordProceduralSignal(
+                    .assistantRetried, shelfID: scopeShelfID, target: "answer_focus", turnID: turn.id)
+            } else if lastTurn.error == nil,
+                lastTurn.question.trimmingCharacters(in: .whitespacesAndNewlines) != question
+            {
+                reader.recordProceduralPositiveOutcome(
+                    .assistantRetried, shelfID: scopeShelfID, target: "answer_focus")
+            }
         }
         turns.append(turn)
         followUpCardID = nil
@@ -562,7 +569,8 @@ public final class LibraryAgent: ReaderAgentBase {
             && !ResearchQuestionProposal.isOperational(ownQuestion)
         let prepared = try await preparePersonalMemoryContext(
             question: ownQuestion, paperID: paperID, shelfID: shelfID, overrides: overrides,
-            scope: nil, includeMemory: shouldRecallMemory, filterLiveMemories: false,
+            scope: nil, includeMemory: shouldRecallMemory, includeProceduralHints: organization.isEmpty,
+            filterLiveMemories: false,
             memoryHeader: "个人研究背景（仅供参考）：\n")
         let versions = prepared.versions
         let personalContext = prepared.personalContext
@@ -706,12 +714,6 @@ public final class LibraryAgent: ReaderAgentBase {
                 var updated = current
                 updated.append(AgentMessage(role: "assistant", content: self.turns.last?.answer))
                 try self.retainCompletedHistory(updated, after: prior, system: system, epoch: epoch)
-                let scopeShelfID =
-                    (reference?.paperID ?? self.reader.selectedPaperID).flatMap {
-                        self.reader.state.shelfID(for: $0)
-                    } ?? self.reader.activeShelfID
-                self.reader.recordProceduralPositiveOutcome(
-                    .assistantRetried, shelfID: scopeShelfID, target: "answer_focus")
                 if useMemory {
                     self.persistCompletedTurns()
                 }
@@ -798,14 +800,13 @@ public final class LibraryAgent: ReaderAgentBase {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if let errorKind = AgentProceduralProfile.classifyToolError(error) {
-                    self.reader.recordProceduralSignal(
-                        .toolValidationError, shelfID: proceduralShelfID,
-                        target: call.function.name, errorKind: errorKind, turnID: turnID)
-                }
+                self.recordToolProceduralFeedback(
+                    toolName: call.function.name,
+                    errorKind: AgentProceduralProfile.classifyToolError(error),
+                    shelfID: proceduralShelfID, turnID: turnID)
                 return .failure(
                     CallFailure(
-                        message: Self.safeError(error, fallback: "工具执行失败，请稍后重试。"),
+                        message: Self.safeUserError(error, fallback: "工具执行失败，请稍后重试。"),
                         canRefineQuery: (error as? FederatedSearchError)?.canRefineQuery
                             ?? (error as? ArxivQueryError)?.canRefineQuery ?? false))
             }
@@ -819,8 +820,8 @@ public final class LibraryAgent: ReaderAgentBase {
             let content: String
             switch results[index] {
             case .success(let outcome):
-                reader.recordProceduralPositiveOutcome(
-                    .toolValidationError, shelfID: proceduralShelfID, target: call.function.name)
+                recordToolProceduralFeedback(
+                    toolName: call.function.name, errorKind: nil, shelfID: proceduralShelfID, turnID: turnID)
                 do {
                     if !outcome.registeredPaperIDs.isEmpty {
                         paperRegistry.formUnion(outcome.registeredPaperIDs)

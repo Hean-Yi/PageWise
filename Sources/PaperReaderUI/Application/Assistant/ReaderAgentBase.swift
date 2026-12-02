@@ -46,6 +46,7 @@ open class ReaderAgentBase {
         overrides: Set<ReaderPreference.Aspect>,
         scope: ResearchBrief.Scope?,
         includeMemory: Bool,
+        includeProceduralHints: Bool = true,
         filterLiveMemories: Bool,
         memoryHeader: String,
         beforeSleepValidation: (() throws -> Void)? = nil
@@ -93,7 +94,7 @@ open class ReaderAgentBase {
 
         let personalContext = reader.composePersonalContext(
             style: preferences, effective: effectiveMemory, shelfID: shelfID,
-            useMemory: useMemory && includeMemory,
+            useMemory: useMemory && includeProceduralHints,
             memoryHeader: memoryHeader)
         return PreparedPersonalContext(
             useMemory: useMemory, effective: effectiveMemory, preferences: preferences,

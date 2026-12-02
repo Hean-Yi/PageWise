@@ -98,7 +98,11 @@ public enum AgentLoopRunner {
                     roundBudgetNotes[lastTool] = budget
                 }
             } else if answerOnly, finalReason != nil {
-                trailingBudget = AgentMessage(role: "user", content: "（系统状态）" + budget)
+                if let lastUser = current.lastIndex(where: { $0.role == "user" }), lastUser == current.count - 1 {
+                    roundBudgetNotes[lastUser] = budget
+                } else {
+                    trailingBudget = AgentMessage(role: "user", content: "（系统状态）" + budget)
+                }
             }
             let budgetNoteBytes = roundBudgetNotes.values.reduce(0) { $0 + $1.utf8.count + 32 }
             let capabilities = ModelCapabilities.resolve(settings)

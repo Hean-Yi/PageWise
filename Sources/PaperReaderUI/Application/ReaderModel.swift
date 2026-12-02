@@ -325,6 +325,9 @@ public final class ReaderModel {
         let now = Date()
         implicitFeedbackProfile.recordGraphRelation(
             relation, dismissed: dismissed, shelfID: resolvedShelf, at: now)
+        if !dismissed, relation.isSemantic {
+            recordProceduralPositiveOutcome(.semanticGraphDismissed, shelfID: resolvedShelf, target: "semantic_graph")
+        }
         let store = implicitFeedback
         Task(priority: .utility) {
             await store.recordGraphRelation(relation, dismissed: dismissed, shelfID: resolvedShelf, at: now)

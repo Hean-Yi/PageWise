@@ -503,29 +503,13 @@ extension ReaderModel {
         guard await save(noteRevisionMutation: NoteRevisionMutation(entries: entries)) else {
             throw ReaderError.message("笔记修订未能保存。")
         }
-        var updatedShelfIDs = Set<UUID>()
-        var updatedGlobal = false
-        let appliedCount = entries.reduce(into: 0) { count, entry in
+        return entries.reduce(into: 0) { count, entry in
             if let note = state.readingNotes.first(where: { $0.id == entry.noteID }),
                 (note.revisions?.count ?? 0) > (beforeRevisions[entry.noteID] ?? 0)
             {
                 count += 1
-                if let shelfID = state.paperShelfIDs[note.paperID.uuidString] {
-                    updatedShelfIDs.insert(shelfID)
-                } else {
-                    updatedGlobal = true
-                }
             }
         }
-        if appliedCount > 0 {
-            for shelfID in updatedShelfIDs {
-                recordProceduralPositiveOutcome(.noteRevisionRolledBack, shelfID: shelfID, target: "note_review")
-            }
-            if updatedGlobal {
-                recordProceduralPositiveOutcome(.noteRevisionRolledBack, shelfID: nil, target: "note_review")
-            }
-        }
-        return appliedCount
     }
 
     /// A silent pass may add or correct a clause, but it must not rewrite the reader's note.

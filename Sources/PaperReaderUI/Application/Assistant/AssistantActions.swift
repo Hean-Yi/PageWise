@@ -507,8 +507,6 @@ extension ReaderModel {
             try validateAssistantBackground(sources, paperID: paper.id)
             turn.answer = Self.sanitizeAssistantAnswer(answer, evidence: evidence)
             assistantDraft = nil
-            recordProceduralPositiveOutcome(
-                .assistantRetried, shelfID: state.paperShelfIDs[paper.id.uuidString], target: "answer_focus")
             state.chats.append(turn)
             await save()
             guard lastPaperDeletion[paper.id] == deletion else { return }
