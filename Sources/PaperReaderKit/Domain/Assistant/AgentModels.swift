@@ -187,6 +187,51 @@ public struct AgentToolCall: Codable, Sendable, Equatable {
         type = "function"
         function = .init(name: name, arguments: arguments)
     }
+
+    /// Validates tool call IDs and disambiguates cross-round ID collisions using `__r<n>` suffixes.
+    public static func deduplicateIDs(
+        _ calls: [AgentToolCall], existing: inout Set<String>,
+        validateArguments: ((AgentToolCall) -> Bool)? = nil,
+        errorMessage: String = "工具调用标识重复或格式无效。"
+    ) throws -> [AgentToolCall] {
+        var result = calls
+        var batchIDs = Set<String>()
+        for index in result.indices {
+            let call = result[index]
+            guard call.type == "function", !call.id.isEmpty, call.id.utf8.count <= 128,
+                !call.id.contains(where: \.isWhitespace), batchIDs.insert(call.id).inserted,
+                validateArguments?(call) ?? true
+            else { throw ReaderError.message(errorMessage) }
+            if !existing.insert(call.id).inserted {
+                var salt = 2
+                let base = String(call.id.prefix(112))
+                var candidate = "\(base)__r\(salt)"
+                while !existing.insert(candidate).inserted {
+                    salt += 1
+                    candidate = "\(base)__r\(salt)"
+                }
+                result[index].id = candidate
+            }
+        }
+        return result
+    }
+}
+
+/// Encodes a list-bearing tool payload within `maxBytes`, trimming trailing items if needed.
+public func encodeBoundedToolJSON<Item>(
+    items: [Item], initialTruncated: Bool = false, maxBytes: Int,
+    oversizedError: String = "工具结果长度上限过小，无法提供结果。",
+    encode: ([Item], Bool) throws -> Data
+) throws -> (data: Data, kept: [Item], truncated: Bool) {
+    var kept = items
+    var truncated = initialTruncated
+    while true {
+        let data = try encode(kept, truncated)
+        if data.count <= maxBytes { return (data, kept, truncated) }
+        guard !kept.isEmpty else { throw ReaderError.message(oversizedError) }
+        kept.removeLast()
+        truncated = true
+    }
 }
 
 public struct AgentMessage: Codable, Sendable, Equatable {

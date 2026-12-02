@@ -268,7 +268,9 @@ public enum AgentToolArguments: Sendable, Equatable {
             }
             var relations: [KnowledgeGraphEdge.Relation]?
             if let rawRelations = values["relations"] {
-                guard let list = rawRelations as? [String], !list.isEmpty, list.count <= 10 else {
+                guard let list = rawRelations as? [String], !list.isEmpty,
+                    list.count <= KnowledgeGraphEdge.Relation.allCases.count
+                else {
                     throw ReaderError.toolValidation(.schemaInvalid, "relations 须为非空关系名称数组。")
                 }
                 var parsed: [KnowledgeGraphEdge.Relation] = []
@@ -324,19 +326,12 @@ public enum AgentToolArguments: Sendable, Equatable {
             }
             var autoStart = false
             if let flag = values["auto_start"] {
-                guard let boolValue = flag as? Bool else {
+                guard let boolValue = flag as? Bool, CFGetTypeID(flag as CFTypeRef) == CFBooleanGetTypeID() else {
                     throw ReaderError.toolValidation(.schemaInvalid, "auto_start 必须是布尔值。")
                 }
                 autoStart = boolValue
             }
-            var shelfID: UUID?
-            if values["shelf_id"] != nil {
-                let rawShelf = try string("shelf_id", max: 128)
-                guard let parsed = UUID(uuidString: rawShelf) else {
-                    throw ReaderError.toolValidation(.unregisteredID, "shelf_id 格式无效。")
-                }
-                shelfID = parsed
-            }
+            let shelfID: UUID? = values["shelf_id"] == nil ? nil : try uuid("shelf_id")
             return .prepareImport(candidateIDs: ids, autoStart: autoStart, shelfID: shelfID)
         case "open_paper":
             try keys(["paper_id", "source_page"], required: ["paper_id"])

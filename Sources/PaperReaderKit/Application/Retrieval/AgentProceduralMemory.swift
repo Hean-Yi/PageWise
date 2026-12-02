@@ -90,8 +90,6 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
     public static let minDistinctTurns = 2
     public static let maxAuditIDsPerLesson = 8
 
-    public static let allowedInternalTargets: Set<String> = ["note_review", "answer_focus", "semantic_graph"]
-
     /// Validates that a target belongs to the static allowlist (known `AgentClient` tools or fixed
     /// internal identifiers), blocking prompt injection or unknown tool strings from L1/L3.
     public static func isAllowedTarget(_ target: String, for kind: SignalKind) -> Bool {
@@ -195,25 +193,19 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
 
     /// Positive verification feedback: when a previously failing tool or workflow succeeds cleanly,
     /// decay the lesson weight so obsolete hints retire automatically instead of sticking forever.
+    @discardableResult
     public mutating func recordPositiveOutcome(
         _ kind: SignalKind, scopeKey: String = "global", target: String, at now: Date = Date()
-    ) {
+    ) -> Bool {
         let normalizedScope = scopeKey.isEmpty ? "global" : scopeKey
         let lookupKey = "\(kind.rawValue)|\(normalizedScope)|\(target)"
-        guard let index = lessons.firstIndex(where: { $0.key == lookupKey }) else { return }
+        guard let index = lessons.firstIndex(where: { $0.key == lookupKey }) else { return false }
         let prior = lessons[index].decayedWeight(at: now)
         lessons[index].weight = prior * 0.65
         lessons[index].positiveCount += 1
         lessons[index].lastUpdatedAt = now
         prune(at: now)
-    }
-
-    /// Revokes a specific lesson by ID for audit/reset control.
-    @discardableResult
-    public mutating func revokeLesson(id: UUID) -> Bool {
-        let before = lessons.count
-        lessons.removeAll { $0.id == id }
-        return lessons.count != before
+        return true
     }
 
     /// Revokes a single source event by ID, decrementing the lesson's weight and pruning if empty.
@@ -343,10 +335,9 @@ public actor AgentProceduralMemoryStore {
         turnID: UUID = UUID(), eventID: UUID = UUID(), at now: Date = Date()
     ) -> AgentProceduralProfile {
         storage.mutate { current in
-            _ = current.record(
+            current.record(
                 kind, scopeKey: scopeKey, target: target, errorKind: errorKind,
-                turnID: turnID, eventID: eventID, at: now)
-            return true
+                turnID: turnID, eventID: eventID, at: now) != nil
         }
     }
 
@@ -357,12 +348,6 @@ public actor AgentProceduralMemoryStore {
     ) -> AgentProceduralProfile {
         storage.mutate { current in
             current.recordPositiveOutcome(kind, scopeKey: scopeKey, target: target, at: now)
-            return true
         }
-    }
-
-    @discardableResult
-    public func revokeLesson(id: UUID) -> AgentProceduralProfile {
-        storage.mutate { $0.revokeLesson(id: id) }
     }
 }

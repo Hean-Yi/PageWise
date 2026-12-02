@@ -100,7 +100,7 @@ struct LibraryAgentView: View {
             if agent.pinnedPaperIDs.count >= 2 && !agent.isRunning {
                 Button {
                     let comparePrompt =
-                        "请基于我通过 @ 选定的这几篇论文，分别并行核对每篇原文的第 1 页及方法、实验、局限关键页后，按内容脉络输出：核心结论与演进脉络、结构化 Markdown 对比矩阵表（研究问题、核心方法、数据集与评估指标、关键量化结果、主要局限与适用边界）、分维度深度剖析（标明论文与页码），以及它们之间的联系、分歧与可延续研究问题。"
+                        "请基于我通过 @ 选定的这几篇论文，跳过 Related Work（相关工作）节，并行细读每篇正文主要内容（问题定义、核心方法、实验与结果、最后总结与局限，必要时再读附录）后，按内容脉络输出：核心结论与演进脉络、结构化 Markdown 对比矩阵表（研究问题、核心方法、数据集与评估指标、关键量化结果、主要局限与适用边界）、分维度深度剖析（标明论文与页码），以及它们之间的联系、分歧与可延续研究问题。"
                     guard isConfigured else {
                         openSettings {
                             agent.send(comparePrompt)

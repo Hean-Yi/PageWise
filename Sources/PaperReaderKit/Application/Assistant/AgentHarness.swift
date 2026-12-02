@@ -158,8 +158,13 @@ public enum AgentBatchDispatcher {
                 )
             }
             try await withTaskCancellationHandler {
-                for (index, task) in tasks {
-                    ordered[index] = try await task.value
+                do {
+                    for (index, task) in tasks {
+                        ordered[index] = try await task.value
+                    }
+                } catch {
+                    for (_, task) in tasks { task.cancel() }
+                    throw error
                 }
             } onCancel: {
                 for (_, task) in tasks { task.cancel() }

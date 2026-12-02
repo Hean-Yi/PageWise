@@ -284,12 +284,16 @@ actor ChatCompletionStreamDecoder {
                 let toolIndex: Int
                 if let explicit = part.index {
                     toolIndex = explicit
-                } else if let existing = calls[0], !existing.id.isEmpty, let incomingID = part.id,
-                    !incomingID.isEmpty, incomingID != existing.id
-                {
-                    toolIndex = calls.count
+                } else if let incomingID = part.id, !incomingID.isEmpty {
+                    if let matched = calls.first(where: { $0.value.id == incomingID })?.key {
+                        toolIndex = matched
+                    } else if calls.isEmpty {
+                        toolIndex = 0
+                    } else {
+                        toolIndex = (calls.keys.max() ?? -1) + 1
+                    }
                 } else {
-                    toolIndex = 0
+                    toolIndex = calls.keys.max() ?? 0
                 }
                 guard let maxToolCalls, !stopped, toolIndex >= 0 else {
                     throw ReaderError.message("流式工具调用无效，未执行。")

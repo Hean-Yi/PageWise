@@ -73,7 +73,7 @@ public struct AgentClient: AgentCompleting {
         onReasoning: (@Sendable (String) async throws -> Void)?,
         canRetry: Bool
     ) async throws -> AgentMessage {
-        let data: Data
+        let decodedChoice: Response.Choice
         let response: HTTPURLResponse
         let tracker = StreamingProgressFlag()
         do {
@@ -97,12 +97,24 @@ public struct AgentClient: AgentCompleting {
                 response = try await transport.stream(for: request) { chunk in try await decoder.consume(chunk) }
                 if (200...299).contains(response.statusCode) {
                     let (message, reason) = try await decoder.finishMessage()
-                    data = try JSONEncoder().encode(Response(choices: [.init(message: message, finishReason: reason)]))
+                    decodedChoice = Response.Choice(message: message, finishReason: reason)
                 } else {
-                    data = Data()
+                    decodedChoice = Response.Choice(message: AgentMessage(role: ""), finishReason: "")
                 }
             } else {
-                (data, response) = try await transport.data(for: request)
+                let (data, httpResponse) = try await transport.data(for: request)
+                response = httpResponse
+                if (200...299).contains(response.statusCode) {
+                    guard data.count <= limits.maxResponseBytes else {
+                        throw ReaderError.message("模型响应超过长度上限，未执行工具。")
+                    }
+                    guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
+                        decoded.choices.count == 1, let first = decoded.choices.first
+                    else { throw ReaderError.message("模型工具响应格式不兼容，请检查模型是否支持工具调用。") }
+                    decodedChoice = first
+                } else {
+                    decodedChoice = Response.Choice(message: AgentMessage(role: ""), finishReason: "")
+                }
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -148,46 +160,32 @@ public struct AgentClient: AgentCompleting {
             throw ReaderError.message("模型请求失败（HTTP \(response.statusCode)）；重试后仍未恢复。")
         default: throw ReaderError.message("模型请求失败（HTTP \(response.statusCode)）；没有自动重试。")
         }
-        guard data.count <= limits.maxResponseBytes else { throw ReaderError.message("模型响应超过长度上限，未执行工具。") }
-        guard let decoded = try? JSONDecoder().decode(Response.self, from: data), decoded.choices.count == 1,
-            let choice = decoded.choices.first, choice.message.role == "assistant", choice.message.toolCallID == nil
+        guard decodedChoice.message.role == "assistant", decodedChoice.message.toolCallID == nil
         else { throw ReaderError.message("模型工具响应格式不兼容，请检查模型是否支持工具调用。") }
-        var message = choice.message
+        var message = decodedChoice.message
         if onPartial == nil, message.reasoningContent == nil, let raw = message.content, !raw.isEmpty {
             let split = await ChatCompletionStreamDecoder.extractInlineThink(from: raw)
             message.content = split.content
             message.reasoningContent = split.reasoning
         }
-        switch choice.finishReason {
+        switch decodedChoice.finishReason {
         case "stop":
             guard message.toolCalls?.isEmpty != false,
                 let text = message.content?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
             else { throw ReaderError.message("模型未返回完整回答，结果未保存。") }
         case "tool_calls":
-            guard var calls = message.toolCalls, !calls.isEmpty else { throw ReaderError.message("模型工具调用为空。") }
-            guard calls.count <= limits.maxToolCalls else { throw AgentToolBudgetError.batchExceedsRemainingCalls }
-            let priorIDs = Set(messages.flatMap { $0.toolCalls ?? [] }.map(\.id))
-            var batchIDs = Set<String>()
-            var allIDs = priorIDs
-            for index in calls.indices {
-                let call = calls[index]
-                guard call.type == "function", !call.id.isEmpty, call.id.utf8.count <= 128,
-                    !call.id.contains(where: \.isWhitespace), batchIDs.insert(call.id).inserted,
-                    !call.function.name.isEmpty, call.function.name.utf8.count <= 128,
-                    call.function.arguments.utf8.count <= limits.maxArgumentBytes(for: call.function.name)
-                else { throw ReaderError.message("模型工具调用标识、类型或参数长度无效。") }
-                if !allIDs.insert(call.id).inserted {
-                    var salt = 2
-                    let base = String(call.id.prefix(112))
-                    var candidate = "\(base)__r\(salt)"
-                    while !allIDs.insert(candidate).inserted {
-                        salt += 1
-                        candidate = "\(base)__r\(salt)"
-                    }
-                    calls[index].id = candidate
-                }
+            guard let rawCalls = message.toolCalls, !rawCalls.isEmpty else {
+                throw ReaderError.message("模型工具调用为空。")
             }
-            message.toolCalls = calls
+            guard rawCalls.count <= limits.maxToolCalls else { throw AgentToolBudgetError.batchExceedsRemainingCalls }
+            var allIDs = Set(messages.flatMap { $0.toolCalls ?? [] }.map(\.id))
+            message.toolCalls = try AgentToolCall.deduplicateIDs(
+                rawCalls, existing: &allIDs,
+                validateArguments: { call in
+                    !call.function.name.isEmpty && call.function.name.utf8.count <= 128
+                        && call.function.arguments.utf8.count <= limits.maxArgumentBytes(for: call.function.name)
+                },
+                errorMessage: "模型工具调用标识、类型或参数长度无效。")
         case "length": throw Self.incompleteReply(.outputLimit)
         case "content_filter": throw Self.incompleteReply(.contentFilter)
         default: throw Self.incompleteReply(.unexpectedFinish)
@@ -466,7 +464,7 @@ public struct AgentClient: AgentCompleting {
                         choices: ["all", "arxiv", "crossref", "dblp"]),
                     "limit": .init(
                         type: "integer",
-                        description: "Start with 3 hits for a known title. For topic discovery, request 8-15 hits."),
+                        description: "Start with 3 hits for a known title. For topic discovery, request 8-12 hits."),
                 ], ["query"]),
             make(
                 "search_web",

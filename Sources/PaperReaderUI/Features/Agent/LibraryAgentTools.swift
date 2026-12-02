@@ -505,17 +505,14 @@ extension LibraryAgent {
                     case sourceKind = "source_kind"
                 }
             }
-            var hits = report.hits
-            var truncated = false
-            var data = try JSONEncoder().encode(WebPayload(notice: report.notice, results: hits))
-            while data.count > limits.maxToolResultBytes, !hits.isEmpty {
-                hits.removeLast()
-                truncated = true
-                data = try JSONEncoder().encode(WebPayload(notice: report.notice, results: hits))
+            let bounded = try encodeBoundedToolJSON(
+                items: report.hits, maxBytes: limits.maxToolResultBytes
+            ) { hits, _ in
+                try JSONEncoder().encode(WebPayload(notice: report.notice, results: hits))
             }
             return AgentToolOutcome(
-                content: String(decoding: data, as: UTF8.self), cards: [],
-                truncated: truncated, message: report.notice)
+                content: String(decoding: bounded.data, as: UTF8.self), cards: [],
+                truncated: bounded.truncated, message: report.notice)
         case .recommendRelated(let requestedCount):
             guard let seed = recommendationSeed else { throw ReaderError.message("请打开一篇论文，或从推荐卡片追问。") }
             let title = PaperTitle.display(seed.title)
@@ -603,12 +600,6 @@ extension LibraryAgent {
             card.subtitle = page.map { "前往原文第 \($0) 页" } ?? "打开论文"
             return try result([(ToolRecord(card: card, pageCount: paper.pageCount), card)])
         }
-    }
-
-    /// A new research statement belongs in `propose_memory`; an existing memory may only be
-    /// overwritten when the reader explicitly asks to correct or replace it.
-    static func hasExplicitRevisionIntent(_ question: String) -> Bool {
-        ReaderModel.hasExplicitRevisionIntent(question)
     }
 
     func registeredPaper(_ id: String, page: Int?) throws -> Paper {
@@ -709,20 +700,15 @@ extension LibraryAgent {
     private func result(_ pairs: [(ToolRecord, AgentCard)], truncated: Bool = false, message: String? = nil) throws
         -> AgentToolOutcome
     {
-        var pairs = pairs
-        var truncated = truncated
-        while true {
-            let payload = ToolPayload(ok: true, results: pairs.map(\.0), truncated: truncated, message: message)
-            let data = try JSONEncoder().encode(payload)
-            if data.count <= limits.maxToolResultBytes {
-                return AgentToolOutcome(
-                    content: String(decoding: data, as: UTF8.self), cards: pairs.map(\.1), truncated: truncated,
-                    message: message)
-            }
-            guard !pairs.isEmpty else { throw ReaderError.message("工具结果长度上限过小，无法提供结果。") }
-            pairs.removeLast()
-            truncated = true
+        let bounded = try encodeBoundedToolJSON(
+            items: pairs, initialTruncated: truncated, maxBytes: limits.maxToolResultBytes
+        ) { kept, isTruncated in
+            try JSONEncoder().encode(
+                ToolPayload(ok: true, results: kept.map(\.0), truncated: isTruncated, message: message))
         }
+        return AgentToolOutcome(
+            content: String(decoding: bounded.data, as: UTF8.self), cards: bounded.kept.map(\.1),
+            truncated: bounded.truncated, message: message)
     }
 
     static func errorResult(

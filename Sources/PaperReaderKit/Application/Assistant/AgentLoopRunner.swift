@@ -14,24 +14,12 @@ public enum AgentToolConcurrency {
 /// UI-agnostic bounded multi-round tool-calling loop with context compaction and budget tracking.
 @MainActor
 public enum AgentLoopRunner {
-    public struct RequestContext: Sendable {
-        public var system: AgentMessage
-        public var prior: [[AgentMessage]]
-        public var current: [AgentMessage]
-        public var requestLimits: AgentLimits
-        public var answerOnly: Bool
-    }
-
     public struct BatchOutcome: Sendable {
         public var toolMessages: [AgentMessage]
-        public var changedResearchOverview: Bool
         public var shouldStopEarly: Bool
 
-        public init(
-            toolMessages: [AgentMessage], changedResearchOverview: Bool = false, shouldStopEarly: Bool = false
-        ) {
+        public init(toolMessages: [AgentMessage], shouldStopEarly: Bool = false) {
             self.toolMessages = toolMessages
-            self.changedResearchOverview = changedResearchOverview
             self.shouldStopEarly = shouldStopEarly
         }
     }
@@ -107,15 +95,12 @@ public enum AgentLoopRunner {
             let toolNames = await availableTools()
             var trailingBudget: AgentMessage?
             if let lastTool = current.lastIndex(where: { $0.role == "tool" }) {
-                // Stamp each completed tool round at most once on its trailing `tool` payload so
-                // assistant messages remain pure model output and earlier prefixes NEVER mutate
-                // across rounds (preserving server-side KV Prompt Cache). When an answer-only
-                // transition reuses an already-stamped round (e.g. overdraw or compaction), emit
-                // the transition state in a trailing ephemeral user message instead.
-                if roundBudgetNotes[lastTool] == nil {
+                // Stamp each completed tool round once on its trailing `tool` payload so earlier
+                // prefixes stay immutable for KV Prompt Cache. On an answer-only transition, update
+                // that trailing `tool` stamp directly instead of appending a `user` message after
+                // `tool` (which strict OpenAI/Anthropic/Gemini gateways reject).
+                if roundBudgetNotes[lastTool] == nil || answerOnly {
                     roundBudgetNotes[lastTool] = budget
-                } else if answerOnly {
-                    trailingBudget = AgentMessage(role: "user", content: "（系统状态）" + budget)
                 }
             } else if answerOnly, finalReason != nil {
                 trailingBudget = AgentMessage(role: "user", content: "（系统状态）" + budget)
@@ -184,25 +169,7 @@ public enum AgentLoopRunner {
             }
             remainingRounds -= 1
             remainingCalls -= calls.count
-            var batchIDs = Set<String>()
-            for index in calls.indices {
-                let call = calls[index]
-                guard call.type == "function", !call.id.isEmpty, call.id.utf8.count <= 128,
-                    batchIDs.insert(call.id).inserted
-                else {
-                    throw ReaderError.message("工具调用标识重复或格式无效。")
-                }
-                if !callIDs.insert(call.id).inserted {
-                    var salt = 2
-                    let base = String(call.id.prefix(112))
-                    var candidate = "\(base)__r\(salt)"
-                    while !callIDs.insert(candidate).inserted {
-                        salt += 1
-                        candidate = "\(base)__r\(salt)"
-                    }
-                    calls[index].id = candidate
-                }
-            }
+            calls = try AgentToolCall.deduplicateIDs(calls, existing: &callIDs)
             responseMessage.toolCalls = calls
             try await onAssistantResponse(responseMessage, true)
             current.append(responseMessage)
@@ -267,9 +234,7 @@ public enum AgentLoopRunner {
                         runnableCursor += 1
                     }
                 }
-                outcome = BatchOutcome(
-                    toolMessages: merged, changedResearchOverview: partial.changedResearchOverview,
-                    shouldStopEarly: partial.shouldStopEarly)
+                outcome = BatchOutcome(toolMessages: merged, shouldStopEarly: partial.shouldStopEarly)
             } else {
                 var executed = try await executeBatch(calls, current)
                 if !warnIndices.isEmpty {
@@ -330,39 +295,37 @@ public enum AgentLoopRunner {
         return call.function.name + "|" + trimmed
     }
 
+    private static func injectingJSONField(_ key: String, value: String, into raw: String) -> String? {
+        guard var object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
+            return nil
+        }
+        object[key] = value
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+            return nil
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     private static func attachingBudgetNote(_ note: String, to raw: String?) -> String {
         let existing = raw ?? ""
-        if let data = existing.data(using: .utf8),
-            var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        {
-            object["_system_budget"] = note
-            if let encoded = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
-                return String(decoding: encoded, as: UTF8.self)
-            }
+        if let injected = injectingJSONField("_system_budget", value: note, into: existing) {
+            return injected
         }
         return existing + (existing.isEmpty ? "" : "\n") + "（系统状态）" + note
     }
 
     private static func annotatingLoopWarning(_ raw: String) -> String? {
-        guard var object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
-            return nil
-        }
-        object["loop_warning"] = "此工具与参数已在前序轮次调用过，请勿重复相同查询；可直接作答或更换参数。"
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
-            return nil
-        }
-        return String(decoding: data, as: UTF8.self)
+        injectingJSONField(
+            "loop_warning",
+            value: "此工具与参数已在前序轮次调用过，请勿重复相同查询；可直接作答或更换参数。",
+            into: raw)
     }
 
     private static func annotatingStallWarning(_ raw: String) -> String? {
-        guard var object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
-            return nil
-        }
-        object["stall_warning"] = "连续两轮检索未发现新的有效资料，请更换完全不同的检索策略或直接依据已有证据作答。"
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
-            return nil
-        }
-        return String(decoding: data, as: UTF8.self)
+        injectingJSONField(
+            "stall_warning",
+            value: "连续两轮检索未发现新的有效资料，请更换完全不同的检索策略或直接依据已有证据作答。",
+            into: raw)
     }
 
     private static func extractResultIDs(from toolMessages: [AgentMessage]) -> Set<String> {

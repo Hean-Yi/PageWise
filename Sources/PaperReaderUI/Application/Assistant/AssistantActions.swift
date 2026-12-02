@@ -353,6 +353,7 @@ extension ReaderModel {
             var finalAnswer = ""
             let capturedPersonalSources = personalSources
             var recalledMemoryIDs = Set(effective.sources.map(\.id))
+            var discoveredPaperIDs = Set<UUID>()
             var pendingTurnProposals: [MemoryStatementProposal] = []
             var didRecordRecall = false
             try await AgentLoopRunner.run(
@@ -443,8 +444,15 @@ extension ReaderModel {
                             return .error(
                                 "包含需单独调用的工具，整批未执行，请拆分后重新调用。", .singleCallViolation)
                         }
+                        let pinnedIDs = Set(pinnedComparePapers.map(\.id))
+                        let allowedComparePapers =
+                            pinnedComparePapers
+                            + self.state.papers.filter { candidate in
+                                discoveredPaperIDs.contains(candidate.id) && candidate.id != paper.id
+                                    && !pinnedIDs.contains(candidate.id)
+                            }
                         return await self.runPaperAssistantTool(
-                            call, paper: paper, comparePapers: pinnedComparePapers, turnID: turnID,
+                            call, paper: paper, comparePapers: allowedComparePapers, turnID: turnID,
                             question: question, useMemory: useMemory,
                             canProposeMemory: canProposeMemory, canMutateMemory: canMutateMemory,
                             declarations: declarations, limits: paperLimits, currentEvidence: liveEvidence,
@@ -471,6 +479,7 @@ extension ReaderModel {
                         let reply = try await self.mergePaperAssistantToolOutcome(
                             outcome, paper: paper, limits: paperLimits, evidence: &liveEvidence,
                             sources: &liveSources, recalledMemoryIDs: &recalledMemoryIDs,
+                            discoveredPaperIDs: &discoveredPaperIDs,
                             pendingTurnProposals: &pendingTurnProposals)
                         if var draft = self.assistantDraft, draft.id == turnID {
                             draft.evidence = liveEvidence
@@ -803,6 +812,7 @@ extension ReaderModel {
         _ outcome: PaperAssistantToolOutcome, paper: Paper, limits: AgentLimits,
         evidence: inout [Evidence], sources: inout ChatSourceVersions,
         recalledMemoryIDs: inout Set<UUID>,
+        discoveredPaperIDs: inout Set<UUID>,
         pendingTurnProposals: inout [MemoryStatementProposal]
     ) async throws -> String {
         switch outcome {
@@ -856,7 +866,10 @@ extension ReaderModel {
                     "citation": "[\(citationID)]", "citation_id": citationID,
                     "title": item.title, "role": "书库他篇参考（非当前论文主证据）", "text": item.text,
                 ]
-                if let paperID = item.paperID { row["paper_id"] = paperID.uuidString }
+                if let paperID = item.paperID {
+                    row["paper_id"] = paperID.uuidString
+                    discoveredPaperIDs.insert(paperID)
+                }
                 if let blockID = item.blockID { row["block_id"] = blockID.uuidString }
                 if let page = item.sourcePage { row["source_page"] = page + 1 }
                 added.append(row)
@@ -869,6 +882,7 @@ extension ReaderModel {
                 maxBytes: limits.maxToolResultBytes,
                 includeSeedPaperIDs: false,
                 nonEmptyHint: "他篇正文细节非当前论文主证据。")
+            discoveredPaperIDs.formUnion(payload.registeredPaperIDs)
             for note in payload.recalledNotes {
                 sources.include(note)
             }
@@ -910,15 +924,8 @@ extension ReaderModel {
                 sources.removeMemory(oldID)
                 recalledMemoryIDs.remove(oldID)
                 return AgentMemoryToolExecutor.forgetReceipt(memoryID: oldID)
-            case .supersede(let oldID, let replacementID, _):
-                if let updated = state.memories.first(where: { $0.id == replacementID && $0.isActive }) {
-                    sources.replaceMemory(oldID, with: updated)
-                } else {
-                    sources.removeMemory(oldID)
-                }
-                return "{\"ok\":true,\"memory_id\":\"\(replacementID.uuidString)\"}"
-            case .unsupersede(let oldID, _):
-                return "{\"ok\":true,\"memory_id\":\"\(oldID.uuidString)\"}"
+            case .supersede, .unsupersede:
+                return AgentMemoryToolExecutor.errorPayload("不支持的记忆变更操作。")
             }
         }
     }
@@ -926,19 +933,18 @@ extension ReaderModel {
     private static func encodeBoundedToolResults(
         _ rows: [[String: Any]], maxBytes: Int, evidence: inout [Evidence]
     ) throws -> String {
-        var added = rows
-        var payload: [String: Any] = ["ok": true, "results": added]
-        var data = try JSONSerialization.data(withJSONObject: payload)
-        while data.count > maxBytes, !added.isEmpty {
-            added.removeLast()
-            if !evidence.isEmpty { evidence.removeLast() }
-            payload = ["ok": true, "results": added, "truncated": true]
-            data = try JSONSerialization.data(withJSONObject: payload)
+        let bounded = try encodeBoundedToolJSON(
+            items: rows, maxBytes: maxBytes, oversizedError: "工具结果超过长度上限。"
+        ) { kept, isTruncated in
+            var payload: [String: Any] = ["ok": true, "results": kept]
+            if isTruncated { payload["truncated"] = true }
+            return try JSONSerialization.data(withJSONObject: payload)
         }
-        guard data.count <= maxBytes else {
-            throw ReaderError.message("工具结果超过长度上限。")
+        let dropped = rows.count - bounded.kept.count
+        if dropped > 0, evidence.count >= dropped {
+            evidence.removeLast(dropped)
         }
-        return String(decoding: data, as: UTF8.self)
+        return String(decoding: bounded.data, as: UTF8.self)
     }
 
     var currentAssistantDraft: ChatTurn? {

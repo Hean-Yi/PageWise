@@ -222,25 +222,26 @@ extension LibraryAgent {
                 )
             }
         }
-        while true {
-            let more = offset + rows.count < total
-            let page = CatalogPage(results: rows, total: total, nextOffset: more ? offset + rows.count : nil)
+        let bounded = try encodeBoundedToolJSON(
+            items: rows, maxBytes: limits.maxToolResultBytes, oversizedError: "书库清单超过单次结果容量。"
+        ) { kept, _ in
+            let more = offset + kept.count < total
+            let page = CatalogPage(results: kept, total: total, nextOffset: more ? offset + kept.count : nil)
             let bytes = try JSONEncoder().encode(page)
-            if bytes.count <= limits.maxToolResultBytes, !rows.isEmpty || !more {
-                if scope == .shelves {
-                    for shelf in state.shelves.dropFirst(offset).prefix(rows.count) {
-                        shelfRegistry[shelf.id] = shelf.name
-                    }
-                } else {
-                    paperRegistry.formUnion(rows.compactMap(\.paperID))
-                }
-                return AgentToolOutcome(
-                    content: String(decoding: bytes, as: UTF8.self), cards: [], truncated: more,
-                    message: "已列出 \(rows.count) 项，共 \(total) 项。")
-            }
-            guard !rows.isEmpty else { throw ReaderError.message("书库清单超过单次结果容量。") }
-            rows.removeLast()
+            if kept.isEmpty && more { throw ReaderError.message("书库清单超过单次结果容量。") }
+            return bytes
         }
+        let more = offset + bounded.kept.count < total
+        if scope == .shelves {
+            for shelf in state.shelves.dropFirst(offset).prefix(bounded.kept.count) {
+                shelfRegistry[shelf.id] = shelf.name
+            }
+        } else {
+            paperRegistry.formUnion(bounded.kept.compactMap(\.paperID))
+        }
+        return AgentToolOutcome(
+            content: String(decoding: bounded.data, as: UTF8.self), cards: [], truncated: more,
+            message: "已列出 \(bounded.kept.count) 项，共 \(total) 项。")
     }
 }
 
