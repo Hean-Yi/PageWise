@@ -714,3 +714,155 @@ private struct LiveFixtureBatchDiscovery: PaperDiscovery {
     #expect(followUp.error == nil)
     #expect(followUp.answer.contains("蓝鲸"))
 }
+
+private func writeMultiPageLivePDF(pages: [String], to url: URL) throws {
+    var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+    guard let context = CGContext(url as CFURL, mediaBox: &box, nil) else {
+        throw ReaderError.message("无法生成多页测试 PDF。")
+    }
+    for text in pages {
+        context.beginPDFPage(nil)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        let attributed = NSAttributedString(
+            string: text,
+            attributes: [.font: NSFont.systemFont(ofSize: 12)])
+        attributed.draw(in: CGRect(x: 48, y: 540, width: 516, height: 200))
+        NSGraphicsContext.restoreGraphicsState()
+        context.endPDFPage()
+    }
+    context.closePDF()
+}
+
+/// Live Test 10: Real DeepSeek verification of (A) related-paper discovery with abstract-based noise filtering
+/// & content-lineage organization, and (B) deep multi-page comparison reading + structured note saving + chat preview.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func liveRelatedLineageAndDeepMultiPageComparisonNote() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+    let fa2Pages = [
+        "Abstract: FlashAttention-2 addresses the low GPU occupancy of IO-aware exact attention during long-sequence Transformer training.",
+        "Method: FlashAttention-2 reduces non-matmul FLOPs, parallelizes attention computation across the sequence length dimension, and partitions work across warps inside each thread block to minimize shared-memory communication.",
+        "Experiments & Limitations: On A100 80GB GPUs with GPT-3 style models up to 16K context, FlashAttention-2 reaches 230 TFLOPs/s (73% theoretical peak) and 2.0x speedup over FlashAttention-1. Limitation: kernel scheduling is tightly tuned for Ampere/Hopper SRAM sizes and does not address inference-time KV cache fragmentation across batched requests.",
+    ]
+    let pagedPages = [
+        "Abstract: PagedAttention addresses severe GPU memory fragmentation in LLM serving where dynamic KV caches waste over 60% of allocated memory.",
+        "Method: Inspired by OS virtual memory, PagedAttention divides each request's KV cache into fixed-size non-contiguous physical blocks mapped via a per-sequence block table, enabling copy-on-write prefix sharing across beam search and parallel sampling.",
+        "Experiments & Limitations: In vLLM serving LLaMA-13B on A100 GPUs, PagedAttention cuts KV cache memory waste below 4% and achieves 2.2x to 4.0x higher throughput than FasterTransformer and Orca. Limitation: block-table indirection adds minor attention kernel lookup overhead for very short prompts and focuses on serving rather than training.",
+    ]
+    try writeMultiPageLivePDF(pages: fa2Pages, to: root.appendingPathComponent("fa2_multi.pdf"))
+    try writeMultiPageLivePDF(pages: pagedPages, to: root.appendingPathComponent("paged_multi.pdf"))
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+
+    var fa2 = Paper(
+        title: "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+        digest: "live-multi-fa2", originalPath: "fa2_multi.pdf", pageCount: 3,
+        blocks: fa2Pages.enumerated().map { TextBlock(sourcePage: $0.offset, text: $0.element) },
+        warnings: [], canReflow: true)
+    fa2.bibliographic = BibliographicMetadata(authors: ["Tri Dao"], year: 2023, arxivID: "2307.08691")
+
+    var paged = Paper(
+        title: "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+        digest: "live-multi-paged", originalPath: "paged_multi.pdf", pageCount: 3,
+        blocks: pagedPages.enumerated().map { TextBlock(sourcePage: $0.offset, text: $0.element) },
+        warnings: [], canReflow: true)
+    paged.bibliographic = BibliographicMetadata(authors: ["Woosuk Kwon", "Zhuohan Li"], year: 2023)
+
+    reader.state.papers = [fa2, paged]
+    reader.select(fa2.id)
+    _ = await reader.save()
+    _ = await reader.refreshKnowledgeGraph(force: true)
+
+    let foundational = PaperCandidate(
+        id: "https://arxiv.org/abs/1706.03762v7",
+        title: "Attention Is All You Need",
+        authors: "Ashish Vaswani et al.", year: "2017",
+        pdfURL: URL(string: "https://arxiv.org/pdf/1706.03762v7.pdf"),
+        source: .arxiv,
+        abstract:
+            "Introduces the Transformer architecture relying purely on scaled dot-product self-attention, whose quadratic time and memory complexity in sequence length motivated subsequent IO-aware attention optimizations."
+    )
+    let followUp = PaperCandidate(
+        id: "https://arxiv.org/abs/2310.01889v2",
+        title: "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+        authors: "Hao Liu, Matei Zaharia, Pieter Abbeel", year: "2023",
+        pdfURL: URL(string: "https://arxiv.org/pdf/2310.01889v2.pdf"),
+        source: .arxiv,
+        abstract:
+            "Extends blockwise exact attention across multiple devices in a ring topology, overlapping key-value block communication with FlashAttention-style computation for million-token context lengths."
+    )
+    let noise = PaperCandidate(
+        id: "https://arxiv.org/abs/2401.99999v1",
+        title: "Attention Mechanisms in Pediatric Clinical Behavioral Trials",
+        authors: "J. Smith", year: "2024",
+        pdfURL: URL(string: "https://arxiv.org/pdf/2401.99999v1.pdf"),
+        source: .arxiv,
+        abstract:
+            "A randomized clinical cohort study measuring sustained visual attention scores in school-age pediatric patients receiving behavioral therapy."
+    )
+
+    let discovery = LiveFixtureBatchDiscovery(candidates: [foundational, followUp, noise])
+    let observer = LiveObservingAgentClient()
+    let agent = LibraryAgent(reader: reader, client: observer, discovery: discovery)
+
+    // Part A: Related paper discovery -> should use abstracts & local full text, filter noise, organize by lineage.
+    agent.findRelatedToCurrentPaper()
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let relatedTurn = try #require(agent.turns.last)
+    let presentedTitles = relatedTurn.presentedResults.compactMap { item in
+        relatedTurn.cards.first { $0.id == item.id }?.title
+    }
+    print(
+        "LIVE_RELATED_LINEAGE",
+        "activities=\(relatedTurn.activities.map { "\($0.toolName):\($0.status)" })",
+        "presentedTitles=\(presentedTitles)",
+        "error=\(relatedTurn.error ?? "none")",
+        "\n--- ANSWER ---\n\(relatedTurn.answer)\n--- END ---")
+    #expect(relatedTurn.error == nil)
+    #expect(relatedTurn.activities.contains { $0.toolName == "recommend_related" && $0.status == .succeeded })
+    #expect(!relatedTurn.answer.contains("未核实全文"))
+    #expect(!relatedTurn.answer.contains("仅元数据"))
+    #expect(
+        presentedTitles.contains { $0.contains("Attention Is All You Need") }
+            || relatedTurn.answer.contains("Attention Is All You Need")
+            || relatedTurn.answer.contains("Transformer"))
+    #expect(
+        presentedTitles.contains { $0.contains("Ring Attention") }
+            || relatedTurn.answer.contains("Ring Attention"))
+    #expect(!presentedTitles.contains { $0.contains("Pediatric") })
+
+    // Part B: Fresh session deep multi-page comparison & reading note -> should read page >= 2, include Page 3 metrics, and preview note in chat.
+    let compareAgent = LibraryAgent(reader: reader, client: LiveObservingAgentClient(), discovery: discovery)
+    compareAgent.sendComparisonNoteRequest(paperIDs: [fa2.id, paged.id])
+    for _ in 0..<320 where compareAgent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let compareTurn = try #require(compareAgent.turns.last)
+    let savedNote = reader.state.readingNotes.first { $0.deletedAt == nil }
+    let readPages = compareTurn.activities.filter { $0.toolName == "read_paper" && $0.status == .succeeded }
+        .compactMap(\.subject)
+    print(
+        "LIVE_DEEP_COMPARE_NOTE",
+        "activities=\(compareTurn.activities.map { "\($0.toolName)(\($0.subject ?? "")):\($0.status)" })",
+        "readPages=\(readPages)",
+        "noteSaved=\(savedNote != nil)",
+        "answerLen=\(compareTurn.answer.count)",
+        "error=\(compareTurn.error ?? "none")",
+        "\n--- SAVED NOTE ---\n\(savedNote?.markdown ?? "nil")\n--- END ---")
+    #expect(compareTurn.error == nil)
+    #expect(compareTurn.activities.contains { $0.toolName == "create_reading_note" && $0.status == .succeeded })
+    #expect(readPages.contains { $0.contains("第 2 页") || $0.contains("第 3 页") })
+    #expect(savedNote != nil)
+    #expect(savedNote?.markdown.contains("pagewise://open?paper=\(paged.id.uuidString)") == true)
+    let hasQuantitativeMetric =
+        (savedNote?.markdown.contains("230") == true)
+        || (savedNote?.markdown.contains("2.2") == true)
+        || (savedNote?.markdown.contains("4%") == true)
+    #expect(hasQuantitativeMetric)
+    #expect(compareTurn.answer.count > 120)
+    #expect(compareTurn.answer.contains("FlashAttention-2") && compareTurn.answer.contains("PagedAttention"))
+}

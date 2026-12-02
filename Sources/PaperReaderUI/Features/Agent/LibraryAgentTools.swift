@@ -534,6 +534,7 @@ extension LibraryAgent {
             let shouldAutoStart = autoStart && LibraryAgent.permitsAutoImport(in: activeTurn?.question)
             if shouldAutoStart {
                 let summary = enqueueCandidateIDs(ids, shelfID: shelfID)
+                if summary.queued > 0 { lastResearchBrief = nil }
                 var pairs: [(ToolRecord, AgentCard)] = []
                 for id in ids {
                     guard let candidate = candidates[id] else { continue }
@@ -691,7 +692,7 @@ extension LibraryAgent {
         card.candidateID = id
         card.sourceURL = candidate.landingURL
         if let abstract = candidate.abstractText?.trimmingCharacters(in: .whitespacesAndNewlines), !abstract.isEmpty {
-            card.excerpt = String(abstract.prefix(600))
+            card.excerpt = String(abstract.prefix(1_200))
         }
         if candidates[id] != nil,
             let previous = turns.reversed().lazy.compactMap({ $0.cards.last { $0.candidateID == id } }).first

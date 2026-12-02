@@ -16,8 +16,8 @@
 - **Agent Harness、自进化闭环与真实 API 端到端实测**
   - 统一强类型工具校验错误 `ReaderError.toolValidation`（删除冗余 `AgentToolValidationError`），升级 `AgentProceduralMemory` 按 `AgentToolErrorKind` 生成精准提示，闭合 `NoteReview` 笔记回滚教训（`noteReviewHint`）与跨入口正向结果衰减；`AgentBatchDispatcher` 升级为写操作因果屏障并发调度；`ChatCompletionStream` 兼容单/多工具省略 `index`、重复 `tool_call.id`、帧内 429 重试与非流式 `<think>` 路由；书库助理支持 `DerivedIndexes/agent_sessions.json` 轻量派生持久化与重启后对话上下文续接。
   - 修复论文助读 `search_library` 误删当前论文 FTS 索引及并发 `CancellationError` 静默吞答、`list_library` 未排除 `pendingImportIDs`、`shouldStopEarly` 早停轮次补齐 `assistant` 收尾并落盘、`prepare_import` 书架校验与 `search_web` 字节上限。
-  - **相关检索、全文核对与多篇对比笔记链路升级**：`ArxivDOISearch`（DataCite）与 `ArxivClient`（arXiv Atom）均由纯标题严格与查询升级为「标题 + 摘要」相关性检索（`sortBy=relevance`）；`recommend_related` 补齐本地论文 `DOI / arXiv ID` 种子；`candidateCard` 向模型透传在线候选 `abstractText`；强化书库 Agent 与论文助读的「内容脉络优先」提示词协议（本地命中须并行 `read_paper` 核对正文，禁止停在“仅元数据，未核实全文”；在线候选基于摘要按奠基工作 → 核心方法 → 演进路线梳理）；`create_reading_note` 支持最多 12 处跨论文原文摘录并在保存后直接于对话区呈现完整对比笔记与回跳卡片。
-  - 验证：真实 DeepSeek API 隔离库实跑 `LiveHarnessMemorySleepTests` **全部 9 项通过**（Harness 并发/权限/KV 前缀稳定、记忆生命周期与手改保护、MemorySleep 精准归纳、自进化闭环、免 Key GitHub 检索、多篇对比落笔记与跨论文深链、对话直驱批量导入、知识图谱语义抽取+探索、论文助读 3 路并发工具+重启追问）。
+  - **相关检索、全文核对与多篇对比笔记链路升级**：`ArxivDOISearch`（DataCite）与 `ArxivClient`（arXiv Atom）均由纯标题严格与查询升级为「标题 + 摘要」相关性检索（`sortBy=relevance`）；`recommend_related` 补齐本地论文 `DOI / arXiv ID` 种子；`candidateCard` 向模型透传在线候选完整摘要（最多 1,200 字）；确立「检索粗读（本地并行读第 1 页 + 线上通读完整摘要按奠基→分支→演进脉络梳理，剔除标题噪声，禁止停在“仅元数据，未核实全文”）/ 对比深读（并行多页核对方法、实验与局限）」双阶段协议；`create_reading_note` 支持最多 12 处跨论文原文摘录、`AgentClient` 自动提升其 `maxOutputTokens` 至 8,192 防截断，并在保存后直接于对话区呈现完整对比笔记与回跳卡片。
+  - 验证：真实 DeepSeek API 隔离库实跑 `LiveHarnessMemorySleepTests` **全部 10 项通过**（含新增 Test 10「相关论文粗读脉络梳理+噪声剔除 & 多页深读对比落笔记与对话直览」，并在实测中额外捕获并修复了 `ReadingNoteIntent` 中文冒号截断解锁、`prepare_import(auto_start=true)` 与 `lastResearchBrief` 并发竞态、以及 `create_reading_note` 4,096 token 输出截断三处真实问题）。
 
 - **阅读性能、交互流畅度与安全边界加固**
   - `PDFDisplayDocument.load` 全异步化（后台可取消构建 + `PDFCoordinator` 代次令牌与 80 ms 延迟加载态占位）；`ReaderModel.state` 阶段 1 热点解耦（纯翻页走 `@ObservationIgnored pendingWorkspaceUpdates` 缓冲、书架静置 60s 定时器短路、`PDFCoordinator` 按 `stateRevision` 做 $O(1)$ 批注短路）；`PDFCanvas` 增加 `Ink/` 键集缓存与 `dismantleNSView` 清理；修复书架封面→预览飞行坐标系偏移与 `PreviewFade` 主线程逐帧重绘卡顿；优化侧栏/双语分栏拖拽防重排。
@@ -27,7 +27,7 @@
   - 将「最小化冗余代码（单一事实来源）」正式写入 `AGENTS.md` 与 `docs/engineering.md`；统一 `SQLitePersistentHandle`、`KeyedAsyncLock`、`ModelHTTPPolicy`、`DerivedJSONProfileStorage`、`SHA256.hex`、`ReaderClipboard`、`FlowLayout`、`BackgroundMaintenanceGate`、`BibTeXActions.citationMenuItems`、`buildGraphExplorationPayload` 与 `AssistantSharedViews`，并清理全仓零调用死代码。
 
 ### 回归验证与未覆盖边界
-- **自动化验证**：`xcrun swift-format lint --strict` 零警告通过；`PaperReaderKitTests`（471 项）、`LiveHarnessMemorySleepTests`（9 项真实 DeepSeek API）、`BatchImportTests`、`KnowledgeGraphTests`（11 项）、`PDFDisplayTests`、`PDFCanvasNavigationTests`、`PDFReadingNoteTests`、`WorkspaceWorkflowTests`、`LibraryAgentTests` 等核心套件全部通过（`LocalRetrievalHeldOutTests` 4 项需本地模型权重默认跳过）；macOS `xcodebuild` 构建通过。
+- **自动化验证**：`xcrun swift-format lint --strict` 零警告通过；`PaperReaderKitTests`（471 项）、`LiveHarnessMemorySleepTests`（10 项真实 DeepSeek API）、`BatchImportTests`、`KnowledgeGraphTests`（11 项）、`PDFDisplayTests`、`PDFCanvasNavigationTests`、`PDFReadingNoteTests`、`WorkspaceWorkflowTests`、`LibraryAgentTests` 等核心套件全部通过（`LocalRetrievalHeldOutTests` 4 项需本地模型权重默认跳过）；macOS `xcodebuild` 构建通过。
 - **未覆盖边界**：本版本视觉/动效改动（书架封面→预览对齐与流畅度、异步 PDF 加载占位、共享助读组件、书架脉络视图）尚未完成 Mac 实窗 Computer Use 验收；0.7.0 DMG 打包待实窗验收后执行；iPadOS 与 iCloud 同步继续暂缓。
 
 ---
