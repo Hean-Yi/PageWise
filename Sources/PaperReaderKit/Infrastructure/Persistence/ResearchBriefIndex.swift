@@ -86,7 +86,7 @@ public actor ResearchBriefIndex {
         if catalog == published, let payload = publishedPayload {
             data = payload
         } else {
-            data = try JSONEncoder().encode(catalog)
+            data = try JSONCoding.encode(catalog)
         }
         let lastSequence = snapshot.pendingEvents.last?.sequence ?? snapshot.indexState?.lastEventSequence ?? 0
         try Task.checkCancellation()
@@ -286,7 +286,7 @@ public actor ResearchBriefIndex {
         published = nil
         publishedPayload = nil
         indexState = try? await store.researchIndexState()
-        if let data, let saved = try? JSONDecoder().decode(Catalog.self, from: data), saved.format == 1 {
+        if let data, let saved = try? JSONCoding.decode(Catalog.self, from: data), saved.format == 1 {
             // Reconcile all memberships with live sources before using a cache, including after restoration.
             titles = saved.terms
             published = saved

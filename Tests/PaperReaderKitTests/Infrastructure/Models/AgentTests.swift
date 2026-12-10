@@ -487,21 +487,22 @@ private actor TransientFailureTransport: HTTPTransport {
     #expect(await transport.attempts == 2)
 }
 
-@Test func onlyReadOnlyToolBatchesRunConcurrently() {
-    #expect(
-        AgentToolConcurrency.canRunConcurrently([
-            .init(id: "a", name: "search_library", arguments: "{}"),
-            .init(id: "b", name: "read_paper", arguments: "{}"),
-        ]))
-    #expect(
-        !AgentToolConcurrency.canRunConcurrently([
-            .init(id: "a", name: "search_library", arguments: "{}"),
-            .init(id: "b", name: "move_papers", arguments: "{}"),
-        ]))
-    #expect(
-        !AgentToolConcurrency.canRunConcurrently([
-            .init(id: "a", name: "search_library", arguments: "{}")
-        ]))
+@Test func readOnlyToolSetAndLocalOnlyUsageSerialization() throws {
+    #expect(AgentToolConcurrency.readOnlyTools.contains("search_library"))
+    #expect(AgentToolConcurrency.readOnlyTools.contains("read_paper"))
+    #expect(!AgentToolConcurrency.readOnlyTools.contains("move_papers"))
+
+    let msg = AgentMessage(
+        role: "assistant", content: "ok",
+        usage: StreamUsage(
+            promptTokens: 120, completionTokens: 40,
+            promptTokensDetails: .init(cachedTokens: 80),
+            completionTokensDetails: .init(reasoningTokens: 15)))
+    let data = try JSONEncoder().encode(msg)
+    let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(json["usage"] == nil)
+    #expect(msg.usage?.cachedTokens == 80)
+    #expect(msg.usage?.reasoningTokens == 15)
 }
 
 private actor ScriptedAgentLoopClient: AgentCompleting {

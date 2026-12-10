@@ -70,6 +70,7 @@ final class NoteReviewSession {
     private var cursor: NoteReviewCursor
     private var gate = BackgroundMaintenanceGate()
     @ObservationIgnored private var evaluatedRelationWatermarks: [UUID: Date] = [:]
+    @ObservationIgnored private var confirmedAIRevisionIDs: Set<UUID> = []
     private static let pageSize = 8
     /// Test seam: production uses the configured model service.
     @ObservationIgnored var reviewOverride: (@MainActor (ReaderModel, NoteReviewInput) async throws -> String)?
@@ -139,9 +140,6 @@ final class NoteReviewSession {
 
     func run(reader: ReaderModel, automatic: Bool, withModel: Bool) {
         guard !running, reader.loaded, !reader.busyAI, !reader.isImporting else { return }
-        #if os(iOS)
-            if automatic { guard reader.isActive else { return } }
-        #endif
         if automatic {
             guard enabled, !reader.memorySleep.running,
                 !withModel || !reader.modelSettings.model.isEmpty,
@@ -161,6 +159,7 @@ final class NoteReviewSession {
             }
             do {
                 await self.restoreCursor()
+                self.recordSurvivedAIRevisions(reader: reader)
                 let page = try await self.reviewTargets(reader: reader, cursor: self.cursor)
                 guard !page.targets.isEmpty else {
                     self.nextCheck = Date().addingTimeInterval(self.interval)
@@ -196,6 +195,21 @@ final class NoteReviewSession {
         if let data = try? JSONEncoder().encode(cursor) {
             try? await store.saveNoteReviewCursor(data)
             UserDefaults.standard.set(data, forKey: defaultsKey + ".cursor")
+        }
+    }
+
+    /// Positive-decay feedback: when a previous silent AI note revision has survived intact (neither
+    /// deleted nor rolled back) by the next review scan, decay any active `.noteRevisionRolledBack`
+    /// procedural penalty for that shelf.
+    private func recordSurvivedAIRevisions(reader: ReaderModel) {
+        let cutoff = cursor.date
+        for note in reader.state.readingNotes where note.deletedAt == nil {
+            guard let latest = note.revisions?.last, latest.author == .ai,
+                latest.modifiedAt <= cutoff,
+                confirmedAIRevisionIDs.insert(latest.id).inserted
+            else { continue }
+            let shelfID = reader.state.paperShelfIDs[note.paperID.uuidString]
+            reader.recordProceduralPositiveOutcome(.noteRevisionRolledBack, shelfID: shelfID, target: "note_review")
         }
     }
 

@@ -17,12 +17,7 @@ private struct ReaderContextMenu: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            #if os(macOS)
-                .overlay { ReaderSecondaryClick(action: present).accessibilityHidden(true) }
-            #else
-                .gesture(ReaderContextPress(action: present))
-                .gesture(ReaderContextTap(action: present))
-            #endif
+            .overlay { ReaderSecondaryClick(action: present).accessibilityHidden(true) }
             .accessibilityAction(named: Text(title)) {
                 location = nil
                 open = true

@@ -112,8 +112,11 @@ public struct AgentClient: AgentCompleting {
                         throw ReaderError.message("模型响应超过长度上限，未执行工具。")
                     }
                     guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
-                        decoded.choices.count == 1, let first = decoded.choices.first
+                        decoded.choices.count == 1, var first = decoded.choices.first
                     else { throw ReaderError.message("模型工具响应格式不兼容，请检查模型是否支持工具调用。") }
+                    if first.message.usage == nil, let usage = decoded.usage {
+                        first.message.usage = usage
+                    }
                     decodedChoice = first
                 } else {
                     decodedChoice = Response.Choice(message: AgentMessage(role: ""), finishReason: "")
@@ -247,6 +250,7 @@ public struct AgentClient: AgentCompleting {
             }
         }
         var choices: [Choice]
+        var usage: StreamUsage?
     }
     public static let knownToolNames: Set<String> = Set(Tool.definitions.map(\.function.name))
 

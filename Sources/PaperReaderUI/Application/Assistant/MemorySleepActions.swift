@@ -72,9 +72,6 @@ final class MemorySleepSession {
 
     func run(reader: ReaderModel, automatic: Bool, withModel: Bool) {
         guard !running, reader.loaded else { return }
-        #if os(iOS)
-            guard reader.isActive else { return }
-        #endif
         if automatic {
             guard !reader.state.memories.isEmpty, !reader.modelSettings.model.isEmpty else {
                 return

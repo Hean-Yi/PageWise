@@ -28,100 +28,25 @@ struct AgentPassageIndex: Codable {
     }
 }
 
-/// Normalization and postings are shared across queries for each unchanged paper. Raw blocks remain
-/// the citation authority, including version-specific IDs and the original excerpt.
-private struct IndexedPaper {
+/// Lightweight per-paper metadata held in RAM (~120 bytes/paper). Full passage prose and inverted
+/// postings stay on disk inside `LibraryFTSIndex` (`DerivedIndexes/search.sqlite`), saving
+/// 400 MB–1 GB of RAM on 500–2000 paper libraries.
+private struct IndexedPaperMeta {
     let title: String
     let foldedTitle: String
-    let pageCount: Int
-    let blocks: [TextBlock]
-    let pages: [PageArtifact]
-    let digest: String
-    var body = AgentPassageIndex()
-
-    init(_ paper: Paper, root: URL? = nil) throws {
-        digest = paper.digest
-        title = paper.title
-        foldedTitle = LibraryAgentSearch.fold(title)
-        pageCount = paper.pageCount
-        blocks = paper.blocks
-        pages = paper.readingPages
-        guard pageCount > 0 else { return }
-        let published = Set(pages.flatMap(\.blockIDs))
-        for block in blocks {
-            try Task.checkCancellation()
-            guard
-                (0..<pageCount).contains(block.sourcePage)
-                    || (block.sourcePage == -1 && (block.richContent != nil || published.contains(block.id)))
-            else { continue }
-            body.add(blockID: block.id, sourcePage: block.sourcePage >= 0 ? block.sourcePage : nil, text: block.text)
-        }
-        if body.passages.isEmpty, let root {
-            body = try PDFSearchPassages.load(paper, root: root)
-        }
-    }
-
-    func matches(_ paper: Paper) -> Bool {
-        digest == paper.digest && title == paper.title && pageCount == paper.pageCount && blocks == paper.blocks
-            && pages == paper.readingPages
-    }
-
-    func hit(for id: UUID, terms: Set<String>, identifier: String?) throws -> AgentSearchHit? {
-        if let identifier {
-            let inTitle = !SearchTermMatches.ranges(in: title, query: identifier).isEmpty
-            // Restrict literal checks to token posting candidates. A similarly named block
-            // from the same paper is not enough to claim a match for a specific identifier.
-            let positions = terms.compactMap { body.postings[$0] }.min { $0.count < $1.count } ?? []
-            var found: AgentPassageIndex.Passage?
-            var excerpt = ""
-            for position in positions {
-                try Task.checkCancellation()
-                let passage = body.passages[position]
-                if let match = SearchTermMatches.ranges(in: passage.text, query: identifier).first {
-                    let start =
-                        passage.text.index(match.lowerBound, offsetBy: -200, limitedBy: passage.text.startIndex)
-                        ?? passage.text.startIndex
-                    found = passage
-                    excerpt = String(passage.text[start...].prefix(1400))
-                    break
-                }
-            }
-            guard inTitle || found != nil else { return nil }
-            return AgentSearchHit(
-                paperID: id, title: title, blockID: found?.blockID,
-                sourcePage: found?.sourcePage.map { $0 + 1 }, excerpt: excerpt,
-                score: (inTitle ? 5 : 0) + (found == nil ? 0 : 1))
-        }
-        let titleScore = terms.filter { foldedTitle.contains($0) }.count * 5
-        var scores: [Int: Int] = [:]
-        for term in terms {
-            var matches: Set<Int> = []
-            for (word, positions) in body.postings {
-                try Task.checkCancellation()
-                if word.contains(term) { matches.formUnion(positions) }
-            }
-            for position in matches { scores[position, default: 0] += 1 }
-        }
-        let best = scores.max { lhs, rhs in
-            lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value
-        }
-        guard titleScore > 0 || best != nil else { return nil }
-        let block = best.flatMap { body.passages.indices.contains($0.key) ? body.passages[$0.key] : nil }
-        return AgentSearchHit(
-            paperID: id, title: title, blockID: block?.blockID,
-            sourcePage: block?.sourcePage.map { $0 + 1 },
-            excerpt: String((block?.text ?? "").prefix(1_400)), score: titleScore + (best?.value ?? 0))
-    }
+    let contentSignature: String
+    let leadBlockID: UUID?
+    let leadSourcePage: Int?
+    let leadExcerpt: String
 }
 
 public actor LibraryAgentSearchIndex {
-    private var entries: [UUID: IndexedPaper] = [:]
+    private var entries: [UUID: IndexedPaperMeta] = [:]
 
     private let root: URL?
 
     private let fts: LibraryFTSIndex
     private let semantic: SemanticPassageIndex
-    private var passages: [SemanticPassage]?
     private var generation: UInt64 = 0
 
     public init(
@@ -134,30 +59,98 @@ public actor LibraryAgentSearchIndex {
             namespace: "papers", minimumScore: minimumScore)
     }
 
-    private static func ftsFingerprint(for paper: Paper) -> String {
-        "\(paper.digest)|\(paper.title)|\(paper.blocks.count)|\(paper.pageCount)"
-    }
-
-    private func corpus() -> [SemanticPassage] {
-        if let passages { return passages }
-        var result = [SemanticPassage]()
-        for id in entries.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
-            guard let entry = entries[id] else { continue }
-            for (offset, passage) in entry.body.passages.enumerated() {
-                result.append(SemanticPassage(sourceID: id, chunk: offset, text: passage.text))
+    private static func contentSignature(for paper: Paper) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        func mix(_ value: UInt64) {
+            hash ^= value
+            hash &*= 1_099_511_628_211
+        }
+        func mixString(_ text: String) {
+            for byte in text.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            mix(0xFF)
+        }
+        mixString(paper.digest)
+        mixString(paper.title)
+        mix(UInt64(bitPattern: Int64(paper.pageCount)))
+        mix(UInt64(paper.blocks.count))
+        for block in paper.blocks {
+            mixString(block.id.uuidString)
+            mix(UInt64(bitPattern: Int64(block.sourcePage)))
+            mix(block.richContent != nil ? 1 : 0)
+            mixString(block.text)
+        }
+        mix(UInt64(paper.readingPages.count))
+        for page in paper.readingPages {
+            for blockID in page.blockIDs {
+                mixString(blockID.uuidString)
             }
         }
-        passages = result
+        return "\(paper.digest)|\(paper.blocks.count)|\(paper.pageCount)|\(String(hash, radix: 16))"
+    }
+
+    private static func extractPassages(
+        for paper: Paper, root: URL?
+    ) throws -> [(blockID: UUID?, sourcePage: Int?, text: String)] {
+        guard paper.pageCount > 0 else { return [] }
+        let published = Set(paper.readingPages.flatMap(\.blockIDs))
+        var result: [(blockID: UUID?, sourcePage: Int?, text: String)] = []
+        result.reserveCapacity(paper.blocks.count)
+        for block in paper.blocks {
+            try Task.checkCancellation()
+            guard
+                (0..<paper.pageCount).contains(block.sourcePage)
+                    || (block.sourcePage == -1 && (block.richContent != nil || published.contains(block.id)))
+            else { continue }
+            result.append(
+                (blockID: block.id, sourcePage: block.sourcePage >= 0 ? block.sourcePage : nil, text: block.text))
+        }
+        if result.isEmpty, let root {
+            let loaded = try PDFSearchPassages.load(paper, root: root)
+            result = loaded.passages.map { ($0.blockID, $0.sourcePage, $0.text) }
+        }
+        return result
+    }
+
+    private static func makeMeta(
+        for paper: Paper, signature: String,
+        lead: (blockID: UUID?, sourcePage: Int?, text: String)?
+    ) -> IndexedPaperMeta {
+        IndexedPaperMeta(
+            title: paper.title,
+            foldedTitle: LibraryAgentSearch.fold(paper.title),
+            contentSignature: signature,
+            leadBlockID: lead?.blockID,
+            leadSourcePage: lead?.sourcePage,
+            leadExcerpt: lead.map { String($0.text.prefix(400)) } ?? "")
+    }
+
+    private func buildCorpus(papersByID: [UUID: Paper]? = nil) -> [SemanticPassage] {
+        var result = [SemanticPassage]()
+        for id in entries.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            if let paper = papersByID?[id], !paper.blocks.isEmpty,
+                let extracted = try? Self.extractPassages(for: paper, root: nil), !extracted.isEmpty
+            {
+                for (offset, passage) in extracted.enumerated() {
+                    result.append(SemanticPassage(sourceID: id, chunk: offset, text: passage.text))
+                }
+            } else {
+                for (offset, passage) in fts.passages(for: id).enumerated() {
+                    result.append(SemanticPassage(sourceID: id, chunk: offset, text: passage.text))
+                }
+            }
+        }
         return result
     }
 
     public func warmVectors() async throws {
         guard await semantic.isAvailable() else { return }
-        try await semantic.prepare(corpus())
+        try await semantic.prepare(buildCorpus())
     }
 
     private func changed() {
-        passages = nil
         generation &+= 1
     }
 
@@ -165,13 +158,17 @@ public actor LibraryAgentSearchIndex {
     public func prepareIfAbsent(_ paper: Paper) throws {
         try Task.checkCancellation()
         guard entries[paper.id] == nil else { return }
-        let entry = try IndexedPaper(paper, root: root)
+        let signature = Self.contentSignature(for: paper)
+        if fts.isAvailable, fts.storedFingerprint(for: paper.id) == signature {
+            let lead = fts.passage(for: paper.id, chunk: 0).map { ($0.blockID, $0.sourcePage, $0.text) }
+            entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: lead)
+            changed()
+            return
+        }
+        let extracted = try Self.extractPassages(for: paper, root: root)
         try Task.checkCancellation()
-        entries[paper.id] = entry
-        fts.replace(
-            paperID: paper.id, title: entry.title,
-            passages: entry.body.passages.map { ($0.blockID, $0.sourcePage, $0.text) },
-            fingerprint: Self.ftsFingerprint(for: paper))
+        entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: extracted.first)
+        fts.replace(paperID: paper.id, title: paper.title, passages: extracted, fingerprint: signature)
         changed()
     }
 
@@ -184,28 +181,39 @@ public actor LibraryAgentSearchIndex {
 
     var indexedPaperIDs: Set<UUID> { Set(entries.keys) }
 
-    /// Pass a complete library snapshot. Deletions, edited source text and newly published passages are reconciled.
+    /// Pass a complete library snapshot. Deletions, edited source text and newly published passages
+    /// are reconciled in a single SQLite transaction.
     public func refresh(_ papers: [Paper]) throws {
         try Task.checkCancellation()
         let live = Set(papers.map(\.id))
         let staleIDs = Set(entries.keys).union(fts.allPaperIDs()).subtracting(live)
+        var didChange = false
         for id in staleIDs {
-            entries[id] = nil
-            fts.remove(paperID: id)
-            changed()
+            if entries.removeValue(forKey: id) != nil { didChange = true }
         }
+        var batchUpserts: [LibraryFTSIndex.BatchUpsert] = []
         for paper in papers {
             try Task.checkCancellation()
-            if entries[paper.id]?.matches(paper) != true {
-                let entry = try IndexedPaper(paper, root: root)
-                entries[paper.id] = entry
-                fts.replace(
-                    paperID: paper.id, title: entry.title,
-                    passages: entry.body.passages.map { ($0.blockID, $0.sourcePage, $0.text) },
-                    fingerprint: Self.ftsFingerprint(for: paper))
-                changed()
+            let signature = Self.contentSignature(for: paper)
+            if entries[paper.id]?.contentSignature == signature { continue }
+            if fts.isAvailable, fts.storedFingerprint(for: paper.id) == signature {
+                let lead = fts.passage(for: paper.id, chunk: 0).map { ($0.blockID, $0.sourcePage, $0.text) }
+                entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: lead)
+                didChange = true
+                continue
             }
+            let extracted = try Self.extractPassages(for: paper, root: root)
+            entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: extracted.first)
+            batchUpserts.append(
+                LibraryFTSIndex.BatchUpsert(
+                    paperID: paper.id, title: paper.title, passages: extracted, fingerprint: signature))
+            didChange = true
         }
+        if !staleIDs.isEmpty || !batchUpserts.isEmpty {
+            fts.replaceBatch(removing: Array(staleIDs), upserting: batchUpserts)
+            didChange = true
+        }
+        if didChange { changed() }
     }
 
     /// Unified three-way local retrieval fusing SQLite FTS5 BM25, 4-bit Core ML E5 semantic
@@ -243,6 +251,8 @@ public actor LibraryAgentSearchIndex {
             ? entries
             : entries.filter { !excludingPaperIDs.contains($0.key) }
         guard !eligibleEntries.isEmpty else { return [] }
+        let papersByID = Dictionary(
+            uniqueKeysWithValues: papers.filter { eligibleEntries[$0.id] != nil }.map { ($0.id, $0) })
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let identifier = SearchTermMatches.isIdentifierQuery(key) ? key : nil
         let latinTerms = Set(terms.filter { !$0.unicodeScalars.contains { $0.properties.isIdeographic } })
@@ -278,8 +288,9 @@ public actor LibraryAgentSearchIndex {
                 if !strictLatin.isEmpty {
                     merge(strictLatin)
                 } else {
-                    let exactFallback = try LibraryAgentSearch.rank(
-                        latinTerms, in: eligibleEntries, limit: bounded * 2, identifier: nil)
+                    let exactFallback = try scanFallback(
+                        terms: latinTerms, eligibleIDs: Set(eligibleEntries.keys), papersByID: papersByID,
+                        limit: bounded * 2, identifier: nil)
                     merge(
                         exactFallback.isEmpty
                             ? toAgentHits(fts.search(terms: latinTerms, requireAllTerms: false, limit: bounded * 2))
@@ -293,8 +304,9 @@ public actor LibraryAgentSearchIndex {
                 let shortCJK = cjkTerms.filter { $0.count < 3 }
                 if !shortCJK.isEmpty || trigramHits.isEmpty {
                     merge(
-                        try LibraryAgentSearch.rank(
-                            cjkTerms, in: eligibleEntries, limit: bounded * 2, identifier: nil))
+                        try scanFallback(
+                            terms: cjkTerms, eligibleIDs: Set(eligibleEntries.keys), papersByID: papersByID,
+                            limit: bounded * 2, identifier: nil))
                 }
             }
             lexical = combined.values.sorted {
@@ -302,8 +314,20 @@ public actor LibraryAgentSearchIndex {
                 return $0.paperID.uuidString < $1.paperID.uuidString
             }.prefix(bounded * 2).map { $0 }
         } else {
-            lexical = try LibraryAgentSearch.rank(
-                terms, in: eligibleEntries, limit: bounded * 2, identifier: identifier)
+            var candidateIDs = Set(eligibleEntries.keys)
+            if let identifier, fts.isAvailable {
+                let ftsCandidates = Set(fts.search(terms: terms, requireAllTerms: true, limit: 64).map(\.paperID))
+                    .intersection(candidateIDs)
+                let titleCandidates = Set(
+                    eligibleEntries.compactMap { id, meta in
+                        SearchTermMatches.ranges(in: meta.title, query: identifier).isEmpty ? nil : id
+                    })
+                let narrowed = ftsCandidates.union(titleCandidates)
+                if !narrowed.isEmpty { candidateIDs = narrowed }
+            }
+            lexical = try scanFallback(
+                terms: terms, eligibleIDs: candidateIDs, papersByID: papersByID,
+                limit: bounded * 2, identifier: identifier)
         }
         let revision = generation
         let semanticHits: [SemanticMatch]
@@ -321,7 +345,8 @@ public actor LibraryAgentSearchIndex {
                 semanticHits = []
             } else {
                 let rawHits = try await semantic.matches(
-                    query, passages: corpus(), allowed: Set(eligibleEntries.keys), limit: bounded * 2)
+                    query, passages: buildCorpus(papersByID: papersByID), allowed: Set(eligibleEntries.keys),
+                    limit: bounded * 2)
                 if revision != generation {
                     if allowRetryOnRefresh {
                         return try await searchInternal(
@@ -351,14 +376,13 @@ public actor LibraryAgentSearchIndex {
             })
         for hit in semanticHits {
             let key = hit.passage
-            guard let entry = eligibleEntries[key.sourceID], entry.body.passages.indices.contains(key.chunk) else {
-                continue
-            }
-            let passage = entry.body.passages[key.chunk]
+            guard let entry = eligibleEntries[key.sourceID] else { continue }
             if let old = byID[key.sourceID], old.blockID != nil || old.sourcePage != nil { continue }
+            let resolved = resolvePassage(paperID: key.sourceID, chunk: key.chunk, papersByID: papersByID)
+            let excerptText = resolved?.text ?? key.text
             byID[key.sourceID] = AgentSearchHit(
-                paperID: key.sourceID, title: entry.title, blockID: passage.blockID,
-                sourcePage: passage.sourcePage.map { $0 + 1 }, excerpt: String(passage.text.prefix(1400)),
+                paperID: key.sourceID, title: entry.title, blockID: resolved?.blockID,
+                sourcePage: resolved?.sourcePage.map { $0 + 1 }, excerpt: String(excerptText.prefix(1400)),
                 score: byID[key.sourceID]?.score ?? 1,
                 matchedLexical: lexicalSet.contains(key.sourceID), matchedSemantic: true)
         }
@@ -384,12 +408,11 @@ public actor LibraryAgentSearchIndex {
             graphRankedIDs.append(pid)
             if byID[pid] == nil {
                 let via = hit.viaRelations.map(\.displayTitle).joined(separator: " → ")
-                let leadExcerpt = entry.body.passages.first.map { String($0.text.prefix(400)) } ?? ""
                 let prefix = via.isEmpty ? "" : "（图谱关联：\(via)）"
                 byID[pid] = AgentSearchHit(
-                    paperID: pid, title: entry.title, blockID: entry.body.passages.first?.blockID,
-                    sourcePage: entry.body.passages.first?.sourcePage.map { $0 + 1 },
-                    excerpt: prefix + leadExcerpt, score: 1,
+                    paperID: pid, title: entry.title, blockID: entry.leadBlockID,
+                    sourcePage: entry.leadSourcePage.map { $0 + 1 },
+                    excerpt: prefix + entry.leadExcerpt, score: 1,
                     matchedLexical: false, matchedSemantic: false)
             }
         }
@@ -406,6 +429,52 @@ public actor LibraryAgentSearchIndex {
             k: 60)
         return fusedThreeWay.prefix(bounded).compactMap { byID[$0] }
     }
+
+    private func resolvePassage(
+        paperID: UUID, chunk: Int, papersByID: [UUID: Paper]
+    ) -> (blockID: UUID?, sourcePage: Int?, text: String)? {
+        if let paper = papersByID[paperID], !paper.blocks.isEmpty,
+            let extracted = try? Self.extractPassages(for: paper, root: nil),
+            extracted.indices.contains(chunk)
+        {
+            return extracted[chunk]
+        }
+        return fts.passage(for: paperID, chunk: chunk).map { ($0.blockID, $0.sourcePage, $0.text) }
+    }
+
+    /// Lightweight on-demand lexical scan used only when FTS5 cannot directly serve the query
+    /// (exact identifier lookups, <3-character CJK terms, or unavailable FTS). Does not retain any
+    /// in-memory inverted postings.
+    private func scanFallback(
+        terms: Set<String>, eligibleIDs: Set<UUID>, papersByID: [UUID: Paper], limit: Int, identifier: String?
+    ) throws -> [AgentSearchHit] {
+        var hits: [AgentSearchHit] = []
+        for id in eligibleIDs {
+            try Task.checkCancellation()
+            guard let meta = entries[id] else { continue }
+            let passages: [(blockID: UUID?, sourcePage: Int?, text: String)]
+            if let paper = papersByID[id], !paper.blocks.isEmpty {
+                passages = try Self.extractPassages(for: paper, root: nil)
+            } else if fts.isAvailable {
+                passages = fts.passages(for: id).map { ($0.blockID, $0.sourcePage, $0.text) }
+            } else if let paper = papersByID[id] {
+                passages = try Self.extractPassages(for: paper, root: root)
+            } else {
+                passages = []
+            }
+            if let hit = try LibraryAgentSearch.scorePassages(
+                paperID: id, title: meta.title, foldedTitle: meta.foldedTitle, passages: passages,
+                terms: terms, identifier: identifier)
+            {
+                hits.append(hit)
+            }
+        }
+        hits.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.paperID.uuidString < $1.paperID.uuidString
+        }
+        return Array(hits.prefix(limit))
+    }
 }
 
 public enum LibraryAgentSearch {
@@ -413,30 +482,92 @@ public enum LibraryAgentSearch {
     public static func search(_ query: String, papers: [Paper], limit: Int = 8) -> [AgentSearchHit] {
         let terms = terms(PaperCandidate.queryDOI(query) ?? query)
         guard !terms.isEmpty, limit > 0 else { return [] }
-        var entries: [UUID: IndexedPaper] = [:]
-        do {
-            for paper in papers { entries[paper.id] = try IndexedPaper(paper) }
-            let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            return try rank(
-                terms, in: entries, limit: limit, identifier: SearchTermMatches.isIdentifierQuery(key) ? key : nil)
-        } catch { return [] }
-    }
-
-    fileprivate static func rank(
-        _ terms: Set<String>, in entries: [UUID: IndexedPaper], limit: Int, identifier: String?
-    ) throws
-        -> [AgentSearchHit]
-    {
+        let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let identifier = SearchTermMatches.isIdentifierQuery(key) ? key : nil
         var hits: [AgentSearchHit] = []
-        for (id, entry) in entries {
-            try Task.checkCancellation()
-            if let hit = try entry.hit(for: id, terms: terms, identifier: identifier) { hits.append(hit) }
+        do {
+            for paper in papers {
+                try Task.checkCancellation()
+                let passages = Self.passages(for: paper)
+                if let hit = try scorePassages(
+                    paperID: paper.id, title: paper.title, foldedTitle: fold(paper.title), passages: passages,
+                    terms: terms, identifier: identifier)
+                {
+                    hits.append(hit)
+                }
+            }
+        } catch {
+            return []
         }
         hits.sort {
             if $0.score != $1.score { return $0.score > $1.score }
             return $0.paperID.uuidString < $1.paperID.uuidString
         }
         return Array(hits.prefix(limit))
+    }
+
+    private static func passages(for paper: Paper) -> [(blockID: UUID?, sourcePage: Int?, text: String)] {
+        guard paper.pageCount > 0 else { return [] }
+        let published = Set(paper.readingPages.flatMap(\.blockIDs))
+        var result: [(blockID: UUID?, sourcePage: Int?, text: String)] = []
+        for block in paper.blocks {
+            guard
+                (0..<paper.pageCount).contains(block.sourcePage)
+                    || (block.sourcePage == -1 && (block.richContent != nil || published.contains(block.id)))
+            else { continue }
+            result.append(
+                (blockID: block.id, sourcePage: block.sourcePage >= 0 ? block.sourcePage : nil, text: block.text))
+        }
+        return result
+    }
+
+    fileprivate static func scorePassages(
+        paperID: UUID, title: String, foldedTitle: String,
+        passages: [(blockID: UUID?, sourcePage: Int?, text: String)],
+        terms: Set<String>, identifier: String?
+    ) throws -> AgentSearchHit? {
+        if let identifier {
+            let inTitle = !SearchTermMatches.ranges(in: title, query: identifier).isEmpty
+            var found: (blockID: UUID?, sourcePage: Int?, text: String)?
+            var excerpt = ""
+            for passage in passages {
+                try Task.checkCancellation()
+                if let match = SearchTermMatches.ranges(in: passage.text, query: identifier).first {
+                    let start =
+                        passage.text.index(match.lowerBound, offsetBy: -200, limitedBy: passage.text.startIndex)
+                        ?? passage.text.startIndex
+                    found = passage
+                    excerpt = String(passage.text[start...].prefix(1_400))
+                    break
+                }
+            }
+            guard inTitle || found != nil else { return nil }
+            return AgentSearchHit(
+                paperID: paperID, title: title, blockID: found?.blockID,
+                sourcePage: found?.sourcePage.map { $0 + 1 }, excerpt: excerpt,
+                score: (inTitle ? 5 : 0) + (found == nil ? 0 : 1))
+        }
+        let titleScore = terms.filter { foldedTitle.contains($0) }.count * 5
+        var bestScore = 0
+        var bestIndex: Int?
+        for (index, passage) in passages.enumerated() {
+            try Task.checkCancellation()
+            let foldedBody = fold(passage.text)
+            var matched = 0
+            for term in terms where foldedBody.contains(term) {
+                matched += 1
+            }
+            if matched > bestScore {
+                bestScore = matched
+                bestIndex = index
+            }
+        }
+        guard titleScore > 0 || bestIndex != nil else { return nil }
+        let block = bestIndex.map { passages[$0] }
+        return AgentSearchHit(
+            paperID: paperID, title: title, blockID: block?.blockID,
+            sourcePage: block?.sourcePage.map { $0 + 1 },
+            excerpt: String((block?.text ?? "").prefix(1_400)), score: titleScore + bestScore)
     }
 
     fileprivate static func fold(_ text: String) -> String {

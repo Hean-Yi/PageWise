@@ -55,11 +55,6 @@ struct PDFSelectionTools: View {
                     forMainFrameOnly: true, in: .defaultClient))
             let web = WKWebView(frame: .zero, configuration: config)
             web.underPageBackgroundColor = .clear
-            #if os(iOS)
-                web.isOpaque = false
-                web.backgroundColor = .clear
-                web.scrollView.isScrollEnabled = false
-            #endif
             view = web
             web.loadHTMLString(
                 """
@@ -177,19 +172,11 @@ struct PDFSelectionTools: View {
         """#
 }
 
-#if os(macOS)
-    extension PDFPaletteHost: NSViewRepresentable {
-        func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.update(self) }
-        static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop() }
-    }
-#else
-    extension PDFPaletteHost: UIViewRepresentable {
-        func makeUIView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.update(self) }
-        static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop() }
-    }
-#endif
+extension PDFPaletteHost: NSViewRepresentable {
+    func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
+    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.update(self) }
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop() }
+}
 
 struct PDFSelectionToolsLayout: Layout {
     let anchor: CGRect

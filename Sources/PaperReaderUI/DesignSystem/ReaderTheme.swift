@@ -1,11 +1,6 @@
+import AppKit
 import CoreText
 import SwiftUI
-
-#if os(macOS)
-    import AppKit
-#else
-    import UIKit
-#endif
 
 enum ReaderTheme {
     static let accent = adaptive(light: 0x9F503A, dark: 0xE8A086)
@@ -34,30 +29,18 @@ enum ReaderTheme {
     }
 
     @MainActor private static let editorialDescriptor: CTFontDescriptor = {
-        #if os(macOS)
-            let system = NSFont.systemFont(ofSize: 17).fontDescriptor
-        #else
-            let system = UIFont.systemFont(ofSize: 17).fontDescriptor
-        #endif
+        let system = NSFont.systemFont(ofSize: 17).fontDescriptor
         let serif = (system.withDesign(.serif) ?? system) as CTFontDescriptor
         let songti = CTFontDescriptorCreateWithNameAndSize("STSongti-SC-Regular" as CFString, 0)
         return CTFontDescriptorCreateCopyWithAttributes(serif, [kCTFontCascadeListAttribute: [songti]] as CFDictionary)
     }()
 
     private static func adaptive(light: UInt32, dark: UInt32) -> Color {
-        #if os(macOS)
-            Color(
-                nsColor: NSColor(name: nil) { appearance in
-                    let rgb = components(appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light)
-                    return NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
-                })
-        #else
-            Color(
-                uiColor: UIColor { traits in
-                    let rgb = components(traits.userInterfaceStyle == .dark ? dark : light)
-                    return UIColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
-                })
-        #endif
+        Color(
+            nsColor: NSColor(name: nil) { appearance in
+                let rgb = components(appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light)
+                return NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+            })
     }
 
     private static func components(_ hex: UInt32) -> (red: CGFloat, green: CGFloat, blue: CGFloat) {

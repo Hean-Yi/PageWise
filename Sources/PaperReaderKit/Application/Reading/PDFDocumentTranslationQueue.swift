@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 
 public struct PDFDocumentTranslationProgress: Equatable, Sendable {
     public let pageCount: Int
@@ -64,6 +65,7 @@ public actor PDFDocumentTranslationQueue {
             progress.partialPages = 0
         }
         prioritize(pageIndex)
+        var cachedDocument: PDFDocument?
         while let index = priorityPage ?? remaining.first {
             try Task.checkCancellation()
             priorityPage = nil
@@ -80,10 +82,21 @@ public actor PDFDocumentTranslationQueue {
             progress.activePageIndex = index
             await onProgress(progress)
             try Task.checkCancellation()
-            // Capture only the sentence anchors. Release PDFKit objects and all rendered crops before awaiting I/O.
+            // Reuse a single `PDFDocument` across pages to avoid re-parsing the cross-reference
+            // table on every page, while still releasing per-page rendered crops in `autoreleasepool`.
+            let document: PDFDocument
+            if let opened = cachedDocument {
+                document = opened
+            } else {
+                guard let opened = PDFDocument(url: url) else {
+                    throw ReaderError.message("无法读取原始 PDF 的这一页。")
+                }
+                cachedDocument = opened
+                document = opened
+            }
             let sentences = try autoreleasepool {
                 try PDFSentenceExtractor.extractPage(
-                    url: url, pageIndex: index, illustrations: .translation, allowOCR: true
+                    document: document, pageIndex: index, illustrations: .translation, allowOCR: true
                 )
                 .paragraphSentences
             }

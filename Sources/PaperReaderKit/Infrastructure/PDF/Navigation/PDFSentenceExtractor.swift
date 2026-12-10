@@ -21,14 +21,34 @@ public enum PDFSentenceExtractor {
             allowOCR: allowOCR)
     }
 
+    /// Reuses an already-opened `PDFDocument` across multi-page workflows (e.g. full-document translation)
+    /// to avoid re-parsing the PDF cross-reference table on every page.
+    public static func extractPage(
+        document: PDFDocument, pageIndex: Int, includingIllustrations: Bool = false, allowOCR: Bool = false
+    ) throws -> PDFSentenceExtraction {
+        try extractPage(
+            document: document, pageIndex: pageIndex, illustrations: includingIllustrations ? .reading : .none,
+            allowOCR: allowOCR)
+    }
+
     enum IllustrationUse { case none, reading, translation }
 
     static func extractPage(
         url: URL, pageIndex: Int, illustrations: IllustrationUse, allowOCR: Bool = false
     ) throws -> PDFSentenceExtraction {
-        guard let document = PDFDocument(url: url), !document.isLocked,
-            (0..<document.pageCount).contains(pageIndex)
-        else { throw ReaderError.message("无法读取原始 PDF 的这一页。") }
+        guard let document = PDFDocument(url: url) else {
+            throw ReaderError.message("无法读取原始 PDF 的这一页。")
+        }
+        return try extractPage(
+            document: document, pageIndex: pageIndex, illustrations: illustrations, allowOCR: allowOCR)
+    }
+
+    static func extractPage(
+        document: PDFDocument, pageIndex: Int, illustrations: IllustrationUse, allowOCR: Bool = false
+    ) throws -> PDFSentenceExtraction {
+        guard !document.isLocked, (0..<document.pageCount).contains(pageIndex) else {
+            throw ReaderError.message("无法读取原始 PDF 的这一页。")
+        }
         defer { withExtendedLifetime(document) {} }
         guard let page = document.page(at: pageIndex) else {
             return PDFSentenceExtraction(sentences: [], notice: "本页无法读取，请检查原始 PDF。")

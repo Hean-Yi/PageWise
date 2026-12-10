@@ -1,11 +1,12 @@
 import Foundation
 import PaperReaderKit
 
-enum BibliographyMutation: Sendable {
+indirect enum BibliographyMutation: Sendable {
     case updatePaper(paperID: UUID, title: String?, metadata: BibliographicMetadata)
     case setTags(paperID: UUID, tags: [String])
     case addTags(paperIDs: [UUID], tags: [String])
     case removeTags(paperIDs: [UUID], tags: [String])
+    case batch([BibliographyMutation])
 
     @discardableResult
     func apply(to state: inout LibraryState) -> Bool {
@@ -36,6 +37,14 @@ enum BibliographyMutation: Sendable {
             for paperID in paperIDs where state.papers.contains(where: { $0.id == paperID }) {
                 state.removeTags(tags, from: paperID)
                 changed = true
+            }
+            return changed
+        case .batch(let mutations):
+            var changed = false
+            for mutation in mutations {
+                if mutation.apply(to: &state) {
+                    changed = true
+                }
             }
             return changed
         }
@@ -164,21 +173,20 @@ extension ReaderModel {
         }
         let baseDir = url.deletingLastPathComponent()
         var importedPDFs = 0
-        var enrichedExisting = 0
-        var taggedPapers = 0
+        var pendingEnrichedExisting = 0
+        var pendingTaggedPapers = 0
+        var batchMutations: [BibliographyMutation] = []
 
         for record in records {
             if let existing = matchPaper(for: record) {
                 var merged = record.metadata
                 if merged.citeKey == nil { merged.citeKey = existing.bibliographic?.citeKey }
                 if merged.abstractText == nil { merged.abstractText = existing.bibliographic?.abstractText }
-                let updated = await save(
-                    bibliographyMutation: .updatePaper(paperID: existing.id, title: record.title, metadata: merged))
-                if updated { enrichedExisting += 1 }
+                batchMutations.append(.updatePaper(paperID: existing.id, title: record.title, metadata: merged))
+                pendingEnrichedExisting += 1
                 if !record.tags.isEmpty {
-                    let tagged = await save(
-                        bibliographyMutation: .addTags(paperIDs: [existing.id], tags: record.tags))
-                    if tagged { taggedPapers += 1 }
+                    batchMutations.append(.addTags(paperIDs: [existing.id], tags: record.tags))
+                    pendingTaggedPapers += 1
                 }
                 continue
             }
@@ -186,17 +194,20 @@ extension ReaderModel {
                 let ids = await importURLs([pdfURL], selectAfterImport: false, shelfID: shelfID)
                 if let newID = ids.first {
                     importedPDFs += 1
-                    _ = await save(
-                        bibliographyMutation: .updatePaper(
-                            paperID: newID, title: record.title, metadata: record.metadata)
-                    )
+                    batchMutations.append(
+                        .updatePaper(paperID: newID, title: record.title, metadata: record.metadata))
                     if !record.tags.isEmpty {
-                        if await save(bibliographyMutation: .addTags(paperIDs: [newID], tags: record.tags)) {
-                            taggedPapers += 1
-                        }
+                        batchMutations.append(.addTags(paperIDs: [newID], tags: record.tags))
+                        pendingTaggedPapers += 1
                     }
                 }
             }
+        }
+        var enrichedExisting = 0
+        var taggedPapers = 0
+        if !batchMutations.isEmpty, await save(bibliographyMutation: .batch(batchMutations)) {
+            enrichedExisting = pendingEnrichedExisting
+            taggedPapers = pendingTaggedPapers
         }
         let summary = BibTeXImportSummary(
             totalRecords: records.count,

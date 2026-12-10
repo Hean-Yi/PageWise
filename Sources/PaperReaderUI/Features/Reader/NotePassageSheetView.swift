@@ -31,10 +31,8 @@ struct NotePassageSheetView: View {
             }
         }
         .padding(22).background(ReaderTheme.surface)
-        #if os(macOS)
-            .frame(width: 500)
-            .defaultFocus($searchFocused, true)
-        #endif
+        .frame(width: 500)
+        .defaultFocus($searchFocused, true)
     }
 
     private var title: String {

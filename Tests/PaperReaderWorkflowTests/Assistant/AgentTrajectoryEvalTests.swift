@@ -344,7 +344,9 @@ private func sseAnswer(_ text: String) throws -> String {
         },
         onCheckpoint: { _, _, _ in },
         onFinalAnswer: { response, _, _, _ in finalText = response.content ?? "" })
-    #expect(executedCount == 2)
+    // Second identical read-only call hits the session cache (avoiding duplicate execution)
+    // while still receiving loop_warning; third call trips the circuit breaker.
+    #expect(executedCount == 1)
     #expect(finalText == "已停止重复调用并直接给出总结。")
     let messages = await transport.recordedMessages
     #expect(messages.count == 4)
@@ -703,7 +705,8 @@ private func sseAnswer(_ text: String) throws -> String {
         onCheckpoint: { _, _, _ in },
         onFinalAnswer: { response, _, _, _ in finalText = response.content ?? "" })
 
-    #expect(executedCount == 3)
+    // Read-only session cache avoids re-executing the repeated A call while ping-pong detection still triggers.
+    #expect(executedCount == 2)
     #expect(finalText == "检测到交替循环后已直接总结。")
     let requests = await transport.recordedMessages
     #expect(requests.count == 5)

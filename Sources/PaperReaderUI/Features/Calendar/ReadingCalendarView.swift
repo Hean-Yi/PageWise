@@ -97,9 +97,7 @@ struct ReadingCalendarView: View {
             }
             .background(ReaderTheme.canvas)
             .tint(ReaderTheme.accent)
-            #if os(macOS)
-                .frame(minWidth: 380, minHeight: 250)
-            #endif
+            .frame(minWidth: 380, minHeight: 250)
         }
     }
 

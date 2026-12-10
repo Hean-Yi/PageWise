@@ -2,11 +2,7 @@ import SwiftUI
 
 extension ReaderTheme {
     static func iconTarget(_ desktopSize: CGFloat) -> CGFloat {
-        #if os(iOS)
-            max(desktopSize, 44)
-        #else
-            desktopSize
-        #endif
+        desktopSize
     }
 }
 

@@ -176,15 +176,10 @@ public enum BibTeXFormatter {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 4096 else { return [] }
         let tokens = trimmed.components(separatedBy: CharacterSet(charactersIn: "\n\r,;，； \t"))
-        var seen: Set<String> = []
-        var queries: [String] = []
-        for token in tokens {
+        let queries = tokens.deduplicatedCaseInsensitive { token in
             let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else { continue }
-            let found = extractArxivID(from: clean) ?? extractDOI(from: clean)
-            if let found, seen.insert(found.lowercased()).inserted {
-                queries.append(found)
-            }
+            guard !clean.isEmpty else { return nil }
+            return extractArxivID(from: clean) ?? extractDOI(from: clean)
         }
         if queries.isEmpty {
             if let arxiv = extractArxivID(from: trimmed) { return [arxiv] }
@@ -193,16 +188,20 @@ public enum BibTeXFormatter {
         return queries
     }
 
+    private static let arxivRegexes: [NSRegularExpression] = [
+        #"(?i)arxiv\.org/(?:abs|pdf|html)/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z\-]+(?:\.[A-Z]{2})?/[0-9]{7}(?:v\d+)?)"#,
+        #"(?i)\barxiv[:\s]+([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)"#,
+        #"^([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    private static let doiRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.\d{4,9}/[^\s\"<>\]\)]+)"#)
+
     public static func extractArxivID(from text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
-        let patterns = [
-            #"(?i)arxiv\.org/(?:abs|pdf|html)/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z\-]+(?:\.[A-Z]{2})?/[0-9]{7}(?:v\d+)?)"#,
-            #"(?i)\barxiv[:\s]+([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)"#,
-            #"^([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)$"#,
-        ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern),
-                let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        let fullRange = NSRange(text.startIndex..., in: text)
+        for regex in arxivRegexes {
+            if let match = regex.firstMatch(in: text, range: fullRange),
                 let range = Range(match.range(at: 1), in: text)
             {
                 return String(text[range])
@@ -212,9 +211,7 @@ public enum BibTeXFormatter {
     }
 
     public static func extractDOI(from text: String?) -> String? {
-        guard let text, !text.isEmpty else { return nil }
-        let pattern = #"(?i)(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.\d{4,9}/[^\s\"<>\]\)]+)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
+        guard let text, !text.isEmpty, let regex = doiRegex,
             let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
             let range = Range(match.range(at: 1), in: text)
         else { return nil }

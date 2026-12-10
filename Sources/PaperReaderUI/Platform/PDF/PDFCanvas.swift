@@ -1,21 +1,16 @@
+import AppKit
 import PDFKit
 import PaperReaderKit
 import SwiftUI
 
-#if os(macOS)
-    private typealias PDFInkColor = NSColor
-#else
-    private typealias PDFInkColor = UIColor
-#endif
-
 extension AnnotationColor {
-    fileprivate var pdfInk: PDFInkColor {
-        PDFInkColor(
+    fileprivate var pdfInk: NSColor {
+        NSColor(
             red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
             blue: CGFloat(rgb & 255) / 255, alpha: 1)
     }
     /// Notes made before PDF character anchors were recorded keep their original system ink.
-    fileprivate var legacyPDFInk: PDFInkColor {
+    fileprivate var legacyPDFInk: NSColor {
         switch self {
         case .yellow: .systemYellow
         case .red: .systemRed
@@ -29,10 +24,6 @@ extension AnnotationColor {
     }
 
 }
-
-#if os(iOS)
-    import PencilKit
-#endif
 
 struct PDFSelectionToolsAnchor: Equatable {
     let bounds: CGRect
@@ -126,49 +117,46 @@ struct PDFDisplayContext {
 @MainActor
 private final class ReaderPDFView: PDFView {
     var copyTextProvider: (() -> String?)?
+    var notePointer: ((CGPoint) -> Void)?
+    var dismissTools: (() -> Void)?
+    var observesNoteInput = false
+    private var clickStart: CGPoint?
+    private var eventMonitor: Any?
 
-    #if os(macOS)
-        var notePointer: ((CGPoint) -> Void)?
-        var dismissTools: (() -> Void)?
-        var observesNoteInput = false
-        private var clickStart: CGPoint?
-        private var eventMonitor: Any?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
-            eventMonitor = nil
-            guard window != nil else { return }
-            // PDFKit's inner document view handles mouse tracking itself. Observe this window's
-            // events without consuming them so text selection, links and scrolling keep working.
-            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown]) {
-                [weak self] event in
-                guard let self, let window = self.window,
-                    event.window === window, window.attachedSheet == nil
-                else { return event }
-                if event.type == .keyDown {
-                    if event.keyCode == 53 { self.dismissTools?() }
-                    return event
-                }
-                let point = self.convert(event.locationInWindow, from: nil)
-                let inside = self.visibleRect.contains(point)
-                if event.type == .leftMouseDown {
-                    let content = window.contentView
-                    let hit = content.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
-                    let inPDF = inside && (hit?.isDescendant(of: self) == true || hit === self)
-                    if !inside || inPDF { self.dismissTools?() }
-                    self.clickStart = self.observesNoteInput && inPDF && event.clickCount == 1 ? point : nil
-                } else {
-                    defer { self.clickStart = nil }
-                    guard inside, let start = self.clickStart, hypot(start.x - point.x, start.y - point.y) < 3 else {
-                        return event
-                    }
-                    if self.observesNoteInput { self.notePointer?(point) }
-                }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+        eventMonitor = nil
+        guard window != nil else { return }
+        // PDFKit's inner document view handles mouse tracking itself. Observe this window's
+        // events without consuming them so text selection, links and scrolling keep working.
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown]) {
+            [weak self] event in
+            guard let self, let window = self.window,
+                event.window === window, window.attachedSheet == nil
+            else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 { self.dismissTools?() }
                 return event
             }
+            let point = self.convert(event.locationInWindow, from: nil)
+            let inside = self.visibleRect.contains(point)
+            if event.type == .leftMouseDown {
+                let content = window.contentView
+                let hit = content.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
+                let inPDF = inside && (hit?.isDescendant(of: self) == true || hit === self)
+                if !inside || inPDF { self.dismissTools?() }
+                self.clickStart = self.observesNoteInput && inPDF && event.clickCount == 1 ? point : nil
+            } else {
+                defer { self.clickStart = nil }
+                guard inside, let start = self.clickStart, hypot(start.x - point.x, start.y - point.y) < 3 else {
+                    return event
+                }
+                if self.observesNoteInput { self.notePointer?(point) }
+            }
+            return event
         }
-    #endif
+    }
 
     override func copy(_ sender: Any?) {
         guard currentSelection != nil else { return }
@@ -177,47 +165,26 @@ private final class ReaderPDFView: PDFView {
     }
 }
 
-#if os(macOS)
-    private struct PlatformPDF: NSViewRepresentable {
-        let model: ReaderModel
-        let penEnabled: Bool
-        let focus: PDFDisplayContext
-        @Binding var selectionAnchor: PDFSelectionToolsAnchor?
-        @Binding var isLoadingDocument: Bool
-        func makeCoordinator() -> PDFCoordinator {
-            let coordinator = PDFCoordinator(model: model)
-            coordinator.selectionAnchorChanged = { if selectionAnchor != $0 { selectionAnchor = $0 } }
-            coordinator.loadingStateChanged = { if isLoadingDocument != $0 { isLoadingDocument = $0 } }
-            return coordinator
-        }
-        func makeNSView(context: Context) -> PDFView { context.coordinator.makeView() }
-        static func dismantleNSView(_ view: PDFView, coordinator: PDFCoordinator) {
-            coordinator.teardown(view)
-        }
-        func updateNSView(_ view: PDFView, context: Context) {
-            context.coordinator.update(view, penEnabled: false, focus: focus)
-        }
+private struct PlatformPDF: NSViewRepresentable {
+    let model: ReaderModel
+    let penEnabled: Bool
+    let focus: PDFDisplayContext
+    @Binding var selectionAnchor: PDFSelectionToolsAnchor?
+    @Binding var isLoadingDocument: Bool
+    func makeCoordinator() -> PDFCoordinator {
+        let coordinator = PDFCoordinator(model: model)
+        coordinator.selectionAnchorChanged = { if selectionAnchor != $0 { selectionAnchor = $0 } }
+        coordinator.loadingStateChanged = { if isLoadingDocument != $0 { isLoadingDocument = $0 } }
+        return coordinator
     }
-#else
-    private struct PlatformPDF: UIViewRepresentable {
-        let model: ReaderModel
-        let penEnabled: Bool
-        let focus: PDFDisplayContext
-        @Binding var selectionAnchor: PDFSelectionToolsAnchor?
-        @Binding var isLoadingDocument: Bool
-        func makeCoordinator() -> PDFCoordinator {
-            let coordinator = PDFCoordinator(model: model)
-            coordinator.selectionAnchorChanged = { if selectionAnchor != $0 { selectionAnchor = $0 } }
-            coordinator.loadingStateChanged = { if isLoadingDocument != $0 { isLoadingDocument = $0 } }
-            return coordinator
-        }
-        func makeUIView(context: Context) -> PDFView { context.coordinator.makeView() }
-        static func dismantleUIView(_ view: PDFView, coordinator: PDFCoordinator) { coordinator.detachSelectionTools() }
-        func updateUIView(_ view: PDFView, context: Context) {
-            context.coordinator.update(view, penEnabled: penEnabled, focus: focus)
-        }
+    func makeNSView(context: Context) -> PDFView { context.coordinator.makeView() }
+    static func dismantleNSView(_ view: PDFView, coordinator: PDFCoordinator) {
+        coordinator.teardown(view)
     }
-#endif
+    func updateNSView(_ view: PDFView, context: Context) {
+        context.coordinator.update(view, penEnabled: false, focus: focus)
+    }
+}
 
 @MainActor
 final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider {
@@ -235,10 +202,8 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
     private var renderedHighlights: [String: [Highlight]] = [:]
     private var highlightInk: [String: [PDFAnnotation]] = [:]
     private var lastAnnotationStateRevision: UInt64 = .max
-    #if os(macOS)
-        private var availableInkKeys: Set<String> = []
-        private var inkImageCache: [String: NSImage] = [:]
-    #endif
+    private var availableInkKeys: Set<String> = []
+    private var inkImageCache: [String: NSImage] = [:]
     private struct NoteLocation {
         let page: PDFPage
         let bounds: CGRect
@@ -250,10 +215,6 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
     private var revealedIllustrationID: String?
     var isUpdating = false
     var paperID: UUID?
-    #if os(iOS)
-        let toolPicker = PKToolPicker()
-        var canvases: [String: PKCanvasView] = [:]
-    #endif
 
     init(model: ReaderModel) { self.model = model }
     func makeView() -> PDFView {
@@ -264,22 +225,11 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
         view.displayDirection = .vertical
         view.displaysPageBreaks = false
         view.pageOverlayViewProvider = self
-        #if os(macOS)
-            view.acceptsDraggedFiles = false
-            view.backgroundColor = NSColor(ReaderTheme.canvas)
-        #else
-            view.backgroundColor = UIColor.secondarySystemBackground
-        #endif
+        view.acceptsDraggedFiles = false
+        view.backgroundColor = NSColor(ReaderTheme.canvas)
         self.view = view
-        #if os(macOS)
-            view.notePointer = { [weak self] point in self?.openNote(at: point) }
-            view.dismissTools = { [weak self] in self?.dismissSelectionTools() }
-        #else
-            let tap = UITapGestureRecognizer(target: self, action: #selector(tappedPDF(_:)))
-            tap.cancelsTouchesInView = false
-            tap.delegate = self
-            view.addGestureRecognizer(tap)
-        #endif
+        view.notePointer = { [weak self] point in self?.openNote(at: point) }
+        view.dismissTools = { [weak self] in self?.dismissSelectionTools() }
         NotificationCenter.default.addObserver(
             self, selector: #selector(selectionChanged), name: .PDFViewSelectionChanged, object: view)
         NotificationCenter.default.addObserver(
@@ -312,13 +262,6 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
             renderedHighlights = [:]
             highlightInk = [:]
             noteAnnotations = [:]
-            #if os(iOS)
-                for canvas in canvases.values {
-                    toolPicker.setVisible(false, forFirstResponder: canvas)
-                    toolPicker.removeObserver(canvas)
-                }
-                canvases = [:]
-            #endif
             return
         }
         let urls = model.pageURLs
@@ -339,10 +282,6 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
             renderedHighlights = [:]
             highlightInk = [:]
             noteAnnotations = [:]
-            #if os(iOS)
-                for canvas in canvases.values { toolPicker.removeObserver(canvas) }
-                canvases = [:]
-            #endif
             loadTask = Task { @MainActor [weak self] in
                 do {
                     let loaded = try await PDFDisplayDocument.load(urls: urls, expectedPageCount: expectedKeys.count)
@@ -378,27 +317,18 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
         let document = loaded.document
         displayedDocument = loaded
         view.document = document
-        #if os(macOS)
-            NotificationCenter.default.removeObserver(
-                self, name: NSScrollView.didLiveScrollNotification, object: nil)
-            if let scroll = view.documentView?.enclosingScrollView {
-                NotificationCenter.default.addObserver(
-                    self, selector: #selector(originalScrolled), name: NSScrollView.didLiveScrollNotification,
-                    object: scroll)
-            }
-        #else
-            if let scroll = view.documentView?.superview as? UIScrollView {
-                scroll.panGestureRecognizer.removeTarget(self, action: #selector(originalScrolled))
-                scroll.panGestureRecognizer.addTarget(self, action: #selector(originalScrolled))
-            }
-        #endif
+        NotificationCenter.default.removeObserver(
+            self, name: NSScrollView.didLiveScrollNotification, object: nil)
+        if let scroll = view.documentView?.enclosingScrollView {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(originalScrolled), name: NSScrollView.didLiveScrollNotification,
+                object: scroll)
+        }
         renderedHighlights = [:]
         highlightInk = [:]
         noteAnnotations = [:]
         lastAnnotationStateRevision = .max
-        #if os(macOS)
-            reloadAvailableInkKeys(for: currentPaperID)
-        #endif
+        reloadAvailableInkKeys(for: currentPaperID)
         if model.jumpPage == nil,
             let page = document.page(at: min(oldPage, max(0, document.pageCount - 1)))
         {
@@ -415,10 +345,8 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
             updateHighlights(in: document)
             updateNotes(in: document)
         }
-        #if os(macOS)
-            (view as? ReaderPDFView)?.observesNoteInput =
-                isVisible && (!noteAnnotations.isEmpty || !renderedHighlights.isEmpty)
-        #endif
+        (view as? ReaderPDFView)?.observesNoteInput =
+            isVisible && (!noteAnnotations.isEmpty || !renderedHighlights.isEmpty)
         if isVisible, let index = model.jumpPage, let page = view.document?.page(at: index) {
             let outline = model.jumpOutlineItem
             view.clearSelection()
@@ -460,16 +388,6 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
             }
             revealedIllustrationID = focus.illustration?.id
         }
-        #if os(iOS)
-            for canvas in canvases.values { canvas.isUserInteractionEnabled = penEnabled }
-            if let current = view.currentPage, let document = view.document {
-                let n = document.index(for: current)
-                if keys.indices.contains(n), let canvas = canvases[keys[n]] {
-                    toolPicker.setVisible(penEnabled, forFirstResponder: canvas)
-                    if penEnabled { canvas.becomeFirstResponder() } else { canvas.resignFirstResponder() }
-                }
-            }
-        #endif
     }
 
     /// Keep the PDF's own ink intact. Rebuild changed pages so a partial erase or recolor can expose earlier marks.
@@ -553,7 +471,7 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
                     guard !box.isEmpty else { continue }
                     let ink = PDFHighlightCoverage.uncovered(box, by: existingUnderlines[index] ?? []).map { rect in
                         let annotation = PDFAnnotation(bounds: rect, forType: .underline, withProperties: nil)
-                        annotation.color = PDFInkColor.systemBrown
+                        annotation.color = NSColor.systemBrown
                         page.addAnnotation(annotation)
                         return annotation
                     }
@@ -586,21 +504,11 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
         return true
     }
 
-    #if os(iOS)
-        @objc private func tappedPDF(_ gesture: UITapGestureRecognizer) {
-            if gesture.state == .ended, let view { openNote(at: gesture.location(in: view)) }
-        }
-    #endif
-
     /// Embedded multi-line PDF markup can have one large bounding box and several separate glyph quads.
     private static func markupBounds(_ annotation: PDFAnnotation) -> [CGRect] {
         guard let values = annotation.quadrilateralPoints, !values.isEmpty, values.count.isMultiple(of: 4)
         else { return [annotation.bounds] }
-        #if os(macOS)
-            let points = values.map(\.pointValue)
-        #else
-            let points = values.map(\.cgPointValue)
-        #endif
+        let points = values.map(\.pointValue)
         let bounds = annotation.bounds
         return stride(from: 0, to: points.count, by: 4).map { start in
             let quad = points[start..<(start + 4)]
@@ -651,14 +559,10 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
             model.status = "跨页选择暂按第一页记录；请逐页划线以保留准确位置"
         } else if !ranges.isEmpty && !rects.isEmpty && !penEnabled && selectionAnchorChanged != nil {
             selectionToolsTask = Task { @MainActor [weak self, weak view] in
-                #if os(macOS)
-                    // PDFKit tracks the mouse in its own document subview and may update the selection on every drag.
-                    while NSEvent.pressedMouseButtons & 1 != 0 {
-                        do { try await Task.sleep(for: .milliseconds(35)) } catch { return }
-                    }
-                #else
-                    do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
-                #endif
+                // PDFKit tracks the mouse in its own document subview and may update the selection on every drag.
+                while NSEvent.pressedMouseButtons & 1 != 0 {
+                    do { try await Task.sleep(for: .milliseconds(35)) } catch { return }
+                }
                 guard !Task.isCancelled, let self, let view, isVisible, !penEnabled,
                     let paperID, paperID == model.selectedPaperID, keys == model.pageKeys,
                     view.currentSelection != nil, model.selectionPage == pageIndex,
@@ -669,11 +573,7 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
                         view.convert($0.bounds(for: page), from: page).intersection(view.bounds)
                     }).first(where: { !$0.isNull && !$0.isEmpty })
                 else { return }
-                #if os(macOS)
-                    let y = view.isFlipped ? area.minY - view.bounds.minY : view.bounds.maxY - area.maxY
-                #else
-                    let y = area.minY - view.bounds.minY
-                #endif
+                let y = view.isFlipped ? area.minY - view.bounds.minY : view.bounds.maxY - area.maxY
                 let bounds = CGRect(x: area.minX - view.bounds.minX, y: y, width: area.width, height: area.height)
                 selectionAnchorChanged?(
                     .init(bounds: bounds, paperID: paperID, page: pageIndex, ranges: ranges, text: captured))
@@ -717,107 +617,47 @@ final class PDFCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider
         return model.root.appendingPathComponent("Papers/\(paperID.uuidString)/Ink/\(key).\(ext)")
     }
 
-    #if os(macOS)
-        func teardown(_ view: PDFView) {
-            loadTask?.cancel()
-            loadTask = nil
-            loadGeneration &+= 1
-            detachSelectionTools()
-            NotificationCenter.default.removeObserver(self)
-            view.document = nil
-            displayedDocument = nil
-            availableInkKeys.removeAll()
-            inkImageCache.removeAll()
-        }
+    func teardown(_ view: PDFView) {
+        loadTask?.cancel()
+        loadTask = nil
+        loadGeneration &+= 1
+        detachSelectionTools()
+        NotificationCenter.default.removeObserver(self)
+        view.document = nil
+        displayedDocument = nil
+        availableInkKeys.removeAll()
+        inkImageCache.removeAll()
+    }
 
-        private func reloadAvailableInkKeys(for paperID: UUID) {
-            inkImageCache.removeAll()
-            let dir = model.root.appendingPathComponent("Papers/\(paperID.uuidString)/Ink", isDirectory: true)
-            let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-            availableInkKeys = Set(
-                files.compactMap { name -> String? in
-                    guard name.hasSuffix(".png") else { return nil }
-                    return String(name.dropLast(4))
-                })
-        }
+    private func reloadAvailableInkKeys(for paperID: UUID) {
+        inkImageCache.removeAll()
+        let dir = model.root.appendingPathComponent("Papers/\(paperID.uuidString)/Ink", isDirectory: true)
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        availableInkKeys = Set(
+            files.compactMap { name -> String? in
+                guard name.hasSuffix(".png") else { return nil }
+                return String(name.dropLast(4))
+            })
+    }
 
-        func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> NSView? {
-            guard let index = view.document?.index(for: page), keys.indices.contains(index) else { return nil }
-            let key = keys[index]
-            guard availableInkKeys.contains(key) else { return nil }
-            let image: NSImage
-            if let cached = inkImageCache[key] {
-                image = cached
-            } else if let url = inkURL(key, ext: "png"), let loaded = NSImage(contentsOf: url) {
-                if inkImageCache.count >= 24 { inkImageCache.removeAll() }
-                inkImageCache[key] = loaded
-                image = loaded
-            } else {
-                availableInkKeys.remove(key)
-                return nil
-            }
-            let imageView = NSImageView(frame: page.bounds(for: .mediaBox))
-            imageView.image = image
-            imageView.imageScaling = .scaleAxesIndependently
-            return imageView
+    func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> NSView? {
+        guard let index = view.document?.index(for: page), keys.indices.contains(index) else { return nil }
+        let key = keys[index]
+        guard availableInkKeys.contains(key) else { return nil }
+        let image: NSImage
+        if let cached = inkImageCache[key] {
+            image = cached
+        } else if let url = inkURL(key, ext: "png"), let loaded = NSImage(contentsOf: url) {
+            if inkImageCache.count >= 24 { inkImageCache.removeAll() }
+            inkImageCache[key] = loaded
+            image = loaded
+        } else {
+            availableInkKeys.remove(key)
+            return nil
         }
-    #else
-        func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
-            guard let index = view.document?.index(for: page), keys.indices.contains(index) else { return nil }
-            let key = keys[index]
-            if let canvas = canvases[key] { return canvas }
-            let canvas = PKCanvasView(frame: page.bounds(for: .mediaBox))
-            canvas.backgroundColor = .clear
-            canvas.isOpaque = false
-            canvas.isScrollEnabled = false
-            canvas.drawingPolicy = .pencilOnly
-            canvas.isUserInteractionEnabled = penEnabled
-            canvas.tool = PKInkingTool(.pen, color: .systemTeal, width: 2)
-            if let url = inkURL(key, ext: "drawing"), let data = try? Data(contentsOf: url),
-                let drawing = try? PKDrawing(data: data)
-            {
-                canvas.drawing = drawing
-            }
-            canvas.delegate = self
-            canvases[key] = canvas
-            toolPicker.addObserver(canvas)
-            return canvas
-        }
-        func pdfView(_ pdfView: PDFView, willDisplayOverlayView overlayView: UIView, for page: PDFPage) {
-            if penEnabled, let canvas = overlayView as? PKCanvasView {
-                toolPicker.setVisible(true, forFirstResponder: canvas)
-                canvas.becomeFirstResponder()
-            }
-        }
-    #endif
+        let imageView = NSImageView(frame: page.bounds(for: .mediaBox))
+        imageView.image = image
+        imageView.imageScaling = .scaleAxesIndependently
+        return imageView
+    }
 }
-
-#if os(iOS)
-    extension PDFCoordinator: PKCanvasViewDelegate {
-        func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-            guard let key = canvases.first(where: { $0.value === canvasView })?.key,
-                let drawingURL = inkURL(key, ext: "drawing"), let imageURL = inkURL(key, ext: "png")
-            else { return }
-            do {
-                try FileManager.default.createDirectory(
-                    at: drawingURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try canvasView.drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
-                let image = canvasView.drawing.image(from: canvasView.bounds, scale: 2)
-                if let png = image.pngData() { try png.write(to: imageURL, options: .atomic) }
-                model.touch()
-            } catch { model.message = "手写批注保存失败：\(error.localizedDescription)" }
-        }
-    }
-#endif
-
-#if os(iOS)
-    extension PDFCoordinator: UIGestureRecognizerDelegate {
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            isVisible && (!renderedHighlights.isEmpty || !noteAnnotations.isEmpty) && !penEnabled
-        }
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool { true }
-    }
-#endif

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 /// Model summaries are derivative. Every input in the model call must still be valid.
 public struct MemorySleepEdition: Codable, Equatable, Sendable {
@@ -68,6 +69,14 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
 
     public init() {}
 
+    private static let sortedKeyEncoderLock = OSAllocatedUnfairLock<JSONEncoder>(
+        uncheckedState: {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            return encoder
+        }())
+    private static let reportDecoderLock = OSAllocatedUnfairLock<JSONDecoder>(uncheckedState: JSONDecoder())
+
     static func signature(_ item: MemoryItem) throws -> Data {
         // Recall telemetry (`lastRecalledAt`, `recallCount`) and Sleep-applied supersedence fields
         // (`invalidAt`, `supersededBy`) are lifecycle metadata, not reader content revisions.
@@ -77,9 +86,8 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
         normalized.recallCount = nil
         normalized.invalidAt = nil
         normalized.supersededBy = nil
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        return Data(SHA256.hash(data: try encoder.encode(normalized)))
+        let encoded = try sortedKeyEncoderLock.withLockUnchecked { try $0.encode(normalized) }
+        return Data(SHA256.hash(data: encoded))
     }
 
     public func liveConnections(for items: [MemoryItem]) -> [Connection] {
@@ -227,9 +235,9 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
                 try? await semantic.prepare(passages)
             }
             let allowedEarlier = Set(earlier.map(\.id))
-            // Query per changed item and fuse via RRF so unrelated topics in the same batch do not
-            // smear into a single averaged embedding vector.
-            for item in changed.prefix(12) {
+            // Query per changed item across the full batch (up to 20) and fuse via RRF so unrelated
+            // topics in the same batch do not smear into a single averaged embedding vector.
+            for item in changed {
                 let query = String(item.text.prefix(400))
                 let matches =
                     (try? await semantic.matches(
@@ -312,7 +320,7 @@ public struct MemorySleepEdition: Codable, Equatable, Sendable {
             let retire: [[UUID]]?
         }
         guard let jsonData = Self.extractJSONObject(from: response),
-            let parsed = try? JSONDecoder().decode(Report.self, from: jsonData)
+            let parsed = Self.reportDecoderLock.withLockUnchecked({ try? $0.decode(Report.self, from: jsonData) })
         else {
             finishReview(batch, accepted: false)
             return
@@ -403,6 +411,13 @@ public actor MemorySleepStore {
 
     private let store: LibraryStore
     private let semantic: SemanticPassageIndex?
+    private let decoder = JSONDecoder()
+    private let encoder = JSONEncoder()
+    private let iso8601Encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }()
     public init(store: LibraryStore, semantic: SemanticPassageIndex? = nil) {
         self.store = store
         self.semantic = semantic
@@ -411,7 +426,7 @@ public actor MemorySleepStore {
 
     public func load() async throws -> MemorySleepEdition {
         guard let data = try await store.readResearchCheckpoint(.sleep),
-            let edition = try? JSONDecoder().decode(MemorySleepEdition.self, from: data)
+            let edition = try? decoder.decode(MemorySleepEdition.self, from: data)
         else { return MemorySleepEdition() }
         return edition
     }
@@ -425,11 +440,11 @@ public actor MemorySleepStore {
         guard let (_, revision) = await store.committedResearchState() else { return nil }
         let previousBytes = try await store.readResearchCheckpoint(.sleep)
         guard let previousBytes,
-            var edition = try? JSONDecoder().decode(MemorySleepEdition.self, from: previousBytes)
+            var edition = try? decoder.decode(MemorySleepEdition.self, from: previousBytes)
         else { return nil }
         let reverted = edition.undoableSupersededPairs
         guard edition.undoLastConsolidation() else { return nil }
-        let payload = try JSONEncoder().encode(edition)
+        let payload = try encoder.encode(edition)
         guard
             try await store.publishResearchCheckpoint(
                 payload, revision: revision, table: .sleep, previousPayload: previousBytes)
@@ -441,7 +456,7 @@ public actor MemorySleepStore {
         guard let (state, revision) = await store.committedResearchState() else { return MemorySleepEdition() }
         let previousBytes = try await store.readResearchCheckpoint(.sleep)
         let previous =
-            previousBytes.flatMap { try? JSONDecoder().decode(MemorySleepEdition.self, from: $0) }
+            previousBytes.flatMap { try? decoder.decode(MemorySleepEdition.self, from: $0) }
             ?? MemorySleepEdition()
         var edition = previous
         let items = MemorySleepEdition.eligible(state)
@@ -455,14 +470,12 @@ public actor MemorySleepStore {
             }
             let ids = Set(batch.map(\.id))
             let prior = Array(edition.connections.filter { Set($0.members).isSubset(of: ids) }.prefix(12))
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
             let active = prior.map { connection in
                 var visible = connection
                 visible.inputs = nil
                 return visible
             }
-            let input = try encoder.encode(Input(records: batch, active: active))
+            let input = try iso8601Encoder.encode(Input(records: batch, active: active))
             let dependencies = ids.union(prior.flatMap { $0.inputs ?? $0.members })
             let versions = try Dictionary(
                 uniqueKeysWithValues: items.filter { dependencies.contains($0.id) }.map {
@@ -473,7 +486,7 @@ public actor MemorySleepStore {
         }
         try Task.checkCancellation()
         if edition != previous {
-            let payload = try JSONEncoder().encode(edition)
+            let payload = try encoder.encode(edition)
             guard
                 try await store.publishResearchCheckpoint(
                     payload, revision: revision, table: .sleep, previousPayload: previousBytes)

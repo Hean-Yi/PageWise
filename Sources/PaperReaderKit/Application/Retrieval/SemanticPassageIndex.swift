@@ -46,12 +46,41 @@ public struct SemanticMatch: Sendable {
 /// One instance per library and evidence class. The caller supplies the full authoritative
 /// corpus, then restricts eligible sources for this query. SQLite never supplies source prose.
 public actor SemanticPassageIndex {
+    /// Compact fixed-size key (`sourceID + chunk + text length + dual 64-bit content hashes`)
+    /// so the fingerprint lookup table never retains or hashes full passage strings as dictionary keys.
+    private struct PassageKey: Hashable, Sendable {
+        let sourceID: UUID
+        let chunk: Int
+        let byteCount: Int
+        let fnvHash: UInt64
+        let mixHash: UInt64
+
+        init(_ passage: SemanticPassage) {
+            self.sourceID = passage.sourceID
+            self.chunk = passage.chunk
+            var count = 0
+            var h1: UInt64 = 14_695_981_039_346_656_037
+            var h2: UInt64 = 5_381
+            for byte in passage.text.utf8 {
+                let b = UInt64(byte)
+                h1 ^= b
+                h1 &*= 1_099_511_628_211
+                h2 = ((h2 &<< 5) &+ h2) ^ b
+                count += 1
+            }
+            self.byteCount = count
+            self.fnvHash = h1
+            self.mixHash = h2
+        }
+    }
+
     private let encoder: (any SemanticTextEncoder)?
     private let disk: SemanticVectorCache?
     private let writer = UUID().uuidString
     private var opened = false
     private var passages: [SemanticPassage] = []
-    private var keys: [SemanticPassage: Data] = [:]
+    private var passageKeys: [Data] = []
+    private var keys: [PassageKey: Data] = [:]
     private var vectors = SemanticVectorMatrix()
     /// Matrix row per entry of `passages` (`-1` until encoded) and its source ordinal.
     private var passageRows: [Int] = []
@@ -91,12 +120,20 @@ public actor SemanticPassageIndex {
         }
         generation &+= 1
         passages = next
-        var wanted: [SemanticPassage: Data] = [:]
+        var wanted: [PassageKey: Data] = [:]
+        wanted.reserveCapacity(next.count)
+        var nextKeys: [Data] = []
+        nextKeys.reserveCapacity(next.count)
         for p in next {
-            wanted[p] =
-                keys[p] ?? Data(SHA256.hash(data: Data("\(encoderID)/v1/\(p.sourceID)/\(p.chunk)/\(p.text)".utf8)))
+            let pKey = PassageKey(p)
+            let fingerprint =
+                keys[pKey] ?? wanted[pKey]
+                ?? Data(SHA256.hash(data: Data("\(encoderID)/v1/\(p.sourceID)/\(p.chunk)/\(p.text)".utf8)))
+            wanted[pKey] = fingerprint
+            nextKeys.append(fingerprint)
         }
         keys = wanted
+        passageKeys = nextKeys
         let stale = Set(vectors.keys).subtracting(wanted.values)
         if !stale.isEmpty {
             for key in stale { vectors.remove(key) }
@@ -157,7 +194,7 @@ public actor SemanticPassageIndex {
     }
 
     private func fill(_ encoder: any SemanticTextEncoder, generation version: UInt64) async throws {
-        let missing = passages.filter { keys[$0].map(vectors.contains) != true }
+        let missingIndices = passages.indices.filter { !vectors.contains(passageKeys[$0]) }
         var pendingDiskAdditions: [Data: [Float]] = [:]
         let diskFlushThreshold = 64
         defer {
@@ -165,18 +202,19 @@ public actor SemanticPassageIndex {
                 try? disk?.update(adding: pendingDiskAdditions, removing: [], writer: writer)
             }
         }
-        for start in stride(from: 0, to: missing.count, by: 4) {
+        for start in stride(from: 0, to: missingIndices.count, by: 4) {
             try Task.checkCancellation()
             guard version == generation else { return }
-            let batch = missing[start..<min(start + 4, missing.count)].filter {
-                keys[$0].map(vectors.contains) != true
+            let batchIndices = missingIndices[start..<min(start + 4, missingIndices.count)].filter {
+                !vectors.contains(passageKeys[$0])
             }
-            guard !batch.isEmpty else { continue }
-            let output = try await encoder.encode(batch.map(\.text), as: .passage)
+            guard !batchIndices.isEmpty else { continue }
+            let output = try await encoder.encode(batchIndices.map { passages[$0].text }, as: .passage)
             try Task.checkCancellation()
-            guard version == generation, output.count == batch.count else { return }
-            for (passage, raw) in zip(batch, output) {
-                guard let key = keys[passage], let unit = Self.unit(raw), vectors.insert(key, unit) else { continue }
+            guard version == generation, output.count == batchIndices.count else { return }
+            for (index, raw) in zip(batchIndices, output) {
+                let key = passageKeys[index]
+                guard let unit = Self.unit(raw), vectors.insert(key, unit) else { continue }
                 pendingDiskAdditions[key] = unit
             }
             rowsDirty = true
@@ -201,7 +239,7 @@ public actor SemanticPassageIndex {
             sourceIDs.append(p.sourceID)
             return sourceIDs.count - 1
         }
-        passageRows = passages.map { keys[$0].flatMap(vectors.row(of:)) ?? -1 }
+        passageRows = passageKeys.map { vectors.row(of: $0) ?? -1 }
         readyKeys = keys.values.reduce(into: 0) { count, key in
             if vectors.contains(key) { count += 1 }
         }

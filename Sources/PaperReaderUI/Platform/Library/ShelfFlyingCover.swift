@@ -1,3 +1,4 @@
+import AppKit
 import PaperReaderKit
 import QuartzCore
 import SwiftUI
@@ -12,25 +13,14 @@ struct ShelfFlyingCover {
     let ready: (Bool) -> Void
 }
 
-#if os(macOS)
-    extension ShelfFlyingCover: NSViewRepresentable {
-        func makeNSView(context: Context) -> ShelfCoverCanvas { ShelfCoverCanvas(frame: .zero) }
-        func updateNSView(_ view: ShelfCoverCanvas, context: Context) {
-            view.configure(self, displayScale: context.environment.displayScale)
-        }
+extension ShelfFlyingCover: NSViewRepresentable {
+    func makeNSView(context: Context) -> ShelfCoverCanvas { ShelfCoverCanvas(frame: .zero) }
+    func updateNSView(_ view: ShelfCoverCanvas, context: Context) {
+        view.configure(self, displayScale: context.environment.displayScale)
     }
-    typealias ShelfCoverBaseView = NSView
-#else
-    extension ShelfFlyingCover: UIViewRepresentable {
-        func makeUIView(context: Context) -> ShelfCoverCanvas { ShelfCoverCanvas(frame: .zero) }
-        func updateUIView(_ view: ShelfCoverCanvas, context: Context) {
-            view.configure(self, displayScale: context.environment.displayScale)
-        }
-    }
-    typealias ShelfCoverBaseView = UIView
-#endif
+}
 
-@MainActor final class ShelfCoverCanvas: ShelfCoverBaseView {
+@MainActor final class ShelfCoverCanvas: NSView {
     private struct Artwork: Equatable {
         let digest: String
         let title: String
@@ -56,42 +46,24 @@ struct ShelfFlyingCover {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        #if os(macOS)
-            // Use an explicitly hosted, y-up layer tree. The artwork itself stays upright.
-            layer = CALayer()
-            wantsLayer = true
-            layer?.addSublayer(book)
-            setAccessibilityElement(false)
-        #else
-            isOpaque = false
-            isUserInteractionEnabled = false
-            accessibilityElementsHidden = true
-            layer.addSublayer(book)
-        #endif
+        // Use an explicitly hosted, y-up layer tree. The artwork itself stays upright.
+        layer = CALayer()
+        wantsLayer = true
+        layer?.addSublayer(book)
+        setAccessibilityElement(false)
         book.shadowColor = CGColor(gray: 0, alpha: 1)
         book.shadowOpacity = 0.17
         book.shadowRadius = 10
-        #if os(macOS)
-            book.shadowOffset = CGSize(width: 0, height: -7)
-        #else
-            book.shadowOffset = CGSize(width: 0, height: 7)
-        #endif
+        book.shadowOffset = CGSize(width: 0, height: -7)
     }
 
     required init?(coder: NSCoder) { nil }
 
-    #if os(macOS)
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-        override func layout() {
-            super.layout()
-            updateMotion()
-        }
-    #else
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            updateMotion()
-        }
-    #endif
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func layout() {
+        super.layout()
+        updateMotion()
+    }
 
     func configure(_ input: ShelfFlyingCover, displayScale: CGFloat) {
         let width = input.flight.typesetWidth
@@ -162,13 +134,7 @@ struct ShelfFlyingCover {
                 at: now.addingTimeInterval(remaining * Double(index) / Double(count)), destination: motion.destination)
         }
         let movement = CAKeyframeAnimation(keyPath: "position")
-        movement.values = poses.map { pose in
-            #if os(macOS)
-                NSValue(point: position(for: pose))
-            #else
-                NSValue(cgPoint: position(for: pose))
-            #endif
-        }
+        movement.values = poses.map { NSValue(point: position(for: $0)) }
         let sizing = CAKeyframeAnimation(keyPath: "transform")
         sizing.values = poses.map { NSValue(caTransform3D: transform(for: $0, width: flight.typesetWidth)) }
         movement.duration = remaining
@@ -180,20 +146,12 @@ struct ShelfFlyingCover {
     }
 
     private func position(for pose: ShelfCoverPose) -> CGPoint {
-        #if os(macOS)
-            CGPoint(x: pose.center.x, y: bounds.height - pose.center.y)
-        #else
-            pose.center
-        #endif
+        CGPoint(x: pose.center.x, y: bounds.height - pose.center.y)
     }
 
     private func transform(for pose: ShelfCoverPose, width: CGFloat) -> CATransform3D {
         let scale = pose.width / width
-        #if os(macOS)
-            let angle = -pose.tilt
-        #else
-            let angle = pose.tilt
-        #endif
+        let angle = -pose.tilt
         return CATransform3DScale(CATransform3DMakeRotation(angle * .pi / 180, 0, 0, 1), scale, scale, 1)
     }
 }

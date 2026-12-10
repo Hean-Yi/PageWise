@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public actor OnlineSourceStore {
@@ -24,7 +25,7 @@ public actor OnlineSourceStore {
             let target = root.appendingPathComponent(relative)
             try Task.checkCancellation()
             if FileManager.default.fileExists(atPath: target.path) {
-                guard try TeXPaperParser.digest(Data(contentsOf: target)) == digest else {
+                guard try Self.streamSHA256Hex(at: target) == digest else {
                     throw TeXArchive.failure("已有源码文件未通过校验")
                 }
             } else {
@@ -52,8 +53,8 @@ public actor OnlineSourceStore {
         guard let source = paper.onlineSource ?? paper.sourceURL.map({ OnlinePaperSource(candidateID: $0) }),
             let identifier = ArxivClient.versionedIdentifier(source.candidateID)
         else { throw ReaderError.message("此论文没有可用的线上源码，请阅读原版 PDF。") }
-        let original = try Data(contentsOf: root.appendingPathComponent(paper.originalPath))
-        guard TeXPaperParser.digest(original) == paper.digest else {
+        let originalURL = root.appendingPathComponent(paper.originalPath)
+        guard try Self.streamSHA256Hex(at: originalURL) == paper.digest else {
             throw ReaderError.message("原始 PDF 内容已变化，未发布新版本。")
         }
         var warnings: [String] = []
@@ -91,6 +92,20 @@ public actor OnlineSourceStore {
             if (error as? URLError)?.code == .cancelled { throw CancellationError() }
         }
         throw ReaderError.message((warnings + ["未能取得完整的 TeX 或同版本 HTML，请阅读原版 PDF。"]).joined(separator: "\n"))
+    }
+
+    /// Streams files in 256 KiB chunks to compute SHA-256 without loading large PDFs into memory.
+    private static func streamSHA256Hex(at url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        let chunkSize = 256 * 1024
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().hexString
     }
 }
 

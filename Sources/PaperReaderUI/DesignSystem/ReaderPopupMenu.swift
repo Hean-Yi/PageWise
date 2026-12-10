@@ -1,10 +1,6 @@
 import SwiftUI
 
-#if !os(macOS)
-    typealias ReaderMenuLocation = CGPoint
-#endif
-
-/// App commands share a printed treatment across toolbar buttons, context clicks and touch.
+/// App commands share a printed treatment across toolbar buttons and context clicks.
 enum ReaderMenuItem {
     case action(
         _ title: String, icon: ReaderIcon.Glyph? = nil, selected: Bool = false, enabled: Bool = true,
@@ -72,21 +68,11 @@ struct ReaderPopupMenu<Label: View>: View {
 }
 
 extension View {
-    @ViewBuilder func readerMenuPresentation(
+    func readerMenuPresentation(
         open: Binding<Bool>, title: String, items: @escaping () -> [ReaderMenuItem], width: CGFloat,
         location: ReaderMenuLocation? = nil
     ) -> some View {
-        #if os(macOS)
-            background { ReaderMenuAnchor(open: open, title: title, items: items, width: width, location: location) }
-        #else
-            popover(
-                isPresented: open,
-                attachmentAnchor: .rect(
-                    location.map { .rect(CGRect(origin: $0, size: CGSize(width: 1, height: 1))) } ?? .bounds)
-            ) {
-                ReaderMenuPanel(title: title, items: items(), width: width) { open.wrappedValue = false }
-            }
-        #endif
+        background { ReaderMenuAnchor(open: open, title: title, items: items, width: width, location: location) }
     }
 
     func readerPopupSurface() -> some View {
@@ -103,48 +89,16 @@ struct ReaderMenuPanel: View {
     let width: CGFloat
     var returnToParent: (() -> Void)? = nil
     let dismiss: () -> Void
-    @State private var path: [Int] = []
     @State private var hovered: Int?
     @FocusState private var focus: Int?
-    #if os(macOS)
-        @State private var flyout: Int?
-        @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 32
-    #else
-        @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 44
-    #endif
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var page: (title: String, items: [ReaderMenuItem]) {
-        var result = (title, items)
-        for index in path {
-            guard result.1.indices.contains(index),
-                case .submenu(let name, _, let children) = result.1[index]
-            else { break }
-            result = (name, children)
-        }
-        return result
-    }
+    @State private var flyout: Int?
+    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 32
 
     var body: some View {
-        let page = page
         VStack(alignment: .leading, spacing: 0) {
-            if !path.isEmpty {
-                Button {
-                    back()
-                } label: {
-                    HStack(spacing: 7) {
-                        ReaderIcon(.chevron, size: 12).rotationEffect(.degrees(180))
-                        Text(page.title).font(.callout.weight(.semibold)).lineLimit(1)
-                        Spacer(minLength: 0)
-                    }.padding(.horizontal, 9).frame(minHeight: rowHeight)
-                }
-                .readerIconButtonStyle(.plain).foregroundStyle(ReaderTheme.accent)
-                .accessibilityLabel("返回上一级，" + page.title)
-                rule
-            }
             ViewThatFits(in: .vertical) {
-                rows(page.items).fixedSize(horizontal: false, vertical: true)
-                ScrollView { rows(page.items) }.frame(height: 360)
+                rows(items).fixedSize(horizontal: false, vertical: true)
+                ScrollView { rows(items) }.frame(height: 360)
             }
             .frame(maxHeight: 360)
             .fixedSize(horizontal: false, vertical: true)
@@ -153,50 +107,45 @@ struct ReaderMenuPanel: View {
         .frame(width: width)
         .readerPopupSurface()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text(page.title))
-        .onAppear { focus = initialFocus(page.items) }
+        .accessibilityLabel(Text(title))
+        .onAppear { focus = initialFocus(items) }
         .onKeyPress(keys: [.downArrow, .upArrow, .leftArrow, .rightArrow, .return, .space, .escape]) { key in
             switch key.key {
             case .escape: (returnToParent ?? dismiss)()
             case .return, .space:
-                guard let focus, page.items.indices.contains(focus) else { return .ignored }
-                activate(page.items[focus], index: focus)
+                guard let focus, items.indices.contains(focus) else { return .ignored }
+                activate(items[focus], index: focus)
             case .leftArrow:
                 if let returnToParent {
                     returnToParent()
                     return .handled
                 }
-                guard !path.isEmpty else { return .ignored }
-                back()
+                return .ignored
             case .rightArrow:
-                guard let focus, page.items.indices.contains(focus), case .submenu = page.items[focus]
+                guard let focus, items.indices.contains(focus), case .submenu = items[focus]
                 else { return .ignored }
-                activate(page.items[focus], index: focus)
+                activate(items[focus], index: focus)
             default:
-                let indices = page.items.indices.filter { page.items[$0].selectable }
+                let indices = items.indices.filter { items[$0].selectable }
                 guard !indices.isEmpty else { return .ignored }
                 let position = focus.flatMap { indices.firstIndex(of: $0) }
                 let next = key.key == .downArrow ? (position ?? -1) + 1 : (position ?? indices.count) - 1
                 hovered = nil
-                #if os(macOS)
-                    flyout = nil
-                #endif
+                flyout = nil
                 focus = indices[(next + indices.count) % indices.count]
             }
             return .handled
         }
-        #if os(macOS)
-            .task(id: hovered) {
-                guard let index = hovered, page.items.indices.contains(index) else { return }
-                let destination: Int?
-                if case .submenu = page.items[index] { destination = index } else { destination = nil }
-                guard destination != flyout else { return }
-                // A short dwell lets the pointer cross neighbouring rows on its way into the flyout.
-                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-                guard hovered == index else { return }
-                flyout = destination
-            }
-        #endif
+        .task(id: hovered) {
+            guard let index = hovered, items.indices.contains(index) else { return }
+            let destination: Int?
+            if case .submenu = items[index] { destination = index } else { destination = nil }
+            guard destination != flyout else { return }
+            // A short dwell lets the pointer cross neighbouring rows on its way into the flyout.
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            guard hovered == index else { return }
+            flyout = destination
+        }
     }
 
     private func rows(_ entries: [ReaderMenuItem]) -> some View {
@@ -212,27 +161,25 @@ struct ReaderMenuPanel: View {
                     row(name, icon: icon, index: index, entry: entries[index], destructive: destructive)
                 case .submenu(let name, let icon, let children):
                     row(name, icon: icon, index: index, entry: entries[index], disclosure: true)
-                        #if os(macOS)
-                            .popover(
-                                isPresented: Binding(
-                                    get: { flyout == index },
-                                    set: { if !$0 && flyout == index { flyout = nil } }),
-                                attachmentAnchor: .rect(.bounds), arrowEdge: .trailing
-                            ) {
-                                ReaderMenuPanel(
-                                    title: name, items: children, width: width,
-                                    returnToParent: {
-                                        flyout = nil
-                                        focus = index
-                                    },
-                                    dismiss: {
-                                        flyout = nil
-                                        dismiss()
-                                    }
-                                )
-                                .onHover { if $0 { hovered = nil } }
-                            }
-                        #endif
+                        .popover(
+                            isPresented: Binding(
+                                get: { flyout == index },
+                                set: { if !$0 && flyout == index { flyout = nil } }),
+                            attachmentAnchor: .rect(.bounds), arrowEdge: .trailing
+                        ) {
+                            ReaderMenuPanel(
+                                title: name, items: children, width: width,
+                                returnToParent: {
+                                    flyout = nil
+                                    focus = index
+                                },
+                                dismiss: {
+                                    flyout = nil
+                                    dismiss()
+                                }
+                            )
+                            .onHover { if $0 { hovered = nil } }
+                        }
                 }
             }
         }
@@ -247,11 +194,7 @@ struct ReaderMenuPanel: View {
         _ name: String, icon: ReaderIcon.Glyph? = nil, index: Int, entry: ReaderMenuItem,
         destructive: Bool = false, disclosure: Bool = false
     ) -> some View {
-        #if os(macOS)
-            let active = (hovered ?? flyout ?? focus) == index
-        #else
-            let active = (hovered ?? focus) == index
-        #endif
+        let active = (hovered ?? flyout ?? focus) == index
         return Button(role: destructive ? .destructive : nil) {
             activate(entry, index: index)
         } label: {
@@ -292,22 +235,10 @@ struct ReaderMenuPanel: View {
         case .action(_, _, _, _, _, let run):
             dismiss()
             run()
-        case .submenu(_, _, let children):
-            #if os(macOS)
-                flyout = index
-            #else
-                withAnimation(ReaderMotion.feedback(reduceMotion)) { path.append(index) }
-                hovered = nil
-                focus = initialFocus(children)
-            #endif
+        case .submenu:
+            flyout = index
         default: break
         }
-    }
-
-    private func back() {
-        guard let parentRow = path.popLast() else { return }
-        hovered = nil
-        focus = parentRow
     }
 
     private func initialFocus(_ entries: [ReaderMenuItem]) -> Int? {

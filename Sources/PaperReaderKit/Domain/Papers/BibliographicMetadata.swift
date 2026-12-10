@@ -104,18 +104,11 @@ public struct BibliographicMetadata: Codable, Sendable, Equatable {
     }
 
     public static func normalizeAuthors(_ raw: [String]) -> [String] {
-        var seen: Set<String> = []
-        var result: [String] = []
-        for item in raw {
+        raw.deduplicatedCaseInsensitive { item in
             let clean = item.split(whereSeparator: \.isWhitespace).joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else { continue }
-            let key = clean.lowercased()
-            if seen.insert(key).inserted {
-                result.append(clean)
-            }
+            return clean.isEmpty ? nil : clean
         }
-        return result
     }
 
     public static func parseAuthorList(_ raw: String) -> [String] {

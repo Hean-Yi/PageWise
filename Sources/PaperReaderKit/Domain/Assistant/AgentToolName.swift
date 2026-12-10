@@ -57,10 +57,11 @@ public enum AgentToolName: String, CaseIterable, Sendable {
         }
     }
 
-    /// Search/discovery tools tracked for stall detection across consecutive no-gain rounds.
+    /// Search/discovery/reading tools tracked for stall detection across consecutive no-gain rounds.
     public var isSearchRead: Bool {
         switch self {
-        case .searchLibrary, .searchReadingNotes, .searchOnline, .searchWeb, .recommendRelated:
+        case .searchLibrary, .searchReadingNotes, .searchOnline, .searchWeb, .recommendRelated,
+            .readPaper, .explorePaperGraph:
             true
         default:
             false

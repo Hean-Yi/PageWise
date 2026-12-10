@@ -105,8 +105,7 @@ public actor ResearchMemory {
     }
 
     public static func normalizedEvidence(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
-            .filter { $0.isLetter || $0.isNumber }
+        TextNormalization.alphanumericFolded(text)
     }
 
     /// Deferring an annotation leaves the discussion available for a later reader-authorized note.
@@ -126,9 +125,11 @@ public actor ResearchMemory {
         let candidate = MemoryItem(text: MemoryItem.automaticPrefix + value, sourceID: turn.id)
         guard let fingerprint = candidate.originalFingerprint, !state.suppressedMemoryFingerprints.contains(fingerprint)
         else { return nil }
-        let key = normalized(turn.question)
+        let key = TextNormalization.alphanumericFolded(turn.question)
         let earlier = Set(
-            state.chats.lazy.filter { $0.paperID == turn.paperID && normalized($0.question) == key }.map(\.id))
+            state.chats.lazy.filter {
+                $0.paperID == turn.paperID && TextNormalization.alphanumericFolded($0.question) == key
+            }.map(\.id))
         let canonical = MemoryItem.canonicalHash(candidate.text)
         guard
             !state.memories.contains(where: {
@@ -152,7 +153,7 @@ public actor ResearchMemory {
         let active = state.memories.filter { $0.isActive && !$0.isResponsePreference }
         let live = Set(active.map(\.id))
         for id in indexedTerms.keys where !live.contains(id) { indexedTerms[id] = nil }
-        let words = Retriever.expandedTokens(String(query.prefix(1_000))).subtracting(Self.stopWords)
+        let words = Retriever.expandedTokens(String(query.prefix(1_000))).subtracting(TextNormalization.commonStopWords)
         let scopePaperID: UUID? =
             if let paperID { paperID } else if case .paper(let id) = scope { id } else { nil }
         let broad = scopePaperID == nil && query == "*"
@@ -254,15 +255,5 @@ public actor ResearchMemory {
             memory.text.hasPrefix(MemoryItem.automaticPrefix)
             ? String(memory.text.dropFirst(MemoryItem.automaticPrefix.count)) : memory.text
         return SemanticPassage(sourceID: memory.id, text: text)
-    }
-
-    private static let stopWords: Set<String> = [
-        "的", "了", "我", "你", "在", "是", "与", "和", "这", "论文", "研究", "阅读", "什么", "是否", "为什么",
-        "the", "a", "of", "for", "in", "is", "and", "paper", "what", "how",
-    ]
-
-    private static func normalized(_ value: String) -> String {
-        value.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
-            .filter { $0.isLetter || $0.isNumber }
     }
 }

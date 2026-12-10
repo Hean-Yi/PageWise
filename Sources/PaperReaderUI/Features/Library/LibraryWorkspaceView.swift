@@ -36,16 +36,55 @@ struct LibraryWorkspaceView: View {
 
     @State private var quickFilter: LibraryQuickFilter = .all
     @State private var selectedTags: Set<String> = []
+    @State private var listingCache = ShelfListingCache()
 
     var body: some View {
+        let state = model.state
+        let listing = listingCache.resolve(
+            state: state, stateRevision: model.stateRevision, collection: collection, shelfID: selectedShelfID,
+            quickFilter: quickFilter, selectedTags: selectedTags)
         ShelfWorkspaceContent(
             model: model, collection: $collection, selectedShelfID: $selectedShelfID, onlineSearch: onlineSearch,
             findRequest: findRequest, initialWidth: initialWidth, leadingInset: leadingInset,
             trailingInset: trailingInset, openSample: openSample,
             quickFilter: $quickFilter, selectedTags: $selectedTags,
-            listing: ShelfListing(
-                state: model.state, collection: collection, shelfID: selectedShelfID,
-                quickFilter: quickFilter, selectedTags: selectedTags))
+            listing: listing)
+    }
+}
+
+@MainActor private final class ShelfListingCache {
+    private struct Key: Equatable {
+        let stateRevision: UInt64
+        let collection: LibraryCollection
+        let shelfID: UUID?
+        let quickFilter: LibraryQuickFilter
+        let selectedTags: Set<String>
+        let sort: LibrarySort
+    }
+
+    private var key: Key?
+    private var cached: ShelfListing?
+
+    func resolve(
+        state: LibraryState, stateRevision: UInt64, collection: LibraryCollection, shelfID: UUID?,
+        quickFilter: LibraryQuickFilter, selectedTags: Set<String>
+    ) -> ShelfListing {
+        let nextKey = Key(
+            stateRevision: stateRevision,
+            collection: collection,
+            shelfID: collection == .all ? shelfID : nil,
+            quickFilter: quickFilter,
+            selectedTags: selectedTags,
+            sort: state.preferredSort)
+        if key == nextKey, let cached {
+            return cached
+        }
+        let listing = ShelfListing(
+            state: state, collection: collection, shelfID: shelfID,
+            quickFilter: quickFilter, selectedTags: selectedTags)
+        key = nextKey
+        cached = listing
+        return listing
     }
 }
 
@@ -69,6 +108,7 @@ private struct ShelfListing {
     let ids: [UUID]
     let firstFinishedIndex: Int?
     let recent: Paper?
+    let allTags: [String]
 
     init(
         state: LibraryState, collection: LibraryCollection, shelfID: UUID?,
@@ -111,6 +151,7 @@ private struct ShelfListing {
                 LibraryCollection.finished.includes(state.workspace[$0.id.uuidString] ?? PaperWorkspace(), for: $0)
             } : nil
         recent = LibraryQuery.lastOpenedPaper(in: state)
+        allTags = state.allTags()
     }
 }
 
@@ -397,16 +438,14 @@ private struct ShelfWorkspaceContent: View {
                 .transition(.identity)
             }
         }
-        #if os(macOS)
-            .background {
-                ShelfPreviewKeys(
-                    hovered: { point in
-                        listing.ids.first { locations.frames[$0]?.contains(point) == true } ?? locations.paperID
-                            ?? (preview?.flight.returning == true ? preview?.target.paperID : nil)
-                    },
-                    press: { showPreview(.held($0)) }, release: releasePreview, dismiss: dismissPreview)
-            }
-        #endif
+        .background {
+            ShelfPreviewKeys(
+                hovered: { point in
+                    listing.ids.first { locations.frames[$0]?.contains(point) == true } ?? locations.paperID
+                        ?? (preview?.flight.returning == true ? preview?.target.paperID : nil)
+                },
+                press: { showPreview(.held($0)) }, release: releasePreview, dismiss: dismissPreview)
+        }
         .coordinateSpace(.named(ShelfCoverFlight.coordinateSpace))
         .onChange(of: selection, initial: true) { previous, current in
             if onlineSearch.isExpanded { onlineSearch.open(shelfID: current.shelfID) }
@@ -647,7 +686,7 @@ private struct ShelfWorkspaceContent: View {
 
     private var shouldShowFilterBar: Bool {
         !model.state.papers.isEmpty
-            && (quickFilter != .all || !selectedTags.isEmpty || !model.state.allTags().isEmpty || selectionMode)
+            && (quickFilter != .all || !selectedTags.isEmpty || !listing.allTags.isEmpty || selectionMode)
     }
 
     @ViewBuilder private var knowledgeGraphButton: some View {
@@ -680,7 +719,7 @@ private struct ShelfWorkspaceContent: View {
     }
 
     private var smartFilterBar: some View {
-        let allTags = model.state.allTags()
+        let allTags = listing.allTags
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(LibraryQuickFilter.allCases) { filter in

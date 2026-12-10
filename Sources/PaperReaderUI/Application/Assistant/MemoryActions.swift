@@ -282,44 +282,54 @@ extension ReaderModel {
         }
     }
 
-    /// Materialize consolidated `superseded` sleep decisions onto the main `MemoryItem` records so
-    /// direct retrieval and settings immediately reflect the bi-temporal `invalidAt` window.
+    /// Materialize consolidated `superseded` sleep decisions onto the main `MemoryItem` records in
+    /// one atomic batch save so cancellation can never leave the Sleep layer and main DB half-synced.
     @discardableResult
     func applySleepSupersedence(_ edition: MemorySleepEdition, at now: Date = Date()) async -> Int {
         let superseded = edition.recallConnections(for: state.memories).filter {
             $0.kind == .superseded && $0.current != nil
         }
         guard !superseded.isEmpty else { return 0 }
-        var applied = 0
+        var mutations: [MemoryRecordMutation] = []
+        var seenOldIDs = Set<UUID>()
         for group in superseded {
             guard let currentID = group.current else { continue }
-            for memberID in group.members where memberID != currentID {
-                let mutation = MemoryRecordMutation(
-                    operation: .supersede(oldID: memberID, replacementID: currentID, at: now),
-                    auditTrigger: "memory_sleep:\(currentID.uuidString)")
-                if await save(cancellable: true, memoryMutation: mutation) {
-                    applied += 1
-                }
+            for memberID in group.members where memberID != currentID && seenOldIDs.insert(memberID).inserted {
+                mutations.append(
+                    MemoryRecordMutation(
+                        operation: .supersede(oldID: memberID, replacementID: currentID, at: now),
+                        auditTrigger: "memory_sleep:\(currentID.uuidString)"))
             }
         }
-        return applied
+        guard !mutations.isEmpty else { return 0 }
+        let beforeInactive = Set(state.memories.filter { !$0.isActive }.map(\.id))
+        guard await save(cancellable: true, memoryMutations: mutations) else { return 0 }
+        let afterInactive = Set(state.memories.filter { !$0.isActive }.map(\.id))
+        return mutations.reduce(into: 0) { count, item in
+            if !beforeInactive.contains(item.memoryID), afterInactive.contains(item.memoryID) {
+                count += 1
+            }
+        }
     }
 
-    /// Roll back main `MemoryItem` supersedence flags created by the consolidation being undone so
-    /// restored memories immediately become active and recallable again.
+    /// Roll back main `MemoryItem` supersedence flags created by the consolidation being undone in
+    /// a single atomic batch save so restored memories immediately become active and recallable again.
     @discardableResult
     func revertSleepSupersedence(_ pairs: [MemorySleepEdition.SupersededPair]) async -> Int {
         guard !pairs.isEmpty else { return 0 }
-        var restored = 0
-        for pair in pairs {
-            let mutation = MemoryRecordMutation(
+        let mutations = pairs.map { pair in
+            MemoryRecordMutation(
                 operation: .unsupersede(oldID: pair.oldID, expectedReplacementID: pair.replacementID),
                 auditTrigger: "memory_sleep_undo:\(pair.replacementID.uuidString)")
-            if await save(cancellable: true, memoryMutation: mutation) {
-                restored += 1
+        }
+        let beforeActive = Set(state.memories.filter(\.isActive).map(\.id))
+        guard await save(cancellable: true, memoryMutations: mutations) else { return 0 }
+        let afterActive = Set(state.memories.filter(\.isActive).map(\.id))
+        return mutations.reduce(into: 0) { count, item in
+            if !beforeActive.contains(item.memoryID), afterActive.contains(item.memoryID) {
+                count += 1
             }
         }
-        return restored
     }
 }
 

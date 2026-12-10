@@ -567,7 +567,7 @@ public enum KnowledgeGraphEngine {
             let claims: [ExtractedSemanticClaim]
         }
         guard let jsonData = MemorySleepEdition.extractJSONObject(from: rawResponse),
-            let envelope = try? JSONDecoder().decode(Envelope.self, from: jsonData)
+            let envelope = try? JSONCoding.decode(Envelope.self, from: jsonData)
         else { return ([], []) }
 
         let noteBody = ReadingNoteMemoryIndex.searchableBody(sourceNote.markdown)

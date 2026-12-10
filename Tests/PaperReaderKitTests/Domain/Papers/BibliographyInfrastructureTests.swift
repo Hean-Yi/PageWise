@@ -155,4 +155,25 @@ struct BibliographyInfrastructureTests {
         let parsed = try AgentToolArguments.parse(name: "tag_papers", json: json, limits: .init())
         #expect(parsed == .library(.tagPapers([id], add: ["RLHF", "精读"], remove: ["旧标签"])))
     }
+
+    @Test func bibTeXParserExpandsStringMacrosAndDecodesLatexDiacritics() {
+        let bib = #"""
+            @string{neurips = "Advances in Neural Information Processing Systems"}
+            @string{proc = {Proceedings of }}
+            @inproceedings{muller2024garcon,
+              title = {R\'esum\'e of {M\"uller}'s {Se\~nor} and Gar\c{c}on in {Na\"ive} {Gro\ss} Spaces},
+              author = {M{\"u}ller, Bj{\o}rn and Fran\c{c}ois, Ren\'e},
+              booktitle = proc # neurips,
+              year = {2024},
+              keywords = {NLP, nlp, Deep Learning, deep learning}
+            }
+            """#
+        let records = BibliographyCodec.parseBibTeX(bib)
+        #expect(records.count == 1)
+        let record = records[0]
+        #expect(record.title == "Résumé of Müller's Señor and Garçon in Naïve Groß Spaces")
+        #expect(record.metadata.authors == ["Müller, Bjørn", "François, René"])
+        #expect(record.metadata.venue == "Proceedings of Advances in Neural Information Processing Systems")
+        #expect(record.tags == ["NLP", "Deep Learning"])
+    }
 }

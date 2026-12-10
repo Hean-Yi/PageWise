@@ -65,6 +65,10 @@ public actor DeviceSemanticEncoder: SemanticTextEncoder {
         let tokenizer: SentencePiece
         let queryPrefix: [Int32]
         let passagePrefix: [Int32]
+        // Reusable input buffers owned exclusively by the enclosing `DeviceSemanticEncoder` actor.
+        private let inputIDs: MLMultiArray
+        private let attentionMask: MLMultiArray
+        private let inputProvider: MLDictionaryFeatureProvider
 
         init(folder: URL) throws {
             let configuration = MLModelConfiguration()
@@ -84,6 +88,10 @@ public actor DeviceSemanticEncoder: SemanticTextEncoder {
             queryPrefix = Self.ids("query:", tokenizer)
             passagePrefix = Self.ids("passage:", tokenizer)
             guard !queryPrefix.isEmpty, !passagePrefix.isEmpty else { throw ReaderError.message("语义模型分词器无法读取。") }
+            inputIDs = try MLMultiArray(shape: [1, 256], dataType: .int32)
+            attentionMask = try MLMultiArray(shape: [1, 256], dataType: .int32)
+            inputProvider = try MLDictionaryFeatureProvider(
+                dictionary: ["input_ids": inputIDs, "attention_mask": attentionMask])
         }
 
         static func ids(_ text: String, _ tokenizer: SentencePiece) -> [Int32] {
@@ -102,7 +110,8 @@ public actor DeviceSemanticEncoder: SemanticTextEncoder {
                 let end = min(start + capacity, pieces.count)
                 let tokens = [0] + prefix + pieces[start..<end] + [2]
                 let window = try prediction(tokens)
-                for i in sum.indices { sum[i] += window[i] * Float(end - start) }
+                let weight = Float(end - start)
+                vDSP.add(multiplication: (window, weight), sum, result: &sum)
             }
             let norm = sqrt(vDSP.sumOfSquares(sum))
             guard norm.isFinite, norm > 0 else { throw ReaderError.message("语义模型返回了无效向量。") }
@@ -110,21 +119,42 @@ public actor DeviceSemanticEncoder: SemanticTextEncoder {
         }
 
         func prediction(_ tokens: [Int32]) throws -> [Float] {
-            let ids = try MLMultiArray(shape: [1, 256], dataType: .int32)
-            let mask = try MLMultiArray(shape: [1, 256], dataType: .int32)
-            ids.withUnsafeMutableBytes { bytes, _ in
+            let tokenCount = min(tokens.count, 256)
+            inputIDs.withUnsafeMutableBytes { bytes, _ in
                 let buffer = bytes.bindMemory(to: Int32.self)
-                for i in 0..<256 { buffer[i] = i < tokens.count ? tokens[i] : 1 }
+                for i in 0..<tokenCount { buffer[i] = tokens[i] }
+                for i in tokenCount..<256 { buffer[i] = 1 }
             }
-            mask.withUnsafeMutableBytes { bytes, _ in
+            attentionMask.withUnsafeMutableBytes { bytes, _ in
                 let buffer = bytes.bindMemory(to: Int32.self)
-                for i in 0..<256 { buffer[i] = i < tokens.count ? 1 : 0 }
+                for i in 0..<tokenCount { buffer[i] = 1 }
+                for i in tokenCount..<256 { buffer[i] = 0 }
             }
-            let input = try MLDictionaryFeatureProvider(dictionary: ["input_ids": ids, "attention_mask": mask])
-            guard let output = try model.prediction(from: input).featureValue(for: "embeddings")?.multiArrayValue,
+            guard
+                let output = try model.prediction(from: inputProvider).featureValue(for: "embeddings")?.multiArrayValue,
                 output.count == 384
             else { throw ReaderError.message("语义模型输出维度不符。") }
-            return (0..<384).map { output[$0].floatValue }
+            return Self.extractFloats(from: output, count: 384)
+        }
+
+        private static func extractFloats(from array: MLMultiArray, count: Int) -> [Float] {
+            let isContiguous = array.strides.last?.intValue == 1
+            if isContiguous {
+                switch array.dataType {
+                case .float32:
+                    let ptr = array.dataPointer.assumingMemoryBound(to: Float.self)
+                    return Array(UnsafeBufferPointer(start: ptr, count: count))
+                case .float16:
+                    let ptr = array.dataPointer.assumingMemoryBound(to: Float16.self)
+                    return (0..<count).map { Float(ptr[$0]) }
+                case .double:
+                    let ptr = array.dataPointer.assumingMemoryBound(to: Double.self)
+                    return (0..<count).map { Float(ptr[$0]) }
+                default:
+                    break
+                }
+            }
+            return (0..<count).map { array[$0].floatValue }
         }
     }
 }

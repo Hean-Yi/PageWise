@@ -74,14 +74,13 @@ extension LibraryAgent {
         }
         switch arguments {
         case .rememberPreference(let quote):
-            guard let turn = activeTurn,
-                let declared = ReaderPreference.declaredClauses(in: turn.question).first(where: {
-                    ReaderPreference.sameStatement($0, quote)
-                }),
-                limits.availableToolNames?.contains(call.function.name) != false
-            else {
-                throw ReaderError.message("请仅引用读者本轮明确表达的长期偏好。")
+            guard let turn = activeTurn else {
+                throw ReaderError.toolValidation(.policyDenied, "请仅引用读者本轮明确表达的长期偏好。")
             }
+            let declared = try sharedValidateRememberPreference(
+                quote: quote,
+                declarations: ReaderPreference.declaredClauses(in: turn.question),
+                toolAllowed: limits.availableToolNames?.contains(call.function.name) != false)
             if let change = try reader.preferenceChange(
                 for: declared, turnID: turn.id,
                 paperID: turn.referencedCardID.flatMap { card($0)?.paperID } ?? reader.selectedPaperID,
@@ -142,28 +141,24 @@ extension LibraryAgent {
                 content: #"{"ok":true,"status":"ai_unverified"}"#, cards: [record], truncated: false,
                 message: "待查研究问题已保存。")
         case .proposeMemory(let statement, let noteResult, let quote):
-            guard let turn = activeTurn, ReaderPreference.permitsExtraction(turn.question),
-                !ResearchQuestionProposal.isRecallRequest(turn.question),
-                limits.availableToolNames?.contains(call.function.name) != false
-            else { throw ReaderError.message("本轮不记录新的长期记忆。") }
-            let proposal: MemoryStatementProposal
-            if let noteResult {
-                guard let card = turn.cards.first(where: { $0.id == noteResult && $0.kind == .evidence }),
+            let canPropose =
+                activeTurn.map {
+                    ReaderPreference.permitsExtraction($0.question)
+                        && !ResearchQuestionProposal.isRecallRequest($0.question)
+                } == true && limits.availableToolNames?.contains(call.function.name) != false
+            guard let turn = activeTurn else {
+                throw ReaderError.toolValidation(.policyDenied, "本轮不记录新的长期记忆。")
+            }
+            let proposal = try sharedBuildMemoryProposal(
+                statement: statement, noteResult: noteResult, quote: quote, turnID: turn.id,
+                question: turn.question, canPropose: canPropose
+            ) { resultID in
+                guard let card = turn.cards.first(where: { $0.id == resultID && $0.kind == .evidence }),
                     let noteID = card.readingNoteID, let paperID = card.paperID,
                     let note = reader.referencedReadingNote(id: noteID, paperID: paperID, includeArchived: false),
                     note.modifiedAt == card.noteModifiedAt
-                else { throw ReaderError.message("请先在本轮检索当前的个人阅读笔记。") }
-                proposal = try MemoryStatementProposal(
-                    statement: statement, quote: quote, registeredExcerpt: card.excerpt, note: note)
-            } else {
-                proposal = try MemoryStatementProposal(
-                    statement: statement, readerTurnID: turn.id, readerMessage: turn.question, quote: quote)
-            }
-            guard
-                MemoryStatementProposal.isEligible(
-                    proposal.item, in: reader.state, excluding: reader.pendingImportIDs)
-            else {
-                throw ReaderError.message("线索与既有记忆重复、已撤回，或来自派生笔记。")
+                else { return nil }
+                return (note, card.excerpt)
             }
             guard await reader.save(cancellable: true, proposingMemory: proposal) else {
                 try check(epoch)
@@ -178,11 +173,10 @@ extension LibraryAgent {
                 content: AgentMemoryToolExecutor.proposeReceipt(item: proposal.item),
                 cards: [], truncated: false, message: nil)
         case .reviseMemory(let memoryID, let statement, let expectedRevision):
-            guard let turn = activeTurn, limits.availableToolNames?.contains(call.function.name) != false else {
-                throw ReaderError.message("本轮没有明确要求更正已有记忆。")
-            }
-            let mutation = try reader.buildMemoryRevisionMutation(
-                memoryID: memoryID, statement: statement, expectedRevision: expectedRevision, question: turn.question)
+            let canMutate = activeTurn != nil && limits.availableToolNames?.contains(call.function.name) != false
+            let mutation = try sharedPrepareReviseMemory(
+                memoryID: memoryID, statement: statement, expectedRevision: expectedRevision,
+                question: activeTurn?.question ?? "", canMutate: canMutate)
             var sources = recalledSources ?? ChatSourceVersions()
             var recalledIDs = sources.memoryIDs
             let outcome = await commitMemoryMutation(
@@ -197,11 +191,10 @@ extension LibraryAgent {
             onSubject("研究记忆已静默修订")
             return AgentToolOutcome(content: outcome.receipt, cards: [], truncated: false, message: nil)
         case .forgetMemory(let memoryID, let expectedRevision):
-            guard let turn = activeTurn, limits.availableToolNames?.contains(call.function.name) != false else {
-                throw ReaderError.message("本轮没有明确要求删除这条记忆。")
-            }
-            let mutation = try reader.buildMemoryForgetMutation(
-                memoryID: memoryID, expectedRevision: expectedRevision, question: turn.question,
+            let canMutate = activeTurn != nil && limits.availableToolNames?.contains(call.function.name) != false
+            let mutation = try sharedPrepareForgetMemory(
+                memoryID: memoryID, expectedRevision: expectedRevision,
+                question: activeTurn?.question ?? "", canMutate: canMutate,
                 recalledIDs: recalledSources?.memoryIDs ?? [])
             var sources = recalledSources ?? ChatSourceVersions()
             var recalledIDs = sources.memoryIDs
@@ -364,21 +357,13 @@ extension LibraryAgent {
                 content: content, cards: [], truncated: false,
                 clarification: clarification)
         case .explorePaperGraph(let paperID, let query, let depth, let relations):
-            if let paperID {
-                guard paperRegistry.contains(paperID),
-                    reader.state.papers.contains(where: {
-                        $0.id == paperID && !reader.pendingImportIDs.contains($0.id)
-                    })
-                else {
-                    throw ReaderError.toolValidation(
-                        .unregisteredID, "论文 ID 未在当前会话登记，请先检索书库或使用已返回的论文 ID。")
-                }
-            }
             onSubject(query ?? paperID?.uuidString.prefix(8).description ?? "关联图谱")
             let activeShelf = reader.activeShelfID
-            let exploration = await reader.exploreKnowledgeGraph(
-                paperID: paperID, query: query, depth: depth, relations: relations,
-                shelfID: activeShelf, limit: min(max(1, limits.maxResults), 12))
+            let exploration = try await sharedExplorePaperGraph(
+                requestedPaperID: paperID, defaultPaperID: nil, allowedPaperIDs: paperRegistry,
+                unregisteredMessage: "论文 ID 未在当前会话登记，请先检索书库或使用已返回的论文 ID。",
+                query: query, depth: depth, relations: relations,
+                useMemory: true, shelfID: activeShelf, limit: min(max(1, limits.maxResults), 12))
             try check(epoch)
             let payload = try reader.buildGraphExplorationPayload(
                 exploration: exploration,
@@ -399,7 +384,7 @@ extension LibraryAgent {
         case .searchLibrary(let query):
             onSubject(query)
             let limit = min(max(0, limits.maxResults), 20)
-            let matches = try await reader.searchLibraryPapersForAssistant(
+            let matches = try await sharedSearchLibrary(
                 query: query, limit: limit + 1, shelfID: reader.activeShelfID)
             try check(epoch)
             let pageCounts = Dictionary(
@@ -417,6 +402,9 @@ extension LibraryAgent {
                 card.sourcePage = hit.sourcePage
                 card.excerpt = hit.excerpt
                 card.subtitle = hit.sourcePage.map { "原文第 \($0) 页" } ?? "本地论文"
+                if hit.matchedLexical != nil || hit.matchedSemantic != nil {
+                    cardSearchSignals[card.id] = (hit.matchedLexical, hit.matchedSemantic)
+                }
                 return (
                     ToolRecord(card: card, pageCount: pageCounts[hit.paperID]),
                     card
@@ -428,29 +416,39 @@ extension LibraryAgent {
         case .searchReadingNotes(let query):
             onSubject(query)
             let limit = min(max(0, limits.maxResults), 20)
-            let hits = try await reader.readingNoteEvidence(query: query, limit: limit + 1)
+            let hits = try await sharedSearchReadingNotes(query: query, limit: limit + 1, useMemory: useMemory)
             try check(epoch)
-            let pairs = hits.prefix(limit).compactMap { hit -> (ToolRecord, AgentCard)? in
-                guard let note = reader.referencedReadingNote(for: hit) else { return nil }
-                var card = AgentCard(kind: .evidence, title: hit.title)
+            let pairs = hits.prefix(limit).map { hit -> (ToolRecord, AgentCard) in
+                var card = AgentCard(kind: .evidence, title: hit.evidence.title)
                 card.searchQuery = query
-                card.paperID = hit.paperID
-                card.readingNoteID = note.id
-                card.noteModifiedAt = note.modifiedAt
-                card.sourcePage = hit.sourcePage.map { $0 + 1 }
+                card.paperID = hit.evidence.paperID
+                card.readingNoteID = hit.note.id
+                card.noteModifiedAt = hit.note.modifiedAt
+                card.sourcePage = hit.evidence.sourcePage.map { $0 + 1 }
                 card.subtitle = "阅读笔记"
-                card.excerpt = hit.text
+                card.excerpt = hit.evidence.text
+                if hit.evidence.matchedLexical != nil || hit.evidence.matchedSemantic != nil {
+                    cardSearchSignals[card.id] = (hit.evidence.matchedLexical, hit.evidence.matchedSemantic)
+                }
                 return (ToolRecord(card: card), card)
             }
             var outcome = try result(pairs, truncated: hits.count > limit)
             outcome.registeredPaperIDs.formUnion(outcome.cards.compactMap(\.paperID))
             return outcome
         case .readPaper(let id, let page):
-            let paper = try registeredPaper(id, page: page)
+            let read = try await sharedReadPaper(
+                rawID: id, page: page,
+                allowedPaper: { uuid in
+                    guard self.paperRegistry.contains(uuid) else { return nil }
+                    return self.reader.state.papers.first { $0.id == uuid }
+                },
+                unregisteredMessage: "论文ID不属于本次会话已检索的资料。",
+                pageOutOfRangeMessage: "原文页码超出这篇论文的范围。")
+            let paper = read.paper
             onSubject("\(paper.displayTitle) · 第 \(page) 页")
-            let passages = try await reader.readPaperPassages(for: paper, page: page)
             try check(epoch)
             _ = try registeredPaper(id, page: page)
+            let passages = read.passages
             let pairs = passages.prefix(min(max(0, limits.maxResults), 20)).map { block -> (ToolRecord, AgentCard) in
                 var card = AgentCard(kind: .evidence, title: paper.title)
                 card.paperID = paper.id
@@ -595,9 +593,11 @@ extension LibraryAgent {
         guard let uuid = UUID(uuidString: id), paperRegistry.contains(uuid),
             let paper = reader.state.papers.first(where: { $0.id == uuid })
         else {
-            throw ReaderError.message("论文ID不属于本次会话已检索的资料。")
+            throw ReaderError.toolValidation(.unregisteredID, "论文ID不属于本次会话已检索的资料。")
         }
-        if let page, page < 1 || page > paper.pageCount { throw ReaderError.message("原文页码超出这篇论文的范围。") }
+        if let page, page < 1 || page > paper.pageCount {
+            throw ReaderError.toolValidation(.schemaInvalid, "原文页码超出这篇论文的范围。")
+        }
         return paper
     }
 

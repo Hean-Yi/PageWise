@@ -25,7 +25,7 @@ struct DerivedJSONProfileStorage<Profile: Codable & Sendable> {
     mutating func load() -> Profile {
         if let cached { return cached }
         guard let data = try? Data(contentsOf: fileURL),
-            var profile = try? JSONDecoder().decode(Profile.self, from: data)
+            var profile = try? JSONCoding.decode(Profile.self, from: data)
         else {
             let empty = makeEmpty()
             cached = empty
@@ -59,7 +59,7 @@ struct DerivedJSONProfileStorage<Profile: Codable & Sendable> {
     private func persist(_ profile: Profile) {
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(profile) {
+        if let data = try? JSONCoding.encode(profile) {
             try? data.write(to: fileURL, options: .atomic)
         }
     }

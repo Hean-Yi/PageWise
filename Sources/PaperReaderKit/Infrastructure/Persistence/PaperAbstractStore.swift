@@ -77,7 +77,7 @@ actor PaperAbstractStore {
         do {
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(record).write(to: url, options: .atomic)
+            try JSONCoding.encode(record).write(to: url, options: .atomic)
         } catch {
             // Keep a small working set when disk space or file protection temporarily prevents caching.
             unsaved.append((source, record))
@@ -87,7 +87,7 @@ actor PaperAbstractStore {
 
     private func read(at url: URL) throws -> PDFAbstractRecord? {
         do {
-            return try JSONDecoder().decode(PDFAbstractRecord.self, from: Data(contentsOf: url))
+            return try JSONCoding.decode(PDFAbstractRecord.self, from: Data(contentsOf: url))
         } catch CocoaError.fileReadNoSuchFile {
             return nil
         } catch is DecodingError {

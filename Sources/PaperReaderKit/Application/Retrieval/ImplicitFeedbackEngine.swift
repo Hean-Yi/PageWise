@@ -168,8 +168,9 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
     }
 
     private func effectiveRetrieval(shelfID: UUID?, at now: Date) -> RetrievalSignal {
-        if let shelfID {
-            return (scopedRetrieval[shelfID.uuidString] ?? RetrievalSignal()).decayed(at: now)
+        if let shelfID, let scoped = scopedRetrieval[shelfID.uuidString] {
+            let decayedScoped = scoped.decayed(at: now)
+            if decayedScoped.total >= 4 { return decayedScoped }
         }
         return retrieval.decayed(at: now)
     }
@@ -258,23 +259,25 @@ public struct ImplicitFeedbackProfile: Codable, Sendable, Equatable {
         table[key] = signal
     }
 
-    /// Shelf-isolated Bayesian-smoothed PPR edge weight multipliers clamped to `[0.75, 1.35]`.
+    /// Shelf-scoped Bayesian-smoothed PPR edge weight multipliers clamped to `[0.75, 1.35]`,
+    /// gracefully falling back to the global profile when a shelf has fewer than 2 decayed signals
+    /// for a given relation (eliminating cold-start lock at 1.0 on new shelves).
     public func graphRelationWeightMultipliers(shelfID: UUID? = nil, at now: Date = Date())
         -> [KnowledgeGraphEdge.Relation: Double]
     {
-        let rawTable: [String: GraphRelationSignal] =
-            if let shelfID {
-                scopedGraphRelations[shelfID.uuidString] ?? [:]
-            } else {
-                graphRelations
-            }
+        let scopedTable = shelfID.flatMap { scopedGraphRelations[$0.uuidString] }
         var result: [KnowledgeGraphEdge.Relation: Double] = [:]
         for relation in KnowledgeGraphEdge.Relation.allCases {
-            guard let raw = rawTable[relation.rawValue] else { continue }
-            let decayed = raw.decayed(at: now)
-            guard decayed.total >= 2 else { continue }
+            let effective: GraphRelationSignal
+            if let scoped = scopedTable?[relation.rawValue]?.decayed(at: now), scoped.total >= 2 {
+                effective = scoped
+            } else if let global = graphRelations[relation.rawValue]?.decayed(at: now), global.total >= 2 {
+                effective = global
+            } else {
+                continue
+            }
             let prior = 2.0
-            let ratio = (decayed.clicked + prior) / (decayed.total + prior * 2.0)
+            let ratio = (effective.clicked + prior) / (effective.total + prior * 2.0)
             result[relation] = max(0.75, min(1.35, 0.5 + ratio))
         }
         return result

@@ -176,8 +176,6 @@ public actor PDFSentenceTranslationStore {
             let text: String
             let rects: [[Double]]
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
         var keys: [String: String] = [:]
         for sentence in sentences {
             guard sentence.pageIndex == sentences[0].pageIndex, keys[sentence.id] == nil, !sentence.text.isEmpty else {
@@ -186,7 +184,7 @@ public actor PDFSentenceTranslationStore {
             // The same source sentence can move to a new display paragraph as layout detection improves.
             let signature = Signature(
                 id: sentence.id, paragraph: sentence.paragraphID, text: sentence.text, rects: sentence.rects)
-            keys[sentence.id] = digest(try encoder.encode(signature))
+            keys[sentence.id] = digest(try JSONCoding.encodeSorted(signature))
         }
         return keys
     }
@@ -206,12 +204,12 @@ public actor PDFSentenceTranslationStore {
 
     private func save(_ page: Page, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(page).write(to: url, options: .atomic)
+        try JSONCoding.encode(page).write(to: url, options: .atomic)
     }
 
     private func read(_ url: URL) throws -> Page {
         guard FileManager.default.fileExists(atPath: url.path) else { return Page() }
-        let page = try JSONDecoder().decode(Page.self, from: Data(contentsOf: url))
+        let page = try JSONCoding.decode(Page.self, from: Data(contentsOf: url))
         guard page.schema == 1 else { throw ReaderError.message("本机译文版本较新，请使用兼容的应用版本阅读。") }
         return page
     }

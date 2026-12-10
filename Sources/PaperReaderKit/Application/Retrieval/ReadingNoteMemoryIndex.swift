@@ -245,17 +245,9 @@ public actor ReadingNoteMemoryIndex {
         }
     }
 
-    private static let stopWords: Set<String> = [
-        "a", "an", "are", "as", "and", "the", "of", "at", "to", "on", "in", "for", "with", "is", "or", "was", "were",
-        "it",
-        "that", "this", "paper", "papers", "note", "notes", "my", "find", "about", "using",
-        "what", "which", "how", "who", "does", "do", "did",
-        "的", "了", "和", "在", "是", "会", "吗", "呢", "怎么", "如何", "我", "这", "中", "有", "对", "一个", "论文", "笔记", "查找", "精读", "引用",
-    ]
-
     private static func terms(in text: String) -> Set<String> {
         Retriever.expandedTokens(text).filter {
-            $0.contains(where: { $0.isLetter || $0.isNumber }) && !stopWords.contains($0)
+            $0.contains(where: { $0.isLetter || $0.isNumber }) && !TextNormalization.commonStopWords.contains($0)
         }
     }
 

@@ -188,20 +188,10 @@ import WebKit
     }
 }
 
-#if os(macOS)
-    extension StandaloneReadingNoteEditor: NSViewRepresentable {
-        func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateNSView(_ view: WKWebView, context: Context) {
-            context.coordinator.updateCitationRequest(citationRequest, in: view)
-        }
-        static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop() }
+extension StandaloneReadingNoteEditor: NSViewRepresentable {
+    func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
+    func updateNSView(_ view: WKWebView, context: Context) {
+        context.coordinator.updateCitationRequest(citationRequest, in: view)
     }
-#else
-    extension StandaloneReadingNoteEditor: UIViewRepresentable {
-        func makeUIView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateUIView(_ view: WKWebView, context: Context) {
-            context.coordinator.updateCitationRequest(citationRequest, in: view)
-        }
-        static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop() }
-    }
-#endif
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop() }
+}

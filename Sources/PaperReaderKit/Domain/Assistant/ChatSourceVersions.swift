@@ -40,6 +40,7 @@ public struct ChatSourceVersions: Codable, Sendable, Equatable {
     }
 
     public var memoryIDs: Set<UUID> { Set(memories.keys) }
+    public var noteIDs: Set<UUID> { Set(notes.keys) }
 
     public var isEmpty: Bool { memories.isEmpty && notes.isEmpty }
 

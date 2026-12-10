@@ -23,14 +23,10 @@ extension View {
     }
 
     @ViewBuilder func readerSystemToolbarBackground() -> some View {
-        if #available(macOS 26, iOS 26, *) {
+        if #available(macOS 26, *) {
             self
         } else {
-            #if os(macOS)
-                toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-            #else
-                toolbarBackground(ReaderTheme.canvas, for: .navigationBar)
-            #endif
+            toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         }
     }
 }

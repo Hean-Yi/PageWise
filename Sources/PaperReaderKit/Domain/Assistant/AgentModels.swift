@@ -234,6 +234,45 @@ public func encodeBoundedToolJSON<Item>(
     }
 }
 
+/// Token accounting reported by streaming or non-streaming Chat Completions endpoints.
+public struct StreamUsage: Codable, Sendable, Equatable {
+    public struct PromptDetails: Codable, Sendable, Equatable {
+        public let cachedTokens: Int?
+        public init(cachedTokens: Int? = nil) { self.cachedTokens = cachedTokens }
+        enum CodingKeys: String, CodingKey { case cachedTokens = "cached_tokens" }
+    }
+    public struct CompletionDetails: Codable, Sendable, Equatable {
+        public let reasoningTokens: Int?
+        public init(reasoningTokens: Int? = nil) { self.reasoningTokens = reasoningTokens }
+        enum CodingKeys: String, CodingKey { case reasoningTokens = "reasoning_tokens" }
+    }
+
+    public let promptTokens: Int?
+    public let completionTokens: Int?
+    public let promptTokensDetails: PromptDetails?
+    public let completionTokensDetails: CompletionDetails?
+
+    public var cachedTokens: Int? { promptTokensDetails?.cachedTokens }
+    public var reasoningTokens: Int? { completionTokensDetails?.reasoningTokens }
+
+    public init(
+        promptTokens: Int? = nil, completionTokens: Int? = nil,
+        promptTokensDetails: PromptDetails? = nil, completionTokensDetails: CompletionDetails? = nil
+    ) {
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.promptTokensDetails = promptTokensDetails
+        self.completionTokensDetails = completionTokensDetails
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case promptTokens = "prompt_tokens"
+        case completionTokens = "completion_tokens"
+        case promptTokensDetails = "prompt_tokens_details"
+        case completionTokensDetails = "completion_tokens_details"
+    }
+}
+
 public struct AgentMessage: Codable, Sendable, Equatable {
     public var role: String
     public var content: String?
@@ -241,9 +280,12 @@ public struct AgentMessage: Codable, Sendable, Equatable {
     public var toolCallID: String?
     public var reasoningContent: String?
     public var reasoningSignature: String?
+    /// Local-only token telemetry captured from the provider response; intentionally excluded
+    /// from `CodingKeys` so it is never serialized into outbound Chat Completions requests.
+    public var usage: StreamUsage? = nil
     public init(
         role: String, content: String? = nil, toolCalls: [AgentToolCall]? = nil, toolCallID: String? = nil,
-        reasoningContent: String? = nil, reasoningSignature: String? = nil
+        reasoningContent: String? = nil, reasoningSignature: String? = nil, usage: StreamUsage? = nil
     ) {
         self.role = role
         self.content = content
@@ -251,6 +293,7 @@ public struct AgentMessage: Codable, Sendable, Equatable {
         self.toolCallID = toolCallID
         self.reasoningContent = reasoningContent
         self.reasoningSignature = reasoningSignature
+        self.usage = usage
     }
     enum CodingKeys: String, CodingKey {
         case role, content

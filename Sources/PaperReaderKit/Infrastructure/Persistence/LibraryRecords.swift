@@ -5,8 +5,6 @@ import Foundation
 /// rewrites the accumulated blocks, translations or notes of the papers that shift one slot.
 struct LibraryRecords {
     let db: OpaquePointer
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
 
     init(_ db: OpaquePointer) { self.db = db }
 
@@ -19,7 +17,7 @@ struct LibraryRecords {
         state.reading = try ordered("reading")
         state.bookmarks = try ordered("bookmarks")
         try enumerate("workspace") { key, data in
-            state.workspace[key] = try decoder.decode(PaperWorkspace.self, from: data)
+            state.workspace[key] = try JSONCoding.decode(PaperWorkspace.self, from: data)
         }
     }
 
@@ -33,7 +31,7 @@ struct LibraryRecords {
         try sync("bookmarks", old.bookmarks, state.bookmarks)
         if old.workspace != state.workspace {
             for (key, value) in state.workspace where old.workspace[key] != value {
-                try put("workspace", key, encoder.encode(value))
+                try put("workspace", key, JSONCoding.encode(value))
             }
             for key in old.workspace.keys where state.workspace[key] == nil { try remove("workspace", key) }
         }
@@ -45,9 +43,9 @@ struct LibraryRecords {
         var records = [UUID: T]()
         try enumerate(kind) { key, data in
             if key.isEmpty {
-                order = try decoder.decode([UUID].self, from: data)
+                order = try JSONCoding.decode([UUID].self, from: data)
             } else {
-                let value = try decoder.decode(T.self, from: data)
+                let value = try JSONCoding.decode(T.self, from: data)
                 guard value.id.uuidString == key else { throw Self.inconsistent }
                 records[value.id] = value
             }
@@ -68,7 +66,7 @@ struct LibraryRecords {
             var changed = false
             for (prior, next) in zip(old, new) where prior != next {
                 if affectsResearch(prior, next) { changed = true }
-                try put(kind, next.id.uuidString, encoder.encode(next))
+                try put(kind, next.id.uuidString, JSONCoding.encode(next))
             }
             return changed
         }
@@ -76,71 +74,62 @@ struct LibraryRecords {
         let ids = new.map(\.id)
         guard Set(ids).count == ids.count else { throw Self.inconsistent }
         for record in new where remaining.removeValue(forKey: record.id) != record {
-            try put(kind, record.id.uuidString, encoder.encode(record))
+            try put(kind, record.id.uuidString, JSONCoding.encode(record))
         }
         for id in remaining.keys { try remove(kind, id.uuidString) }
-        try put(kind, "", encoder.encode(ids))
+        try put(kind, "", JSONCoding.encode(ids))
         return true
     }
 
     private func enumerate(_ kind: String, row: (String, Data) throws -> Void) throws {
-        try Self.statement(db, "SELECT record_key,payload FROM library_records WHERE kind=?") { statement in
-            try Self.bind(kind, to: 1, in: statement)
+        try SQLiteHelpers.prepare(db, "SELECT record_key,payload FROM library_records WHERE kind=?") { statement in
+            try SQLiteHelpers.bindText(kind, to: 1, in: statement)
             while true {
                 let status = sqlite3_step(statement)
                 if status == SQLITE_DONE { return }
-                guard status == SQLITE_ROW, let key = sqlite3_column_text(statement, 0) else { throw Self.inconsistent }
-                try row(String(cString: key), Self.blob(statement, column: 1))
+                guard status == SQLITE_ROW, let key = SQLiteHelpers.columnText(statement, column: 0),
+                    let data = SQLiteHelpers.columnBlob(statement, column: 1)
+                else { throw Self.inconsistent }
+                try row(key, data)
             }
         }
     }
 
     func updateMemory(_ item: MemoryItem) throws {
-        try put("memories", item.id.uuidString, encoder.encode(item))
+        try put("memories", item.id.uuidString, JSONCoding.encode(item))
     }
 
     private func put(_ kind: String, _ key: String, _ value: Data) throws {
-        try Self.statement(db, "INSERT OR REPLACE INTO library_records(kind,record_key,payload) VALUES(?,?,?)") {
+        try SQLiteHelpers.prepare(db, "INSERT OR REPLACE INTO library_records(kind,record_key,payload) VALUES(?,?,?)") {
             stmt in
-            try Self.bind(kind, to: 1, in: stmt)
-            try Self.bind(key, to: 2, in: stmt)
-            try Self.bind(value, to: 3, in: stmt)
+            try SQLiteHelpers.bindText(kind, to: 1, in: stmt)
+            try SQLiteHelpers.bindText(key, to: 2, in: stmt)
+            try SQLiteHelpers.bindBlob(value, to: 3, in: stmt)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw Self.writeFailure }
         }
     }
 
     private func remove(_ kind: String, _ key: String) throws {
-        try Self.statement(db, "DELETE FROM library_records WHERE kind=? AND record_key=?") { stmt in
-            try Self.bind(kind, to: 1, in: stmt)
-            try Self.bind(key, to: 2, in: stmt)
+        try SQLiteHelpers.prepare(db, "DELETE FROM library_records WHERE kind=? AND record_key=?") { stmt in
+            try SQLiteHelpers.bindText(kind, to: 1, in: stmt)
+            try SQLiteHelpers.bindText(key, to: 2, in: stmt)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw Self.writeFailure }
         }
     }
 
     static func statement<T>(_ db: OpaquePointer, _ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw writeFailure }
-        defer { sqlite3_finalize(stmt) }
-        return try body(stmt)
+        try SQLiteHelpers.prepare(db, sql, body)
     }
 
     static func blob(_ stmt: OpaquePointer, column: Int32) throws -> Data {
-        guard let bytes = sqlite3_column_blob(stmt, column) else { throw inconsistent }
-        return Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, column)))
-    }
-
-    private static func bind(_ text: String, to column: Int32, in stmt: OpaquePointer) throws {
-        guard sqlite3_bind_text(stmt, column, text, -1, transient) == SQLITE_OK else { throw writeFailure }
+        guard let data = SQLiteHelpers.columnBlob(stmt, column: column) else { throw inconsistent }
+        return data
     }
 
     static func bind(_ data: Data, to column: Int32, in stmt: OpaquePointer) throws {
-        let status = data.withUnsafeBytes {
-            sqlite3_bind_blob64(stmt, column, $0.baseAddress, UInt64($0.count), transient)
-        }
-        guard status == SQLITE_OK else { throw writeFailure }
+        try SQLiteHelpers.bindBlob(data, to: column, in: stmt)
     }
 
-    private static var transient: sqlite3_destructor_type { unsafeBitCast(-1, to: sqlite3_destructor_type.self) }
     private static var inconsistent: ReaderError { .message("书库记录或顺序无效，原资料已保留。") }
     static var writeFailure: ReaderError { .message("无法完成书库事务，请检查磁盘空间和读写权限。") }
 }

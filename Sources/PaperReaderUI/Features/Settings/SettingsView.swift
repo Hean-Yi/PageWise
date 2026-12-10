@@ -91,11 +91,7 @@ struct SettingsView: View {
         .background(ReaderTheme.canvas)
         .foregroundStyle(ReaderTheme.ink)
         .tint(ReaderTheme.accent)
-        #if os(macOS)
-            .frame(width: 680, height: 510)
-        #else
-            .presentationSizing(.form)
-        #endif
+        .frame(width: 680, height: 510)
         .confirmationDialog("放弃未保存的设置并打开引导？", isPresented: $confirmLeaveForGuide, titleVisibility: .visible) {
             Button("放弃更改并打开", role: .destructive, action: openGuide)
             Button("继续编辑", role: .cancel) {}
@@ -576,11 +572,7 @@ struct SettingsView: View {
 private struct SettingsTextField: ViewModifier {
     func body(content: Content) -> some View {
         content.textFieldStyle(.plain).font(.body).autocorrectionDisabled()
-            #if os(iOS)
-                .textInputAutocapitalization(.never).frame(minHeight: 44)
-            #else
-                .frame(minHeight: 38)
-            #endif
+            .frame(minHeight: 38)
             .padding(.horizontal, 12)
     }
 }

@@ -51,7 +51,12 @@ extension ReaderModel {
     }
 
     public var currentBookmarks: [PageBookmark] {
-        state.bookmarks.filter { $0.paperID == selectedPaperID }.sorted { $0.createdAt > $1.createdAt }
+        if let cache = bookmarksCache, cache.revision == stateRevision, cache.paperID == selectedPaperID {
+            return cache.items
+        }
+        let items = state.bookmarks.filter { $0.paperID == selectedPaperID }.sorted { $0.createdAt > $1.createdAt }
+        bookmarksCache = (stateRevision, selectedPaperID, items)
+        return items
     }
 
     public var isCurrentPageBookmarked: Bool {
@@ -148,15 +153,22 @@ extension ReaderModel {
     @discardableResult
     public func jump(to evidence: Evidence) -> Bool {
         guard let paperID = evidence.paperID, let key = evidencePageKey(for: evidence) else { return false }
+        let succeeded: Bool
         if let noteID = evidence.readingNoteID {
             guard let note = referencedReadingNote(id: noteID, paperID: paperID) else { return false }
             if selectedPaperID != paperID { select(paperID) }
             openReadingNote(note)
-            return requestedReadingNote == noteID
+            succeeded = requestedReadingNote == noteID
+        } else {
+            if key.hasPrefix("original-") { pdfBilingual.close() }
+            navigateToStablePage(key, paperID: paperID)
+            succeeded = selectedPaperID == paperID && currentPosition?.pageKey == key
         }
-        if key.hasPrefix("original-") { pdfBilingual.close() }
-        navigateToStablePage(key, paperID: paperID)
-        return selectedPaperID == paperID && currentPosition?.pageKey == key
+        if succeeded {
+            recordImplicitRetrievalClick(
+                matchedLexical: evidence.matchedLexical, matchedSemantic: evidence.matchedSemantic, paperID: paperID)
+        }
+        return succeeded
     }
 
     public func navigateToPage(_ pageIndex: Int) {

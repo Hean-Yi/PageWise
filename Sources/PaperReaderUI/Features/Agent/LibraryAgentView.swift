@@ -32,6 +32,7 @@ struct LibraryAgentView: View {
                         followUp: prepareFollowUp,
                         retry: { turn in
                             agent.clearFollowUp()
+                            agent.markPendingRetry(for: turn.id)
                             if let id = turn.referencedCardID { _ = agent.prepareFollowUp(cardID: id) }
                             draft = turn.question
                             composerFocused = true

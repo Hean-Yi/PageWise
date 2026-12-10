@@ -27,8 +27,8 @@
   - **全仓最小化冗余代码治理与双入口 Harness 整合**：将「最小化冗余代码（单一事实来源）」正式写入 `AGENTS.md` 与 `docs/engineering.md`；统一 `SQLitePersistentHandle`、`KeyedAsyncLock`、`ModelHTTPPolicy`、`DerivedJSONProfileStorage`、`SHA256.hex`、`ReaderClipboard`、`FlowLayout`、`BackgroundMaintenanceGate`、`BibTeXActions.citationMenuItems`、`buildGraphExplorationPayload`、`AssistantSharedViews`、`AgentToolCall.deduplicateIDs` 与 `encodeBoundedToolJSON`；引入 `AgentToolName` 收口全部 27 个工具元数据与中文展示名，并抽象公共基类 `ReaderAgentBase` 将 `LibraryAgent` 与 `PaperAssistantAgent` 整合为两个专职子类，同步清理全仓零调用死代码。
 
 ### 回归验证与未覆盖边界
-- **自动化验证**：`xcrun swift-format lint --strict` 零警告通过；`PaperReaderKitTests`（471 项）、`LiveHarnessMemorySleepTests`（12 项真实 DeepSeek API 全过）、`BatchImportTests`、`KnowledgeGraphTests`（11 项）、`PDFDisplayTests`、`PDFCanvasNavigationTests`、`PDFReadingNoteTests`、`WorkspaceWorkflowTests`、`LibraryAgentTests`、`MemorySleepTests` 等核心套件全部通过（`LocalRetrievalHeldOutTests` 4 项需本地模型权重默认跳过）；macOS `xcodebuild` 构建通过。
-- **未覆盖边界**：本版本视觉/动效改动（书架封面→预览对齐与流畅度、异步 PDF 加载占位、共享助读组件、书架脉络视图）尚未完成 Mac 实窗 Computer Use 验收；0.7.0 DMG 打包待实窗验收后执行；iPadOS 与 iCloud 同步继续暂缓。
+- **自动化验证**：`xcrun swift-format lint --strict` 零警告通过；全量 `swift build --build-tests` 零警告通过；核心 Agent / 自进化 / Harness / MemorySleep / 知识图谱 / 存储备份 / 书目 / 双助理工作流套件 **217/217 项全部通过**（含新增的反思规则安全过滤与效用自淘汰、只读工具缓存与 `StreamUsage` 透传、`LibraryStore` 迁移前热备、`LibraryFTSIndex` 损坏自动重建、`KnowledgeGraphStore` 差量写与 TEXT 列校验、`BibTeX` `@string` 宏与变音符测试）；`ReaderSmoke` 离线端到端冒烟通过。
+- **未覆盖边界**：本次自进化与基建深化改造在无外部 API 凭证的沙箱环境完成，**尚未执行真实 API 端到端实测验收（`LiveHarnessMemorySleepTests`）**、沙箱外 WebKit/本地端口回环用例以及 Mac 实窗 Computer Use 视觉验收；0.7.0 DMG 打包待实窗验收后执行；iPadOS 与 iCloud 同步继续暂缓。
 
 ---
 

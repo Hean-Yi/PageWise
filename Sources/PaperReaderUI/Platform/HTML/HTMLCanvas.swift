@@ -9,29 +9,16 @@ struct HTMLCanvas: View {
     var body: some View { PlatformHTML(model: model, sidebarOpen: sidebarOpen) }
 }
 
-#if os(macOS)
-    private struct PlatformHTML: NSViewRepresentable {
-        let model: ReaderModel
-        var sidebarOpen: Bool
-        func makeCoordinator() -> HTMLCoordinator { HTMLCoordinator(model: model) }
-        func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateNSView(_ view: WKWebView, context: Context) {
-            context.coordinator.update(view, sidebarOpen: sidebarOpen)
-        }
-        static func dismantleNSView(_ view: WKWebView, coordinator: HTMLCoordinator) { coordinator.stop(view) }
+private struct PlatformHTML: NSViewRepresentable {
+    let model: ReaderModel
+    var sidebarOpen: Bool
+    func makeCoordinator() -> HTMLCoordinator { HTMLCoordinator(model: model) }
+    func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
+    func updateNSView(_ view: WKWebView, context: Context) {
+        context.coordinator.update(view, sidebarOpen: sidebarOpen)
     }
-#else
-    private struct PlatformHTML: UIViewRepresentable {
-        let model: ReaderModel
-        var sidebarOpen: Bool
-        func makeCoordinator() -> HTMLCoordinator { HTMLCoordinator(model: model) }
-        func makeUIView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateUIView(_ view: WKWebView, context: Context) {
-            context.coordinator.update(view, sidebarOpen: sidebarOpen)
-        }
-        static func dismantleUIView(_ view: WKWebView, coordinator: HTMLCoordinator) { coordinator.stop(view) }
-    }
-#endif
+    static func dismantleNSView(_ view: WKWebView, coordinator: HTMLCoordinator) { coordinator.stop(view) }
+}
 
 @MainActor
 final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
@@ -371,11 +358,7 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
             guard let value = value["url"] as? String, let url = URL(string: value),
                 ["http", "https"].contains(url.scheme ?? ""), url.host != nil, url.user == nil, url.password == nil
             else { return }
-            #if os(macOS)
-                NSWorkspace.shared.open(url)
-            #else
-                UIApplication.shared.open(url)
-            #endif
+            NSWorkspace.shared.open(url)
         default: break
         }
     }

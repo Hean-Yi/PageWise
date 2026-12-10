@@ -35,6 +35,7 @@ public enum BibliographyCodec {
         let count = chars.count
         var index = 0
         var records: [ImportedBibTeXRecord] = []
+        var stringMacros: [String: String] = [:]
 
         while index < count {
             guard chars[index] == "@" else {
@@ -53,8 +54,12 @@ public enum BibliographyCodec {
             let closeDelim: Character = openDelim == "{" ? "}" : ")"
             index += 1
 
-            if entryType == "comment" || entryType == "preamble" || entryType == "string" {
+            if entryType == "comment" || entryType == "preamble" {
                 skipBalanced(chars, &index, open: openDelim, close: closeDelim)
+                continue
+            }
+            if entryType == "string" {
+                parseStringMacro(chars, &index, closeDelim: closeDelim, macros: &stringMacros)
                 continue
             }
 
@@ -89,7 +94,7 @@ public enum BibliographyCodec {
                 }
                 index += 1
                 skipWhitespace(chars, &index)
-                let value = readFieldValue(chars, &index, stopAt: closeDelim)
+                let value = readFieldValue(chars, &index, stopAt: closeDelim, macros: stringMacros)
                 if !value.isEmpty {
                     fields[fieldName] = unescapeBibTeX(value)
                 }
@@ -208,69 +213,209 @@ public enum BibliographyCodec {
         }
     }
 
-    private static func readFieldValue(_ chars: [Character], _ index: inout Int, stopAt closeDelim: Character) -> String
-    {
-        guard index < chars.count else { return "" }
-        if chars[index] == "{" {
+    private static func parseStringMacro(
+        _ chars: [Character], _ index: inout Int, closeDelim: Character, macros: inout [String: String]
+    ) {
+        skipWhitespace(chars, &index)
+        let nameStart = index
+        while index < chars.count,
+            chars[index].isLetter || chars[index].isNumber || chars[index] == "_" || chars[index] == "-"
+        {
             index += 1
-            let start = index
-            var depth = 1
-            while index < chars.count, depth > 0 {
-                if chars[index] == "{" { depth += 1 } else if chars[index] == "}" { depth -= 1 }
-                if depth > 0 { index += 1 }
-            }
-            let result = String(chars[start..<index])
-            if index < chars.count, chars[index] == "}" { index += 1 }
-            return result
-        } else if chars[index] == "\"" {
+        }
+        let macroName = String(chars[nameStart..<index]).lowercased()
+        skipWhitespace(chars, &index)
+        guard !macroName.isEmpty, index < chars.count, chars[index] == "=" else {
+            skipBalanced(chars, &index, open: closeDelim == "}" ? "{" : "(", close: closeDelim)
+            return
+        }
+        index += 1
+        skipWhitespace(chars, &index)
+        let value = readFieldValue(chars, &index, stopAt: closeDelim, macros: macros)
+        if !value.isEmpty {
+            macros[macroName] = value
+        }
+        skipWhitespace(chars, &index)
+        if index < chars.count, chars[index] == closeDelim {
             index += 1
-            let start = index
-            var escaped = false
-            while index < chars.count {
-                let c = chars[index]
-                if escaped {
-                    escaped = false
-                } else if c == "\\" {
-                    escaped = true
-                } else if c == "\"" {
-                    break
-                }
-                index += 1
-            }
-            let result = String(chars[start..<index])
-            if index < chars.count, chars[index] == "\"" { index += 1 }
-            return result
         } else {
-            let start = index
-            while index < chars.count, chars[index] != ",", chars[index] != closeDelim {
-                index += 1
-            }
-            return String(chars[start..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
+            skipBalanced(chars, &index, open: closeDelim == "}" ? "{" : "(", close: closeDelim)
         }
     }
 
+    private static func readFieldValue(
+        _ chars: [Character], _ index: inout Int, stopAt closeDelim: Character, macros: [String: String]
+    ) -> String {
+        var parts: [String] = []
+        while index < chars.count {
+            skipWhitespace(chars, &index)
+            guard index < chars.count, chars[index] != ",", chars[index] != closeDelim else { break }
+            if chars[index] == "{" {
+                index += 1
+                let start = index
+                var depth = 1
+                while index < chars.count, depth > 0 {
+                    if chars[index] == "{" { depth += 1 } else if chars[index] == "}" { depth -= 1 }
+                    if depth > 0 { index += 1 }
+                }
+                parts.append(String(chars[start..<index]))
+                if index < chars.count, chars[index] == "}" { index += 1 }
+            } else if chars[index] == "\"" {
+                index += 1
+                let start = index
+                var depth = 0
+                var escaped = false
+                while index < chars.count {
+                    let c = chars[index]
+                    if escaped {
+                        escaped = false
+                    } else if c == "\\" {
+                        escaped = true
+                    } else if c == "{" {
+                        depth += 1
+                    } else if c == "}", depth > 0 {
+                        depth -= 1
+                    } else if c == "\"", depth == 0 {
+                        break
+                    }
+                    index += 1
+                }
+                parts.append(String(chars[start..<index]))
+                if index < chars.count, chars[index] == "\"" { index += 1 }
+            } else {
+                let start = index
+                while index < chars.count, chars[index] != ",", chars[index] != closeDelim, chars[index] != "#" {
+                    index += 1
+                }
+                let token = String(chars[start..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !token.isEmpty {
+                    parts.append(macros[token.lowercased()] ?? token)
+                }
+            }
+            skipWhitespace(chars, &index)
+            if index < chars.count, chars[index] == "#" {
+                index += 1
+                continue
+            }
+            break
+        }
+        return parts.joined()
+    }
+
+    private static let latexAccentMap: [Character: [Character: String]] = [
+        "\"": [
+            "a": "ä", "e": "ë", "i": "ï", "o": "ö", "u": "ü", "y": "ÿ",
+            "A": "Ä", "E": "Ë", "I": "Ï", "O": "Ö", "U": "Ü", "Y": "Ÿ",
+        ],
+        "'": [
+            "a": "á", "e": "é", "i": "í", "o": "ó", "u": "ú", "y": "ý",
+            "c": "ć", "n": "ń", "s": "ś", "z": "ź",
+            "A": "Á", "E": "É", "I": "Í", "O": "Ó", "U": "Ú", "Y": "Ý",
+            "C": "Ć", "N": "Ń", "S": "Ś", "Z": "Ź",
+        ],
+        "`": [
+            "a": "à", "e": "è", "i": "ì", "o": "ò", "u": "ù",
+            "A": "À", "E": "È", "I": "Ì", "O": "Ò", "U": "Ù",
+        ],
+        "^": [
+            "a": "â", "e": "ê", "i": "î", "o": "ô", "u": "û",
+            "A": "Â", "E": "Ê", "I": "Î", "O": "Ô", "U": "Û",
+        ],
+        "~": [
+            "a": "ã", "n": "ñ", "o": "õ",
+            "A": "Ã", "N": "Ñ", "O": "Õ",
+        ],
+        "c": ["c": "ç", "C": "Ç", "s": "ş", "S": "Ş"],
+        "v": ["c": "č", "C": "Č", "s": "š", "S": "Š", "z": "ž", "Z": "Ž", "r": "ř", "R": "Ř"],
+        "u": ["a": "ă", "A": "Ă", "g": "ğ", "G": "Ğ"],
+        "=": ["a": "ā", "A": "Ā", "e": "ē", "E": "Ē", "i": "ī", "I": "Ī", "o": "ō", "O": "Ō", "u": "ū", "U": "Ū"],
+        "r": ["a": "å", "A": "Å", "u": "ů", "U": "Ů"],
+    ]
+
+    private static let latexLigatureMap: [String: String] = [
+        "aa": "å", "AA": "Å", "ae": "æ", "AE": "Æ", "oe": "œ", "OE": "Œ",
+        "o": "ø", "O": "Ø", "l": "ł", "L": "Ł", "ss": "ß",
+    ]
+
+    private static func decodeLatexDiacritics(_ raw: String) -> String {
+        guard raw.contains("\\") else { return raw }
+        let chars = Array(raw)
+        let n = chars.count
+        var out = ""
+        out.reserveCapacity(n)
+        var i = 0
+        while i < n {
+            if chars[i] == "\\", i + 1 < n {
+                let cmd = chars[i + 1]
+                // Single-symbol accent: \"o, \"{o}, \'e, \'{e}, \~n, \`a, \^o, \=a
+                if let table = latexAccentMap[cmd], !cmd.isLetter {
+                    var j = i + 2
+                    if j < n, chars[j] == "{" {
+                        j += 1
+                        if j < n, let replacement = table[chars[j]], j + 1 < n, chars[j + 1] == "}" {
+                            out.append(replacement)
+                            i = j + 2
+                            continue
+                        }
+                    } else if j < n, let replacement = table[chars[j]] {
+                        out.append(replacement)
+                        i = j + 1
+                        continue
+                    }
+                }
+                // Letter accent command: \c{c}, \v{s}, \u{g}, \r{a} (or `\c c`)
+                if cmd.isLetter, let table = latexAccentMap[cmd] {
+                    let j = i + 2
+                    if j < n, chars[j] == "{" {
+                        if j + 2 < n, let replacement = table[chars[j + 1]], chars[j + 2] == "}" {
+                            out.append(replacement)
+                            i = j + 3
+                            continue
+                        }
+                    } else if j + 1 < n, chars[j] == " ", let replacement = table[chars[j + 1]] {
+                        out.append(replacement)
+                        i = j + 2
+                        continue
+                    }
+                }
+                // Special letter macros: \o, \O, \ae, \AE, \oe, \OE, \ss, \aa, \AA, \l, \L
+                if cmd.isLetter {
+                    var end = i + 1
+                    while end < n, chars[end].isLetter { end += 1 }
+                    let macro = String(chars[(i + 1)..<end])
+                    if let replacement = latexLigatureMap[macro] {
+                        out.append(replacement)
+                        i = end
+                        if i + 1 < n, chars[i] == "{", chars[i + 1] == "}" {
+                            i += 2
+                        }
+                        continue
+                    }
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
+    }
+
     private static func unescapeBibTeX(_ raw: String) -> String {
-        var value =
-            raw
-            .replacingOccurrences(of: #"\{|\}"#, with: "", options: .regularExpression)
+        var value = decodeLatexDiacritics(raw)
+            .replacingOccurrences(of: "{", with: "")
+            .replacingOccurrences(of: "}", with: "")
             .replacingOccurrences(of: "\\&", with: "&")
             .replacingOccurrences(of: "\\%", with: "%")
             .replacingOccurrences(of: "\\_", with: "_")
+            .replacingOccurrences(of: "\\$", with: "$")
+            .replacingOccurrences(of: "\\#", with: "#")
         value = value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func parseKeywords(_ raw: String?) -> [String] {
         guard let raw, !raw.isEmpty else { return [] }
-        let parts = raw.components(separatedBy: CharacterSet(charactersIn: ",;，；\n"))
-        var seen: Set<String> = []
-        var result: [String] = []
-        for part in parts {
-            let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty, seen.insert(clean.lowercased()).inserted else { continue }
-            result.append(clean)
-        }
-        return result
+        return raw.components(separatedBy: CharacterSet(charactersIn: ",;，；\n"))
+            .deduplicatedCaseInsensitive { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
     /// Parses Zotero / Better BibTeX `file = {desc:/path/to/paper.pdf:application/pdf;...}` entries.

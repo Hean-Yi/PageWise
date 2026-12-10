@@ -26,6 +26,13 @@ public final class ReaderModel {
     @ObservationIgnored private(set) var stateRevision: UInt64 = 0
     @ObservationIgnored var pendingWorkspaceUpdates: [String: PaperWorkspace] = [:]
     @ObservationIgnored private var paperIndexCache: (revision: UInt64, byID: [UUID: Paper])?
+    @ObservationIgnored private var highlightsCache: (revision: UInt64, paperID: UUID?, items: [Highlight])?
+    @ObservationIgnored private var chatsCache: (revision: UInt64, paperID: UUID?, resetAt: Date?, items: [ChatTurn])?
+    @ObservationIgnored var bookmarksCache: (revision: UInt64, paperID: UUID?, items: [PageBookmark])?
+    @ObservationIgnored private var derivedProfilePersistTask: Task<Void, Never>?
+    @ObservationIgnored var knowledgeGraphFingerprintCache: (revision: UInt64, pending: Set<UUID>, fingerprint: String)?
+    @ObservationIgnored var lastPaperAssistantInjectedLessonIDs: [UUID] = []
+    @ObservationIgnored public internal(set) var lastPaperAssistantStreamUsage: StreamUsage?
 
     func paper(byID id: UUID) -> Paper? {
         if let cache = paperIndexCache, cache.revision == stateRevision {
@@ -280,14 +287,35 @@ public final class ReaderModel {
         return pages.indices.lazy.map { pages[$0].id.uuidString }
     }
     public var pageKeys: [String] { Array(displayedPageKeys) }
-    public var currentHighlights: [Highlight] { state.highlights.filter { $0.paperID == selectedPaperID } }
+    public var currentHighlights: [Highlight] {
+        if let cache = highlightsCache, cache.revision == stateRevision, cache.paperID == selectedPaperID {
+            return cache.items
+        }
+        let items = state.highlights.filter { $0.paperID == selectedPaperID }
+        highlightsCache = (stateRevision, selectedPaperID, items)
+        return items
+    }
+
     public var currentChats: [ChatTurn] {
         guard let id = selectedPaperID else { return [] }
         let resetAt = paperDiscussionResetAt[id]
-        return state.chats.filter { turn in
+        if let cache = chatsCache, cache.revision == stateRevision, cache.paperID == id, cache.resetAt == resetAt {
+            return cache.items
+        }
+        let items = state.chats.filter { turn in
             guard turn.paperID == id else { return false }
             if let resetAt, turn.closeReadingVersion == nil, turn.createdAt <= resetAt { return false }
             return true
+        }
+        chatsCache = (stateRevision, id, resetAt, items)
+        return items
+    }
+
+    private func enqueueDerivedProfileWrite(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = derivedProfilePersistTask
+        derivedProfilePersistTask = Task(priority: .utility) {
+            _ = await previous?.value
+            await operation()
         }
     }
 
@@ -298,7 +326,7 @@ public final class ReaderModel {
         let now = Date()
         implicitFeedbackProfile.recordDimension(dimension, event: event, shelfID: shelfID, at: now)
         let store = implicitFeedback
-        Task(priority: .utility) {
+        enqueueDerivedProfileWrite {
             await store.recordDimension(dimension, event: event, shelfID: shelfID, at: now)
         }
     }
@@ -312,7 +340,7 @@ public final class ReaderModel {
         implicitFeedbackProfile.recordRetrievalClick(
             matchedLexical: matchedLexical, matchedSemantic: matchedSemantic, shelfID: resolvedShelf, at: now)
         let store = implicitFeedback
-        Task(priority: .utility) {
+        enqueueDerivedProfileWrite {
             await store.recordRetrievalClick(
                 matchedLexical: matchedLexical, matchedSemantic: matchedSemantic, shelfID: resolvedShelf, at: now)
         }
@@ -329,7 +357,7 @@ public final class ReaderModel {
             recordProceduralPositiveOutcome(.semanticGraphDismissed, shelfID: resolvedShelf, target: "semantic_graph")
         }
         let store = implicitFeedback
-        Task(priority: .utility) {
+        enqueueDerivedProfileWrite {
             await store.recordGraphRelation(relation, dismissed: dismissed, shelfID: resolvedShelf, at: now)
         }
     }
@@ -347,10 +375,30 @@ public final class ReaderModel {
                 turnID: turnID, eventID: eventID, at: now) != nil
         else { return }
         let store = proceduralMemory
-        Task(priority: .utility) {
+        enqueueDerivedProfileWrite {
             await store.record(
                 kind, scopeKey: scope, target: target, errorKind: errorKind,
                 turnID: turnID, eventID: eventID, at: now)
+        }
+    }
+
+    public func recordProceduralReflectedLesson(
+        kind: AgentProceduralProfile.SignalKind, shelfID: UUID? = nil, target: String,
+        errorKind: AgentToolErrorKind? = nil, ruleText: String, turnID: UUID = UUID()
+    ) {
+        let scope = shelfID.map { "shelf:" + $0.uuidString } ?? "global"
+        let now = Date()
+        let eventID = UUID()
+        guard
+            proceduralProfile.recordReflectedLesson(
+                kind: kind, scopeKey: scope, target: target, errorKind: errorKind,
+                ruleText: ruleText, turnID: turnID, eventID: eventID, at: now) != nil
+        else { return }
+        let store = proceduralMemory
+        enqueueDerivedProfileWrite {
+            await store.recordReflectedLesson(
+                kind: kind, scopeKey: scope, target: target, errorKind: errorKind,
+                ruleText: ruleText, turnID: turnID, eventID: eventID, at: now)
         }
     }
 
@@ -358,12 +406,25 @@ public final class ReaderModel {
         _ kind: AgentProceduralProfile.SignalKind, shelfID: UUID? = nil, target: String
     ) {
         let scope = shelfID.map { "shelf:" + $0.uuidString } ?? "global"
-        guard proceduralProfile.hasActiveLesson(kind, scopeKey: scope, target: target) else { return }
+        guard proceduralProfile.hasActiveLesson(kind, scopeKey: scope, target: target, includeGlobalFallback: true)
+        else { return }
         let now = Date()
         proceduralProfile.recordPositiveOutcome(kind, scopeKey: scope, target: target, at: now)
         let store = proceduralMemory
-        Task(priority: .utility) {
+        enqueueDerivedProfileWrite {
             await store.recordPositiveOutcome(kind, scopeKey: scope, target: target, at: now)
+        }
+    }
+
+    public func recordProceduralInjectionOutcome(lessonIDs: [UUID], succeeded: Bool) {
+        guard !lessonIDs.isEmpty else { return }
+        let now = Date()
+        guard proceduralProfile.recordInjectionOutcome(lessonIDs: lessonIDs, succeeded: succeeded, at: now) else {
+            return
+        }
+        let store = proceduralMemory
+        enqueueDerivedProfileWrite {
+            await store.recordInjectionOutcome(lessonIDs: lessonIDs, succeeded: succeeded, at: now)
         }
     }
 
@@ -372,7 +433,7 @@ public final class ReaderModel {
         proceduralProfile = AgentProceduralProfile()
         let feedbackStore = implicitFeedback
         let procStore = proceduralMemory
-        Task(priority: .utility) {
+        enqueueDerivedProfileWrite {
             await feedbackStore.reset()
             await procStore.reset()
         }
@@ -395,15 +456,21 @@ public final class ReaderModel {
             await memorySleep.restore()
             await noteReview.restoreCursor()
             researchBriefMaintenance.sourcesChanged()
-            backfillLibraryAbstracts()
-            paperSearchWarmup.enqueue(state.papers)
-            let notes = state.readingNotes
-            let titles = Dictionary(
-                state.papers.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+            // Stagger secondary background warmups after the initial frame so startup stays responsive.
             Task(priority: .utility) { [weak self] in
-                guard let self else { return }
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self, self.loaded else { return }
+                self.backfillLibraryAbstracts()
+                self.paperSearchWarmup.enqueue(self.state.papers)
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard self.loaded else { return }
+                let notes = self.state.readingNotes
+                let titles = Dictionary(
+                    self.state.papers.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
                 await self.readingNoteIndex.warm(notes: notes, paperTitles: titles)
                 try? await self.researchMemory.prepare(self.state)
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard self.loaded else { return }
                 _ = await self.refreshKnowledgeGraph()
             }
         } catch {
@@ -473,6 +540,214 @@ public final class ReaderModel {
         selectedSection = destination.rawValue
     }
 
+    private struct SaveMutations {
+        var importedPaper: Paper?
+        var requestedAt: Date?
+        var publicationID: String?
+        var deletingPaper: UUID?
+        var shelfChange: ShelfChange?
+        var importShelfID: UUID?
+        var orderChange: LibraryOrderChange?
+        var publication: Paper?
+        var priorDeletion: Date?
+        var link: (paperID: UUID, url: String)?
+        var fillingSourceAbstract: PublicationAbstractFill?
+        var presentingReflow: (paperID: UUID, jobID: UUID)?
+        var insertingNote: AnchoredNoteInsertion?
+        var closeReading: (notes: [AnchoredNoteInsertion], report: ChatTurn)?
+        var obsidianBinding: ObsidianNoteBinding?
+        var proposingQuestion: ResearchQuestionProposal?
+        var proposingMemory: MemoryStatementProposal?
+        var memoryMutation: MemoryRecordMutation?
+        var memoryMutations: [MemoryRecordMutation] = []
+        var noteRevisionMutation: NoteRevisionMutation?
+        var preferenceChange: ReaderPreferenceChange?
+        var bibliographyMutation: BibliographyMutation?
+    }
+
+    private struct PreparedSaveWork {
+        var removed: Paper?
+        var switchedToSourceReflowID: UUID?
+        var additions: [ReadingNote] = []
+        var noteMarks: [Highlight] = []
+        var report: ChatTurn?
+        var appliedMemoryMutations: [MemoryRecordMutation] = []
+    }
+
+    /// Single source of truth for applying save mutations to both the pre-write `snapshot` and
+    /// post-commit `self.state`, eliminating duplicate mutation branches.
+    private func applySaveMutations(
+        to target: inout LibraryState,
+        _ mutations: SaveMutations,
+        prepared: inout PreparedSaveWork,
+        isCommitPhase: Bool
+    ) throws -> Bool {
+        if let preferenceChange = mutations.preferenceChange, !preferenceChange.apply(to: &target) { return false }
+        if let bibliographyMutation = mutations.bibliographyMutation, !bibliographyMutation.apply(to: &target) {
+            return false
+        }
+        if let memoryMutation = mutations.memoryMutation {
+            guard memoryMutation.apply(to: &target) else { return false }
+            if !isCommitPhase { prepared.appliedMemoryMutations.append(memoryMutation) }
+        }
+        if !mutations.memoryMutations.isEmpty {
+            var appliedBatch: [MemoryRecordMutation] = []
+            for item in mutations.memoryMutations where item.apply(to: &target) {
+                appliedBatch.append(item)
+            }
+            guard !appliedBatch.isEmpty else { return false }
+            if !isCommitPhase { prepared.appliedMemoryMutations.append(contentsOf: appliedBatch) }
+        }
+        if let noteRevisionMutation = mutations.noteRevisionMutation,
+            noteRevisionMutation.apply(to: &target, excluding: pendingImportIDs) == 0
+        {
+            return false
+        }
+        if let proposingQuestion = mutations.proposingQuestion {
+            guard proposingQuestion.isEligible(in: target, excluding: pendingImportIDs) else { return false }
+            target.memories.append(proposingQuestion.item)
+        }
+        if let proposingMemory = mutations.proposingMemory {
+            guard
+                MemoryStatementProposal.isEligible(
+                    proposingMemory.item, in: target, excluding: pendingImportIDs)
+            else { return false }
+            target.memories.append(proposingMemory.item)
+            if let chatIndex = target.chats.firstIndex(where: { $0.id == proposingMemory.item.sourceID }) {
+                target.chats[chatIndex].backgroundSources?.include(proposingMemory.item)
+            }
+        }
+        if let deletingPaper = mutations.deletingPaper {
+            if isCommitPhase {
+                if let removed = prepared.removed {
+                    try target.removePaper(removed.id)
+                }
+            } else {
+                prepared.removed = try target.removePaper(deletingPaper)
+            }
+        }
+        if let importedPaper = mutations.importedPaper {
+            if !isCommitPhase, let requestedAt = mutations.requestedAt,
+                wasPaperDeleted(
+                    since: requestedAt, digest: importedPaper.digest, publicationID: mutations.publicationID)
+            {
+                throw ReaderError.message("这次导入期间论文已被删除，请重新选择下载。")
+            }
+            target.papers.insert(importedPaper, at: 0)
+            if let importShelfID = mutations.importShelfID {
+                try target.apply(.move(paperID: importedPaper.id, shelfID: importShelfID))
+            }
+        }
+        mutations.obsidianBinding?.apply(to: &target)
+        if let shelfChange = mutations.shelfChange {
+            if isCommitPhase {
+                switch shelfChange {
+                case .delete(let id), .deleteIfUnchanged(let id, _, _):
+                    target.removePreferences(forDeletedShelf: id)
+                default: break
+                }
+            } else {
+                try target.apply(shelfChange)
+            }
+        }
+        if !isCommitPhase, let orderChange = mutations.orderChange {
+            try target.apply(orderChange)
+        }
+        mutations.fillingSourceAbstract?.apply(to: &target)
+        if let link = mutations.link {
+            guard let index = target.papers.firstIndex(where: { $0.id == link.paperID }) else {
+                if !isCommitPhase { throw ReaderError.message("论文已不在书库中。") }
+                return true
+            }
+            var urls = target.papers[index].linkedPublicationURLs ?? []
+            if !urls.contains(link.url) { urls.append(link.url) }
+            target.papers[index].linkedPublicationURLs = urls
+        }
+        if let publication = mutations.publication {
+            if !isCommitPhase {
+                guard lastPaperDeletion[publication.id] == mutations.priorDeletion else { throw CancellationError() }
+                guard let index = target.papers.firstIndex(where: { $0.id == publication.id }) else {
+                    throw ReaderError.message("论文已不在书库中，未发布页面。")
+                }
+                Self.applyReflow(publication, to: &target.papers[index])
+            } else if let index = target.papers.firstIndex(where: { $0.id == publication.id }) {
+                let wasLocal = !target.papers[index].usesSourceReflow
+                Self.applyReflow(publication, to: &target.papers[index])
+                if wasLocal, target.papers[index].usesSourceReflow {
+                    prepared.switchedToSourceReflowID = publication.id
+                }
+            }
+        }
+        if let presentingReflow = mutations.presentingReflow {
+            if !isCommitPhase {
+                guard let index = target.papers.firstIndex(where: { $0.id == presentingReflow.paperID }),
+                    target.papers[index].reflowJob?.id == presentingReflow.jobID
+                else { throw CancellationError() }
+                target.papers[index].reflowJob?.hasPresentedContent = true
+            } else if let index = target.papers.firstIndex(where: { $0.id == presentingReflow.paperID }),
+                target.papers[index].reflowJob?.id == presentingReflow.jobID
+            {
+                target.papers[index].reflowJob?.hasPresentedContent = true
+            }
+        }
+        if isCommitPhase {
+            if !prepared.additions.isEmpty { target.readingNotes.append(contentsOf: prepared.additions) }
+            if !prepared.noteMarks.isEmpty { target.highlights.append(contentsOf: prepared.noteMarks) }
+            if let report = prepared.report { target.chats.append(report) }
+        } else {
+            var report = mutations.closeReading?.report
+            let priorIDs: Set<UUID> =
+                report.map { next in
+                    Set(
+                        target.chats.filter {
+                            $0.paperID == next.paperID && $0.closeReadingVersion == next.closeReadingVersion
+                                && $0.question == next.question
+                        }.flatMap { $0.closeReadingNoteIDs ?? [] })
+                } ?? []
+            let insertions = mutations.closeReading?.notes ?? mutations.insertingNote.map { [$0] } ?? []
+            for insertion in insertions {
+                // Respect edits and deletions when a new run revisits the exact passage.
+                if !priorIDs.isEmpty, !insertion.note.isDocumentSummary,
+                    let index = report?.closeReadingNoteIDs?.firstIndex(of: insertion.note.id),
+                    let previous = target.readingNotes.last(where: {
+                        priorIDs.contains($0.id) && $0.contentVersion == insertion.note.contentVersion
+                            && $0.anchors == insertion.note.anchors
+                            && ($0.deletedAt != nil || $0.createdAt != $0.modifiedAt)
+                    })
+                {
+                    if previous.deletedAt != nil {
+                        report?.closeReadingNoteIDs?.remove(at: index)
+                    } else {
+                        report?.closeReadingNoteIDs?[index] = previous.id
+                    }
+                    continue
+                }
+                try validateLocalPassageTargets(insertion.note.citations ?? [])
+                if let scope = insertion.scope {
+                    try validateDiscussionScope(
+                        scope, usesHTMLAnchor: insertion.note.anchors.first?.target != "pdf")
+                }
+                if let existing = try insertion.existing(in: target.readingNotes) {
+                    if report?.readingNoteID == insertion.note.id { report?.readingNoteID = existing.id }
+                    if let index = report?.closeReadingNoteIDs?.firstIndex(of: insertion.note.id) {
+                        report?.closeReadingNoteIDs?[index] = existing.id
+                    }
+                    continue
+                }
+                let marks = insertion.newHighlights(in: target.highlights)
+                prepared.additions.append(insertion.note)
+                prepared.noteMarks += marks
+                target.readingNotes.append(insertion.note)
+                target.highlights += marks
+            }
+            if let report {
+                prepared.report = report
+                target.chats.append(report)
+            }
+        }
+        return true
+    }
+
     @discardableResult func save(
         cancellable: Bool = false, adding importedPaper: Paper? = nil, requestedAt: Date? = nil,
         publicationID: String? = nil, deletingPaper: UUID? = nil,
@@ -484,12 +759,23 @@ public final class ReaderModel {
         closeReading: (notes: [AnchoredNoteInsertion], report: ChatTurn)? = nil,
         obsidianBinding: ObsidianNoteBinding? = nil, proposingQuestion: ResearchQuestionProposal? = nil,
         proposingMemory: MemoryStatementProposal? = nil, memoryMutation: MemoryRecordMutation? = nil,
+        memoryMutations: [MemoryRecordMutation] = [],
         noteRevisionMutation: NoteRevisionMutation? = nil, preferenceChange: ReaderPreferenceChange? = nil,
         bibliographyMutation: BibliographyMutation? = nil
     ) async -> Bool {
         guard loaded else { return false }
         let previous = saveQueue
-        let priorDeletion = publication.flatMap { lastPaperDeletion[$0.id] }
+        let mutations = SaveMutations(
+            importedPaper: importedPaper, requestedAt: requestedAt, publicationID: publicationID,
+            deletingPaper: deletingPaper, shelfChange: shelfChange, importShelfID: importShelfID,
+            orderChange: orderChange, publication: publication,
+            priorDeletion: publication.flatMap { lastPaperDeletion[$0.id] }, link: link,
+            fillingSourceAbstract: fillingSourceAbstract, presentingReflow: presentingReflow,
+            insertingNote: insertingNote, closeReading: closeReading, obsidianBinding: obsidianBinding,
+            proposingQuestion: proposingQuestion, proposingMemory: proposingMemory,
+            memoryMutation: memoryMutation, memoryMutations: memoryMutations,
+            noteRevisionMutation: noteRevisionMutation, preferenceChange: preferenceChange,
+            bibliographyMutation: bibliographyMutation)
         let store = store
         let task = Task { @MainActor [weak self] in
             _ = await previous?.value
@@ -504,212 +790,39 @@ public final class ReaderModel {
                 }
                 self.flushPendingWorkspaceUpdates()
                 var snapshot = self.state
-                if let preferenceChange, !preferenceChange.apply(to: &snapshot) { return false }
-                if let bibliographyMutation, !bibliographyMutation.apply(to: &snapshot) { return false }
-                if let memoryMutation, !memoryMutation.apply(to: &snapshot) { return false }
-                if let noteRevisionMutation,
-                    noteRevisionMutation.apply(to: &snapshot, excluding: self.pendingImportIDs) == 0
-                {
-                    return false
-                }
-                if let proposingQuestion {
-                    guard proposingQuestion.isEligible(in: snapshot, excluding: self.pendingImportIDs) else {
-                        return false
-                    }
-                    snapshot.memories.append(proposingQuestion.item)
-                }
-                if let proposingMemory {
-                    guard
-                        MemoryStatementProposal.isEligible(
-                            proposingMemory.item, in: snapshot, excluding: self.pendingImportIDs)
-                    else { return false }
-                    snapshot.memories.append(proposingMemory.item)
-                    if let chatIndex = snapshot.chats.firstIndex(where: { $0.id == proposingMemory.item.sourceID }) {
-                        snapshot.chats[chatIndex].backgroundSources?.include(proposingMemory.item)
-                    }
-                }
-                let removed = try deletingPaper.map { try snapshot.removePaper($0) }
-                if let importedPaper {
-                    if let requestedAt,
-                        self.wasPaperDeleted(
-                            since: requestedAt, digest: importedPaper.digest, publicationID: publicationID)
-                    {
-                        throw ReaderError.message("这次导入期间论文已被删除，请重新选择下载。")
-                    }
-                    snapshot.papers.insert(importedPaper, at: 0)
-                    if let importShelfID {
-                        try snapshot.apply(.move(paperID: importedPaper.id, shelfID: importShelfID))
-                    }
-                }
-                obsidianBinding?.apply(to: &snapshot)
-                if let shelfChange { try snapshot.apply(shelfChange) }
-                if let orderChange { try snapshot.apply(orderChange) }
-                fillingSourceAbstract?.apply(to: &snapshot)
-                if let link {
-                    guard let index = snapshot.papers.firstIndex(where: { $0.id == link.paperID }) else {
-                        throw ReaderError.message("论文已不在书库中。")
-                    }
-                    var urls = snapshot.papers[index].linkedPublicationURLs ?? []
-                    if !urls.contains(link.url) { urls.append(link.url) }
-                    snapshot.papers[index].linkedPublicationURLs = urls
-                }
-                if let publication {
-                    guard self.lastPaperDeletion[publication.id] == priorDeletion else { throw CancellationError() }
-                    guard let index = snapshot.papers.firstIndex(where: { $0.id == publication.id }) else {
-                        throw ReaderError.message("论文已不在书库中，未发布页面。")
-                    }
-                    Self.applyReflow(publication, to: &snapshot.papers[index])
-                }
-                if let presentingReflow {
-                    guard let index = snapshot.papers.firstIndex(where: { $0.id == presentingReflow.paperID }),
-                        snapshot.papers[index].reflowJob?.id == presentingReflow.jobID
-                    else { throw CancellationError() }
-                    snapshot.papers[index].reflowJob?.hasPresentedContent = true
-                }
-                var additions: [ReadingNote] = []
-                var noteMarks: [Highlight] = []
-                var report = closeReading?.report
-                let priorIDs: Set<UUID> =
-                    report.map { next in
-                        Set(
-                            snapshot.chats.filter {
-                                $0.paperID == next.paperID && $0.closeReadingVersion == next.closeReadingVersion
-                                    && $0.question == next.question
-                            }.flatMap { $0.closeReadingNoteIDs ?? [] })
-                    } ?? []
-                let insertions = closeReading?.notes ?? insertingNote.map { [$0] } ?? []
-                for insertion in insertions {
-                    // Respect edits and deletions when a new run revisits the exact passage.
-                    if !priorIDs.isEmpty, !insertion.note.isDocumentSummary,
-                        let index = report?.closeReadingNoteIDs?.firstIndex(of: insertion.note.id),
-                        let previous = snapshot.readingNotes.last(where: {
-                            priorIDs.contains($0.id) && $0.contentVersion == insertion.note.contentVersion
-                                && $0.anchors == insertion.note.anchors
-                                && ($0.deletedAt != nil || $0.createdAt != $0.modifiedAt)
-                        })
-                    {
-                        if previous.deletedAt != nil {
-                            report?.closeReadingNoteIDs?.remove(at: index)
-                        } else {
-                            report?.closeReadingNoteIDs?[index] = previous.id
-                        }
-                        continue
-                    }
-                    try self.validateLocalPassageTargets(insertion.note.citations ?? [])
-                    if let scope = insertion.scope {
-                        try self.validateDiscussionScope(
-                            scope, usesHTMLAnchor: insertion.note.anchors.first?.target != "pdf")
-                    }
-                    if let existing = try insertion.existing(in: snapshot.readingNotes) {
-                        if report?.readingNoteID == insertion.note.id { report?.readingNoteID = existing.id }
-                        if let index = report?.closeReadingNoteIDs?.firstIndex(of: insertion.note.id) {
-                            report?.closeReadingNoteIDs?[index] = existing.id
-                        }
-                        continue
-                    }
-                    let marks = insertion.newHighlights(in: snapshot.highlights)
-                    additions.append(insertion.note)
-                    noteMarks += marks
-                    snapshot.readingNotes.append(insertion.note)
-                    snapshot.highlights += marks
-                }
-                if let report { snapshot.chats.append(report) }
-                let changes = try await store.save(snapshot, respectingCancellation: cancellable, deleting: removed)
-                if let preferenceChange, !preferenceChange.apply(to: &self.state) {
+                var prepared = PreparedSaveWork()
+                guard try self.applySaveMutations(to: &snapshot, mutations, prepared: &prepared, isCommitPhase: false)
+                else { return false }
+                let changes = try await store.save(
+                    snapshot, respectingCancellation: cancellable, deleting: prepared.removed)
+                guard try self.applySaveMutations(to: &self.state, mutations, prepared: &prepared, isCommitPhase: true)
+                else {
+                    // Concurrent state changed during disk I/O; reconcile disk with live state.
                     try await store.save(self.state)
                     return false
                 }
-                if let bibliographyMutation, !bibliographyMutation.apply(to: &self.state) {
-                    try await store.save(self.state)
-                    return false
+                if let removed = prepared.removed { self.didDeletePaper(removed) }
+                if let importedPaper = mutations.importedPaper { self.paperSearchWarmup.enqueue([importedPaper]) }
+                if let switchedID = prepared.switchedToSourceReflowID {
+                    self.pdfDocumentTranslation.discard(switchedID)
+                    if self.selectedPaperID == switchedID { self.pdfBilingual.close() }
                 }
-                if let memoryMutation {
-                    if !memoryMutation.apply(to: &self.state) {
-                        try await store.save(self.state)
-                        return false
-                    }
-                    if let trigger = memoryMutation.auditTrigger {
+                for applied in prepared.appliedMemoryMutations {
+                    if let trigger = applied.auditTrigger {
                         try? await store.recordMemoryAudit(
-                            memoryID: memoryMutation.memoryID, action: memoryMutation.auditAction, trigger: trigger)
-                    }
-                }
-                if let noteRevisionMutation,
-                    noteRevisionMutation.apply(to: &self.state, excluding: self.pendingImportIDs) == 0
-                {
-                    try await store.save(self.state)
-                    return false
-                }
-                if let proposingQuestion {
-                    if proposingQuestion.isEligible(in: self.state, excluding: self.pendingImportIDs) {
-                        self.state.memories.append(proposingQuestion.item)
-                    } else {
-                        // The note or a correction changed during disk I/O. Remove the unexposed proposal before the next queued writer.
-                        try await store.save(self.state)
-                        return false
-                    }
-                }
-                if let proposingMemory {
-                    if MemoryStatementProposal.isEligible(
-                        proposingMemory.item, in: self.state, excluding: self.pendingImportIDs)
-                    {
-                        self.state.memories.append(proposingMemory.item)
-                        if let chatIndex = self.state.chats.firstIndex(where: { $0.id == proposingMemory.item.sourceID }
-                        ) {
-                            self.state.chats[chatIndex].backgroundSources?.include(proposingMemory.item)
-                        }
-                    } else {
-                        try await store.save(self.state)
-                        return false
+                            memoryID: applied.memoryID, action: applied.auditAction, trigger: trigger)
                     }
                 }
                 if changes.researchSourcesChanged {
                     self.researchBriefMaintenance.sourcesChanged()
                     self.memorySleep.sourcesChanged()
                 }
-                if let removed {
-                    self.didDeletePaper(removed)
-                    try self.state.removePaper(removed.id)
-                }
-                if !additions.isEmpty { self.state.readingNotes.append(contentsOf: additions) }
-                if !noteMarks.isEmpty { self.state.highlights.append(contentsOf: noteMarks) }
-                if let report { self.state.chats.append(report) }
-                obsidianBinding?.apply(to: &self.state)
-                if let importedPaper {
-                    self.state.papers.insert(importedPaper, at: 0)
-                    self.paperSearchWarmup.enqueue([importedPaper])
-                }
-                fillingSourceAbstract?.apply(to: &self.state)
-                if let link, let index = self.state.papers.firstIndex(where: { $0.id == link.paperID }) {
-                    self.state.papers[index].linkedPublicationURLs =
-                        snapshot.papers.first(where: { $0.id == link.paperID })?.linkedPublicationURLs
-                }
-                if let publication, let index = self.state.papers.firstIndex(where: { $0.id == publication.id }) {
-                    let wasLocal = !self.state.papers[index].usesSourceReflow
-                    Self.applyReflow(publication, to: &self.state.papers[index])
-                    if wasLocal, self.state.papers[index].usesSourceReflow {
-                        self.pdfDocumentTranslation.discard(publication.id)
-                        if self.selectedPaperID == publication.id { self.pdfBilingual.close() }
-                    }
-                }
-                if let presentingReflow,
-                    let index = self.state.papers.firstIndex(where: { $0.id == presentingReflow.paperID }),
-                    self.state.papers[index].reflowJob?.id == presentingReflow.jobID
-                {
-                    self.state.papers[index].reflowJob?.hasPresentedContent = true
-                }
-                if let shelfChange {
-                    switch shelfChange {
-                    case .delete(let id), .deleteIfUnchanged(let id, _, _):
-                        self.state.removePreferences(forDeletedShelf: id)
-                    default: break
-                    }
-                }
                 self.state.shelves = snapshot.shelves
                 self.state.paperShelfIDs = snapshot.paperShelfIDs
                 self.state.paperTags = snapshot.paperTags
                 self.state.manualPaperIDs = snapshot.manualPaperIDs
                 self.state.preferredSort = snapshot.preferredSort
-                if let removed { await self.removeDeletedFiles(removed) }
+                if let removed = prepared.removed { await self.removeDeletedFiles(removed) }
                 return true
             } catch is CancellationError {
                 return false

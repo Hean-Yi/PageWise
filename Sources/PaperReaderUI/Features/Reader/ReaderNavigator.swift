@@ -13,9 +13,6 @@ struct ReaderNavigator: View {
     @FocusState private var searchFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
-    #if os(iOS)
-        @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    #endif
 
     private var sourcePage: Int {
         if model.mode == "original" || model.paper?.canReflow == false { return model.visiblePage }
@@ -73,17 +70,6 @@ struct ReaderNavigator: View {
         let expandable = Set(groups.filter { !$0.children.isEmpty }.map(\.id))
         let pageList = groups.isEmpty && !items.isEmpty
         return VStack(alignment: .leading, spacing: 0) {
-            #if os(iOS)
-                if horizontalSizeClass == .compact {
-                    Button {
-                        model.returnFromReader()
-                        didNavigate()
-                    } label: {
-                        Label(model.readerOrigin.title, systemImage: "arrow.left").labelStyle(
-                            ReaderSymbolLabelStyle(motion: .left))
-                    }.readerIconButtonStyle(.plain).padding(.horizontal, 16).padding(.top, 12)
-                }
-            #endif
             HStack {
                 Text(searching ? "文内查找" : (pageList ? "页码" : "目录"))
                     .font(ReaderTheme.editorial(21)).accessibilityAddTraits(.isHeader)

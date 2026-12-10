@@ -52,12 +52,6 @@ extension ReaderModel {
     public func setActive(_ active: Bool, suspendTranslation: Bool = true) {
         isActive = active
         researchBriefMaintenance.setActive(active)
-        #if os(iOS)
-            if !active {
-                memorySleep.interrupt()
-                noteReview.interrupt()
-            }
-        #endif
         if active {
             pdfDocumentTranslation.activate(session: pdfBilingual)
             beginReading()

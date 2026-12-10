@@ -1,30 +1,16 @@
+import AppKit
 import Foundation
 import PaperReaderKit
-
-#if os(macOS)
-    import AppKit
-#else
-    import UIKit
-#endif
 
 enum ReaderClipboard {
     @discardableResult
     @MainActor static func copy(_ string: String) -> Bool {
-        #if os(macOS)
-            NSPasteboard.general.clearContents()
-            return NSPasteboard.general.setString(string, forType: .string)
-        #else
-            UIPasteboard.general.string = string
-            return true
-        #endif
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(string, forType: .string)
     }
 
     @MainActor static func readString() -> String? {
-        #if os(macOS)
-            NSPasteboard.general.string(forType: .string)
-        #else
-            UIPasteboard.general.string
-        #endif
+        NSPasteboard.general.string(forType: .string)
     }
 }
 

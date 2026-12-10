@@ -234,13 +234,7 @@ struct TopicShelvesView<SortMenu: View>: View {
     }
 }
 
-private var shelfControlSize: CGFloat {
-    #if os(macOS)
-        36
-    #else
-        44
-    #endif
-}
+private let shelfControlSize: CGFloat = 36
 
 /// Measures shelf buttons at their natural widths and moves whole buttons onto the next row.
 typealias ShelfRows = FlowLayout
@@ -290,16 +284,12 @@ private struct TopicShelfItem: View {
         .readerIconButtonStyle(.plain).help(name)
         .accessibilityLabel("\(name)，\(count) 篇论文")
         .accessibilityAddTraits(selected ? .isSelected : [])
-        #if os(macOS)
-            .overlay {
-                NativeShelfDrop(
-                    activate: select, accepts: accepts,
-                    receive: { id in move([PaperShelfDrag.provider(id)]) },
-                    highlight: { targeted = $0 })
-            }
-        #else
-            .onDrop(of: [PaperShelfDrag.typeIdentifier], isTargeted: $targeted, perform: move)
-        #endif
+        .overlay {
+            NativeShelfDrop(
+                activate: select, accepts: accepts,
+                receive: { id in move([PaperShelfDrag.provider(id)]) },
+                highlight: { targeted = $0 })
+        }
         .animation(ReaderMotion.feedback(reduceMotion), value: targeted)
         .onChange(of: dragActive) { _, active in if !active { targeted = false } }
         .onChange(of: targeted) { _, value in

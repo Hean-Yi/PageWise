@@ -30,18 +30,13 @@ public struct LibraryView: View {
     @State private var notebookScroll = NotebookScrollBookmark()
     @State private var expandedNotebookAnnotations = Set<UUID>()
     @State private var dragTarget = false
-    @State private var preferredColumn: NavigationSplitViewColumn = .sidebar
     @State private var toast: String?
     @State private var collection: LibraryCollection = .all
     @State private var columns: NavigationSplitViewVisibility = .all
     @State private var findRequest = 0
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
-    #if os(iOS)
-        @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    #endif
     @ScaledMetric(relativeTo: .subheadline) private var sidebarFontSize: CGFloat = 13
     private let timer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
@@ -101,18 +96,15 @@ public struct LibraryView: View {
                     }
                 ) { id in
                     model.select(id)
-                    preferredColumn = .detail
                 }
             }
-            #if os(macOS)
-                .focusedSceneValue(
-                    \.quickStartPresentation,
-                    model.loaded && !showSettings
-                        ? Binding(get: { guide.step != nil }, set: { if $0 { beginGuide() } else { finishGuide() } })
-                        : nil
-                )
-                .focusedSceneValue(\.readerSettingsPresentation, $showSettings)
-            #endif
+            .focusedSceneValue(
+                \.quickStartPresentation,
+                model.loaded && !showSettings
+                    ? Binding(get: { guide.step != nil }, set: { if $0 { beginGuide() } else { finishGuide() } })
+                    : nil
+            )
+            .focusedSceneValue(\.readerSettingsPresentation, $showSettings)
             .alert(
                 "PageWise",
                 isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })
@@ -143,7 +135,6 @@ public struct LibraryView: View {
             }
             .onChange(of: model.selectedPaperID) { _, id in
                 if id != nil {
-                    preferredColumn = .detail
                     guide.didChooseLibraryPaper()
                 }
                 paperQuestion = ""
@@ -156,11 +147,7 @@ public struct LibraryView: View {
                 if activeID == nil { guide.resumeDeferredNavigation() }
             }
             .onChange(of: scenePhase) { _, phase in
-                #if os(macOS)
-                    model.setActive(phase == .active, suspendTranslation: false)
-                #else
-                    model.setActive(phase == .active, suspendTranslation: phase == .background)
-                #endif
+                model.setActive(phase == .active, suspendTranslation: false)
             }
             .onReceive(timer) { _ in model.tick() }
     }
@@ -253,7 +240,6 @@ public struct LibraryView: View {
             if assistantTab != nil {
                 withAnimation(ReaderMotion.sidebar(reduceMotion)) { assistantTab = nil }
             }
-            preferredColumn = .sidebar
         } else {
             if guide.sampleID == nil || model.selectedPaperID != guide.sampleID || !isReading {
                 let sampleID = await model.openBundledSample()
@@ -264,7 +250,6 @@ public struct LibraryView: View {
                 }
                 guide.sampleID = sampleID
             }
-            preferredColumn = .detail
             let targetTab: AssistantTab? = step == .assistant ? .paper : nil
             if assistantTab != targetTab {
                 withAnimation(ReaderMotion.sidebar(reduceMotion)) { assistantTab = targetTab }
@@ -273,55 +258,38 @@ public struct LibraryView: View {
         }
     }
 
+    private static let macLeftSidebarWidth: CGFloat = 244
+    private static let macLeftSidebarToolbarOffset: CGFloat = 168
+
     private var navigationSurface: some View {
-        #if os(macOS)
-            macOSNavigationSurface
-        #else
-            NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $preferredColumn) {
-                leadingSidebarContent
-                    .navigationSplitViewColumnWidth(min: 210, ideal: 244, max: 320)
-                    .toolbar(removing: .sidebarToggle)
-            } detail: {
-                detailContent(leadingInset: 0)
-            }
-            .modifier(libraryWindowChrome)
-        #endif
-    }
-
-    #if os(macOS)
-        private static let macLeftSidebarWidth: CGFloat = 244
-        private static let macLeftSidebarToolbarOffset: CGFloat = 168
-
-        private var macOSNavigationSurface: some View {
-            let leftVisible = columns != .detailOnly
-            return ZStack(alignment: .leading) {
-                detailContent(leadingInset: leftVisible ? Self.macLeftSidebarWidth : 0)
-                ZStack(alignment: .leading) {
-                    if leftVisible {
-                        leadingSidebarContent
-                            .frame(width: Self.macLeftSidebarWidth)
-                            .background(sidebarBackground.ignoresSafeArea(.container, edges: .top))
-                            .overlay(alignment: .trailing) {
-                                Rectangle().fill(ReaderTheme.line).frame(width: 1)
-                                    .ignoresSafeArea(.container, edges: .top)
-                            }
-                            .transition(reduceMotion ? .identity : .move(edge: .leading))
-                    }
+        let leftVisible = columns != .detailOnly
+        return ZStack(alignment: .leading) {
+            detailContent(leadingInset: leftVisible ? Self.macLeftSidebarWidth : 0)
+            ZStack(alignment: .leading) {
+                if leftVisible {
+                    leadingSidebarContent
+                        .frame(width: Self.macLeftSidebarWidth)
+                        .background(sidebarBackground.ignoresSafeArea(.container, edges: .top))
+                        .overlay(alignment: .trailing) {
+                            Rectangle().fill(ReaderTheme.line).frame(width: 1)
+                                .ignoresSafeArea(.container, edges: .top)
+                        }
+                        .transition(reduceMotion ? .identity : .move(edge: .leading))
                 }
-                .frame(width: Self.macLeftSidebarWidth)
-                .allowsHitTesting(leftVisible)
-                .accessibilityHidden(!leftVisible)
-                .animation(ReaderMotion.sidebar(reduceMotion), value: leftVisible)
             }
-            .clipped()
-            .modifier(libraryWindowChrome)
+            .frame(width: Self.macLeftSidebarWidth)
+            .allowsHitTesting(leftVisible)
+            .accessibilityHidden(!leftVisible)
+            .animation(ReaderMotion.sidebar(reduceMotion), value: leftVisible)
         }
-    #endif
+        .clipped()
+        .modifier(libraryWindowChrome)
+    }
 
     private var leadingSidebarContent: some View {
         ZStack {
             if isReading {
-                ReaderNavigator(model: model, findRequest: findRequest) { preferredColumn = .detail }
+                ReaderNavigator(model: model, findRequest: findRequest) {}
             } else {
                 sidebar
             }
@@ -341,7 +309,6 @@ public struct LibraryView: View {
                     withAnimation(ReaderMotion.sidebar(reduceMotion)) {
                         columns = .all
                     }
-                    preferredColumn = .sidebar
                 }
             },
             onOpenImporter: {
@@ -408,31 +375,29 @@ public struct LibraryView: View {
                     )
                     .frame(width: sidebarWidth)
                     .overlay(alignment: .leading) {
-                        #if os(macOS)
-                            if inline {
-                                Rectangle()
-                                    .fill(Color.clear)
-                                    .frame(width: 8)
-                                    .contentShape(Rectangle())
-                                    .gesture(
-                                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                                            .onChanged { value in
-                                                let base = sidebarDragStartWidth ?? sidebarWidth
-                                                sidebarDragStartWidth = base
-                                                let next = min(520, max(320, base - value.translation.width))
-                                                liveSidebarWidth = next.rounded()
+                        if inline {
+                            Rectangle()
+                                .fill(Color.clear)
+                                .frame(width: 8)
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                                        .onChanged { value in
+                                            let base = sidebarDragStartWidth ?? sidebarWidth
+                                            sidebarDragStartWidth = base
+                                            let next = min(520, max(320, base - value.translation.width))
+                                            liveSidebarWidth = next.rounded()
+                                        }
+                                        .onEnded { _ in
+                                            if let finalWidth = liveSidebarWidth {
+                                                customSidebarWidth = Double(finalWidth)
                                             }
-                                            .onEnded { _ in
-                                                if let finalWidth = liveSidebarWidth {
-                                                    customSidebarWidth = Double(finalWidth)
-                                                }
-                                                liveSidebarWidth = nil
-                                                sidebarDragStartWidth = nil
-                                            }
-                                    )
-                                    .help("拖拽调整助读侧栏宽度")
-                            }
-                        #endif
+                                            liveSidebarWidth = nil
+                                            sidebarDragStartWidth = nil
+                                        }
+                                )
+                                .help("拖拽调整助读侧栏宽度")
+                        }
                     }
                     .background(alignment: .leading) {
                         if !inline {
@@ -490,25 +455,19 @@ public struct LibraryView: View {
         .toolbar(removing: .title)
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                #if os(macOS)
-                    ZStack(alignment: .leading) {
-                        Color.clear
-                            .frame(width: Self.macLeftSidebarToolbarOffset + 36, height: 28)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                        navigationSidebarToggleButton
-                            .padding(.leading, navigationSidebarVisible ? Self.macLeftSidebarToolbarOffset : 0)
-                            .animation(ReaderMotion.sidebar(reduceMotion), value: navigationSidebarVisible)
-                    }
-                #else
+                ZStack(alignment: .leading) {
+                    Color.clear
+                        .frame(width: Self.macLeftSidebarToolbarOffset + 36, height: 28)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                     navigationSidebarToggleButton
-                #endif
-            }
-            #if os(macOS)
-                ToolbarItem(placement: .automatic) {
-                    Spacer()
+                        .padding(.leading, navigationSidebarVisible ? Self.macLeftSidebarToolbarOffset : 0)
+                        .animation(ReaderMotion.sidebar(reduceMotion), value: navigationSidebarVisible)
                 }
-            #endif
+            }
+            ToolbarItem(placement: .automatic) {
+                Spacer()
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     withAnimation(ReaderMotion.sidebar(reduceMotion)) {
@@ -598,30 +557,18 @@ public struct LibraryView: View {
     }
 
     private var navigationSidebarVisible: Bool {
-        #if os(iOS)
-            if horizontalSizeClass == .compact { return preferredColumn == .sidebar }
-        #endif
-        return columns != .detailOnly
+        columns != .detailOnly
     }
 
     private func toggleNavigationSidebar() {
         withAnimation(ReaderMotion.sidebar(reduceMotion)) {
-            #if os(iOS)
-                if horizontalSizeClass == .compact {
-                    preferredColumn = preferredColumn == .sidebar ? .detail : .sidebar
-                    return
-                }
-            #endif
             columns = columns == .detailOnly ? .all : .detailOnly
         }
     }
 
     private var readerSidebarOpen: Bool {
-        #if os(iOS)
-            if horizontalSizeClass == .compact { return assistantTab != nil }
-        #endif
         // On wide screens keep margin note cards active even when the left outline sidebar is open.
-        return assistantTab != nil || (columns != .detailOnly && detailMetrics.compactMarginNotes)
+        assistantTab != nil || (columns != .detailOnly && detailMetrics.compactMarginNotes)
     }
 
     private enum WorkspacePage {
@@ -658,17 +605,7 @@ public struct LibraryView: View {
         }.sorted { $0.date > $1.date }.prefix(8).map(\.paper)
     }
 
-    private var sidebarBackground: Color {
-        #if os(macOS)
-            return ReaderTheme.sidebar
-        #else
-            if #available(iOS 26, *), !reduceTransparency {
-                // Let NavigationSplitView supply the native sidebar material.
-                return .clear
-            }
-            return ReaderTheme.sidebar
-        #endif
-    }
+    private var sidebarBackground: Color { ReaderTheme.sidebar }
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -690,7 +627,6 @@ public struct LibraryView: View {
                         model.select(nil)
                         collection = item
                         selectedShelfID = nil
-                        preferredColumn = .detail
                     }
                 }
                 Rectangle().fill(ReaderTheme.line).frame(height: 1).padding(.vertical, 12).padding(.horizontal, 12)
@@ -698,12 +634,10 @@ public struct LibraryView: View {
                     calendarIconTurns += 1
                     model.endReading()
                     model.selectedSection = "calendar"
-                    preferredColumn = .detail
                 }.environment(\.calendarIconTurns, calendarIconTurns)
                 navigation("阅读笔记", icon: .notebook, selected: model.selectedSection == "notebooks") {
                     model.endReading()
                     model.selectedSection = "notebooks"
-                    preferredColumn = .detail
                 }
             }
             .sidebarSelectionIndicator(
@@ -720,7 +654,6 @@ public struct LibraryView: View {
                         ForEach(recent) { paper in
                             Button {
                                 model.select(paper.id)
-                                preferredColumn = .detail
                             } label: {
                                 HStack(alignment: .top, spacing: 9) {
                                     ReaderIcon(.paper, size: 16).foregroundStyle(ReaderTheme.muted)
@@ -757,9 +690,6 @@ public struct LibraryView: View {
                     )
                     .frame(width: 42, height: 42).contentShape(Rectangle())
                 }.readerIconButtonStyle(.plain).help("设置").quickStartTarget(.modelSettings)
-                    #if os(iOS)
-                        .keyboardShortcut(",")
-                    #endif
             }.buttonStyle(.plain).foregroundStyle(ReaderTheme.ink).padding(.horizontal, 17).padding(.vertical, 12)
         }.frame(maxHeight: .infinity)
     }

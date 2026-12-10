@@ -37,22 +37,24 @@ import Testing
     let url = root.appendingPathComponent("vectors.sqlite")
     let key = Data(repeating: 0x42, count: 32)
     let vector: [Float] = [0.6, 0.8]
-    try LibraryStore.database(at: url) { db in
-        try LibraryStore.execute(
+    let handle = SQLitePersistentHandle(url: url) { _ in }
+    try handle.withDatabase { db in
+        try SQLiteHelpers.execute(
             db,
             "CREATE TABLE vectors_ns (namespace BLOB NOT NULL, fingerprint BLOB NOT NULL, vector BLOB NOT NULL, PRIMARY KEY (namespace, fingerprint)) WITHOUT ROWID"
         )
-        try LibraryRecords.statement(db, "INSERT INTO vectors_ns VALUES(?,?,?)") { stmt in
-            try LibraryRecords.bind(Data("notes".utf8), to: 1, in: stmt)
-            try LibraryRecords.bind(key, to: 2, in: stmt)
-            try LibraryRecords.bind(vector.withUnsafeBytes { Data($0) }, to: 3, in: stmt)
+        try SQLiteHelpers.prepare(db, "INSERT INTO vectors_ns VALUES(?,?,?)") { stmt in
+            try SQLiteHelpers.bindBlob(Data("notes".utf8), to: 1, in: stmt)
+            try SQLiteHelpers.bindBlob(key, to: 2, in: stmt)
+            try SQLiteHelpers.bindBlob(vector.withUnsafeBytes { Data($0) }, to: 3, in: stmt)
             #expect(sqlite3_step(stmt) == SQLITE_DONE)
         }
     }
+    handle.close()
     #expect(try SemanticVectorCache(url: url, namespace: "papers").load().isEmpty)
     #expect(try SemanticVectorCache(url: url, namespace: "notes").load()[key] == vector)
-    let legacyLeft = try LibraryStore.database(at: url) { db in
-        try LibraryRecords.statement(db, "SELECT 1 FROM sqlite_master WHERE name='vectors_ns'") {
+    let legacyLeft = try handle.withDatabase { db in
+        try SQLiteHelpers.prepare(db, "SELECT 1 FROM sqlite_master WHERE name='vectors_ns'") {
             sqlite3_step($0) == SQLITE_ROW
         }
     }

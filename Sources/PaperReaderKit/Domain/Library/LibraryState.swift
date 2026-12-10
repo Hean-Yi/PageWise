@@ -133,12 +133,7 @@ public struct LibraryState: Codable, Sendable {
     }
 
     public mutating func setTags(_ rawTags: [String], for paperID: UUID) {
-        var seen: Set<String> = []
-        var clean: [String] = []
-        for raw in rawTags {
-            guard let tag = Self.normalizedTag(raw), seen.insert(tag.lowercased()).inserted else { continue }
-            clean.append(tag)
-        }
+        let clean = rawTags.deduplicatedCaseInsensitive(transform: Self.normalizedTag)
         if clean.isEmpty {
             paperTags.removeValue(forKey: paperID.uuidString)
         } else {
@@ -163,5 +158,20 @@ public struct LibraryState: Codable, Sendable {
                 hash.utf8.count == 64 && hash.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
             })
         else { throw ReaderError.message("书库记忆指纹格式无效，原资料已保留。") }
+    }
+}
+
+extension Sequence where Element == String {
+    /// Deduplicates strings case-insensitively while preserving first-seen casing and original order.
+    func deduplicatedCaseInsensitive(transform: (String) -> String? = { $0 }) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for item in self {
+            guard let clean = transform(item), !clean.isEmpty else { continue }
+            if seen.insert(clean.lowercased()).inserted {
+                result.append(clean)
+            }
+        }
+        return result
     }
 }

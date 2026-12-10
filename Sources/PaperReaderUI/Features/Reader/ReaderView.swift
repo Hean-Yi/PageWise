@@ -394,12 +394,6 @@ struct ReaderView: View {
                     Label("解释选文", readerIcon: .discussion).labelStyle(.iconOnly).readerIconTarget()
                 }.readerIconButtonStyle(.borderless).help("解释选文").accessibilityLabel("解释选文")
             }
-            #if os(iOS)
-                if !model.usesHTMLReading && originalVisible {
-                    Toggle(isOn: $penEnabled) { ReaderActionSymbol("pencil.tip.crop.circle") }
-                        .readerIconButtonStyle(.borderless).toggleStyle(.button).accessibilityLabel("手写批注")
-                }
-            #endif
         }.buttonStyle(.borderless).font(.caption).padding(.horizontal, 22).frame(minHeight: 42)
             .background(ReaderTheme.canvas)
             .overlay(alignment: .top) { Rectangle().fill(ReaderTheme.line).frame(height: 0.5) }

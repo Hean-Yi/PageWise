@@ -208,3 +208,185 @@ import Testing
     ]
     #expect(!AgentToolGroup.violatesSingleCallConstraint(pureReads))
 }
+
+@MainActor
+@Test func loopRunnerCachesReadOnlyToolsInvalidatesOnWriteAndReportsUsage() async throws {
+    final class CachingTestClient: AgentCompleting, @unchecked Sendable {
+        var round = 0
+        func respond(settings: ModelSettings, key: String, messages: [AgentMessage], limits: AgentLimits)
+            async throws -> AgentMessage
+        {
+            try await respondStreaming(
+                settings: settings, key: key, messages: messages, limits: limits,
+                onPartial: { _ in }, onReasoning: nil)
+        }
+        func respondStreaming(
+            settings: ModelSettings, key: String, messages: [AgentMessage], limits: AgentLimits,
+            onPartial: @escaping @Sendable (String) async throws -> Void
+        ) async throws -> AgentMessage {
+            try await respondStreaming(
+                settings: settings, key: key, messages: messages, limits: limits,
+                onPartial: onPartial, onReasoning: nil)
+        }
+        func respondStreaming(
+            settings: ModelSettings, key: String, messages: [AgentMessage], limits: AgentLimits,
+            onPartial: @escaping @Sendable (String) async throws -> Void,
+            onReasoning: (@Sendable (String) async throws -> Void)?
+        ) async throws -> AgentMessage {
+            round += 1
+            let usage = StreamUsage(
+                promptTokens: 100 * round, completionTokens: 20,
+                promptTokensDetails: .init(cachedTokens: 50),
+                completionTokensDetails: .init(reasoningTokens: 8))
+            switch round {
+            case 1:
+                return AgentMessage(
+                    role: "assistant",
+                    toolCalls: [AgentToolCall(id: "c1", name: "search_library", arguments: #"{"query":"flash"}"#)],
+                    usage: usage)
+            case 2:
+                // Exact same read-only call should hit session cache without calling executeBatch.
+                return AgentMessage(
+                    role: "assistant",
+                    toolCalls: [AgentToolCall(id: "c2", name: "search_library", arguments: #"{"query":"flash"}"#)],
+                    usage: usage)
+            case 3:
+                // Write tool invalidates the read-only cache.
+                return AgentMessage(
+                    role: "assistant",
+                    toolCalls: [AgentToolCall(id: "c3", name: "create_shelf", arguments: #"{"name":"New"}"#)],
+                    usage: usage)
+            case 4:
+                // Same read-only tool with different args after write executes fresh.
+                return AgentMessage(
+                    role: "assistant",
+                    toolCalls: [AgentToolCall(id: "c4", name: "search_library", arguments: #"{"query":"flash2"}"#)],
+                    usage: usage)
+            default:
+                return AgentMessage(role: "assistant", content: "finished", usage: usage)
+            }
+        }
+    }
+
+    let client = CachingTestClient()
+    var executedCalls: [String] = []
+    var recordedUsage: [StreamUsage] = []
+    var finalText = ""
+    try await AgentLoopRunner.run(
+        client: client, settings: ModelSettings(), key: "test", limits: AgentLimits(),
+        instructions: "test", userQuestion: "q", personalContext: "", priorHistory: [],
+        availableTools: { ["search_library", "create_shelf"] },
+        beforeRequest: {}, onPersonalContextIncluded: {}, onPartialText: { _ in }, onPartialReasoning: nil,
+        onUsage: { usage in recordedUsage.append(usage) },
+        onAssistantResponse: { _, _ in },
+        executeBatch: { calls, _ in
+            executedCalls.append(contentsOf: calls.map(\.id))
+            let msgs = calls.map {
+                AgentMessage(
+                    role: "tool", content: #"{"ok":true,"results":[{"paper_id":"p-\#($0.id)"}]}"#, toolCallID: $0.id)
+            }
+            return .init(toolMessages: msgs)
+        },
+        onCheckpoint: { _, _, _ in },
+        onFinalAnswer: { response, _, _, _ in finalText = response.content ?? "" })
+
+    #expect(finalText == "finished")
+    // c2 was served from the session read-only cache; c1, c3, c4 actually executed.
+    #expect(executedCalls == ["c1", "c3", "c4"])
+    #expect(recordedUsage.count == 5)
+    #expect(recordedUsage.first?.cachedTokens == 50)
+    #expect(recordedUsage.first?.reasoningTokens == 8)
+}
+
+@MainActor
+@Test func loopRunnerTracksStallForReadPaperAndSanitizesPriorHistory() async throws {
+    final class ReadPaperStallClient: AgentCompleting, @unchecked Sendable {
+        var round = 0
+        var sawStallWarning = false
+        var firstRequestMessages: [AgentMessage] = []
+        func respond(settings: ModelSettings, key: String, messages: [AgentMessage], limits: AgentLimits)
+            async throws -> AgentMessage
+        {
+            try await respondStreaming(
+                settings: settings, key: key, messages: messages, limits: limits,
+                onPartial: { _ in }, onReasoning: nil)
+        }
+        func respondStreaming(
+            settings: ModelSettings, key: String, messages: [AgentMessage], limits: AgentLimits,
+            onPartial: @escaping @Sendable (String) async throws -> Void
+        ) async throws -> AgentMessage {
+            try await respondStreaming(
+                settings: settings, key: key, messages: messages, limits: limits,
+                onPartial: onPartial, onReasoning: nil)
+        }
+        func respondStreaming(
+            settings: ModelSettings, key: String, messages: [AgentMessage], limits: AgentLimits,
+            onPartial: @escaping @Sendable (String) async throws -> Void,
+            onReasoning: (@Sendable (String) async throws -> Void)?
+        ) async throws -> AgentMessage {
+            round += 1
+            if round == 1 { firstRequestMessages = messages }
+            if messages.contains(where: { ($0.content ?? "").contains("stall_warning") }) {
+                sawStallWarning = true
+            }
+            if round <= 4, limits.maxToolCalls > 0 {
+                return AgentMessage(
+                    role: "assistant",
+                    toolCalls: [
+                        AgentToolCall(
+                            id: "r_\(round)", name: "read_paper",
+                            arguments: #"{"paper_id":"p1","source_page":\#(round)}"#)
+                    ])
+            }
+            return AgentMessage(role: "assistant", content: "stopped cleanly")
+        }
+    }
+
+    let client = ReadPaperStallClient()
+    let dirtyPrior: [[AgentMessage]] = [
+        [
+            AgentMessage(
+                role: "user",
+                content: "（隐式执行经验：旧规则应被剥离）\n本轮问题：\n旧问题"),
+            AgentMessage(
+                role: "assistant", content: nil,
+                toolCalls: [AgentToolCall(id: "old_1", name: "read_paper", arguments: "{}")],
+                reasoningContent: "private"),
+            AgentMessage(
+                role: "tool",
+                content: #"{"_system_budget":"旧预算","ok":true,"paper_id":"p0","source_page":1}"#,
+                toolCallID: "old_1"),
+            AgentMessage(role: "assistant", content: "旧回答"),
+        ]
+    ]
+    var finalText = ""
+    try await AgentLoopRunner.run(
+        client: client, settings: ModelSettings(), key: "test", limits: AgentLimits(),
+        instructions: "test", userQuestion: "q", personalContext: "", priorHistory: dirtyPrior,
+        availableTools: { ["read_paper"] },
+        beforeRequest: {}, onPersonalContextIncluded: {}, onPartialText: { _ in }, onPartialReasoning: nil,
+        onAssistantResponse: { _, _ in },
+        executeBatch: { calls, _ in
+            // Always returns the exact same paper_id + source_page fingerprint to simulate no-gain looping.
+            let msgs = calls.map {
+                AgentMessage(
+                    role: "tool", content: #"{"ok":true,"paper_id":"p1","source_page":1}"#, toolCallID: $0.id)
+            }
+            return .init(toolMessages: msgs)
+        },
+        onCheckpoint: { _, _, _ in },
+        onFinalAnswer: { response, _, _, _ in finalText = response.content ?? "" })
+
+    #expect(finalText == "stopped cleanly")
+    #expect(client.sawStallWarning)
+    #expect(client.round == 5)
+    // Explicit prior-history sanitizer strips stale procedural hints, _system_budget, and reasoning,
+    // while AgentLoopRunner preserves prior message content bytes for server-side KV Prompt Cache.
+    let sanitized = AgentLoopRunner.sanitizePriorHistory(dirtyPrior)
+    let sanitizedUser = sanitized.first?.first { $0.role == "user" }
+    let sanitizedTool = sanitized.first?.first { $0.role == "tool" }
+    let sanitizedAssistant = sanitized.first?.first { $0.role == "assistant" }
+    #expect(sanitizedUser?.content?.contains("隐式执行经验") != true)
+    #expect(sanitizedTool?.content?.contains("_system_budget") != true)
+    #expect(sanitizedAssistant?.reasoningContent == nil)
+}

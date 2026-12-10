@@ -178,13 +178,7 @@ struct BookshelfItem: View {
     private var workspace: PaperWorkspace { model.workspace(for: paper.id) }
     private var progress: ReadingProgress { .resolve(paper: paper, workspace: workspace) }
     private var highlighted: Bool { hovered || focus != nil || menuOpen }
-    private var showsActions: Bool {
-        #if os(iOS)
-            true
-        #else
-            highlighted
-        #endif
-    }
+    private var showsActions: Bool { highlighted }
 
     private func placedCover(_ progress: ReadingProgress) -> some View {
         BookCoverView(paper: paper, progress: progress, width: coverWidth, rasterize: true)
@@ -235,35 +229,19 @@ struct BookshelfItem: View {
                 .opacity(lifted ? 0.28 : 1)
                 .offset(arrangementOffset)
                 .contentShape(Rectangle())
-                #if os(macOS)
-                    .overlay {
-                        if selectionMode {
-                            Color.clear
+                .overlay {
+                    if selectionMode {
+                        Color.clear
                             .contentShape(Rectangle())
                             .onTapGesture { toggleSelect?() }
-                        } else {
-                            NativePaperDrag(
-                                paper: paper, progress: progress, reduceMotion: reduceMotion,
-                                begin: beginDrag, end: endDrag, accepts: acceptsDrop, hover: hoverDrop,
-                                receive: receiveDrop,
-                                focus: { focus = .cover }, open: { model.select(paper.id) })
-                        }
+                    } else {
+                        NativePaperDrag(
+                            paper: paper, progress: progress, reduceMotion: reduceMotion,
+                            begin: beginDrag, end: endDrag, accepts: acceptsDrop, hover: hoverDrop,
+                            receive: receiveDrop,
+                            focus: { focus = .cover }, open: { model.select(paper.id) })
                     }
-                #else
-                    .overlay {
-                        if selectionMode {
-                            Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture { toggleSelect?() }
-                        } else {
-                            TouchPaperDrag(
-                                paper: paper, progress: progress, open: { model.select(paper.id) },
-                                begin: beginDrag, end: endDrag, accepts: acceptsDrop, hover: hoverDrop,
-                                receive: receiveDrop
-                            )
-                        }
-                    }
-                #endif
+                }
                 .focusable().focused($focus, equals: .cover)
                 .onKeyPress(.return) {
                     if selectionMode {
@@ -398,13 +376,7 @@ struct AddPaperCover: View {
     @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var revealed: Bool {
-        #if os(iOS)
-            true
-        #else
-            hovered || focused
-        #endif
-    }
+    private var revealed: Bool { hovered || focused }
 
     var body: some View {
         VStack(spacing: 15) {

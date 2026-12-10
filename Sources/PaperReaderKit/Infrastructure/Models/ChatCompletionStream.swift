@@ -402,30 +402,12 @@ actor ChatCompletionStreamDecoder {
                 role: "assistant", content: text.isEmpty ? nil : text,
                 toolCalls: calls.isEmpty ? nil : calls.keys.sorted().compactMap { calls[$0] },
                 reasoningContent: reasoning.isEmpty ? nil : reasoning,
-                reasoningSignature: reasoningSignature.isEmpty ? nil : reasoningSignature), finishReason
+                reasoningSignature: reasoningSignature.isEmpty ? nil : reasoningSignature,
+                usage: lastUsage), finishReason
         )
     }
 
-    struct StreamUsage: Decodable, Sendable, Equatable {
-        struct PromptDetails: Decodable, Sendable, Equatable {
-            let cachedTokens: Int?
-            enum CodingKeys: String, CodingKey { case cachedTokens = "cached_tokens" }
-        }
-        struct CompletionDetails: Decodable, Sendable, Equatable {
-            let reasoningTokens: Int?
-            enum CodingKeys: String, CodingKey { case reasoningTokens = "reasoning_tokens" }
-        }
-        let promptTokens: Int?
-        let completionTokens: Int?
-        let promptTokensDetails: PromptDetails?
-        let completionTokensDetails: CompletionDetails?
-        enum CodingKeys: String, CodingKey {
-            case promptTokens = "prompt_tokens"
-            case completionTokens = "completion_tokens"
-            case promptTokensDetails = "prompt_tokens_details"
-            case completionTokensDetails = "completion_tokens_details"
-        }
-    }
+    typealias StreamUsage = PaperReaderKit.StreamUsage
 
     private struct ErrorEvent: Decodable {
         struct Detail: Decodable {

@@ -1,9 +1,6 @@
+import AppKit
 import PaperReaderKit
 import SwiftUI
-
-#if os(macOS)
-    import AppKit
-#endif
 
 private struct SearchInput {
     let query: Binding<String>
@@ -41,13 +38,11 @@ struct LibrarySearchField: View {
                         guard key.modifiers.intersection([.shift, .option, .command, .control]).isEmpty else {
                             return .ignored
                         }
-                        #if os(macOS)
-                            if let editor = NSApplication.shared.keyWindow?.firstResponder as? NSTextInputClient,
-                                editor.hasMarkedText()
-                            {
-                                return .ignored
-                            }
-                        #endif
+                        if let editor = NSApplication.shared.keyWindow?.firstResponder as? NSTextInputClient,
+                            editor.hasMarkedText()
+                        {
+                            return .ignored
+                        }
                         if key.key == .escape {
                             input.dismiss()
                             return .handled
@@ -65,10 +60,8 @@ struct LibrarySearchField: View {
                     .readerPlainButton(cornerRadius: 6).foregroundStyle(ReaderTheme.muted)
                     .help("清除搜索").accessibilityLabel("清除搜索")
                 } else {
-                    #if os(macOS)
-                        Text("⌘ F").font(.system(size: 10)).foregroundStyle(ReaderTheme.muted)
-                            .accessibilityHidden(true)
-                    #endif
+                    Text("⌘ F").font(.system(size: 10)).foregroundStyle(ReaderTheme.muted)
+                        .accessibilityHidden(true)
                 }
             }
             .font(.callout).padding(.horizontal, 12).frame(minHeight: 36)

@@ -527,19 +527,11 @@ import WebKit
     }
 }
 
-#if os(macOS)
-    extension PDFSentenceTextCanvas: NSViewRepresentable {
-        func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.update(self, view: view) }
-        static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop(view) }
-    }
-#else
-    extension PDFSentenceTextCanvas: UIViewRepresentable {
-        func makeUIView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.update(self, view: view) }
-        static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop(view) }
-    }
-#endif
+extension PDFSentenceTextCanvas: NSViewRepresentable {
+    func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
+    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.update(self, view: view) }
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop(view) }
+}
 
 extension PDFSentenceTextCanvas {
     fileprivate static let document = """

@@ -82,6 +82,20 @@ extension ReaderModel {
             await showCloseReading(paper.id, focus: question)
             return
         }
+        let previousFailure = lastAssistantFailure?.paperID == paper.id ? lastAssistantFailure : nil
+        let previousTurn = state.chats.last(where: { $0.paperID == paper.id && $0.closeReadingVersion == nil })
+        let retryShelfID = state.paperShelfIDs[paper.id.uuidString]
+        let isExplicitRetry =
+            previousFailure?.question.trimmingCharacters(in: .whitespacesAndNewlines)
+            == question.trimmingCharacters(in: .whitespacesAndNewlines)
+        agent.evaluateTurnRetryFeedback(
+            previousQuestion: previousFailure?.question ?? previousTurn?.question,
+            previousError: previousFailure?.message,
+            currentQuestion: question,
+            isExplicitRetry: isExplicitRetry,
+            shelfID: retryShelfID,
+            turnID: UUID(),
+            previousInjectedLessonIDs: lastPaperAssistantInjectedLessonIDs)
         busyAI = true
         assistantActivityStatus = nil
         lastAssistantFailure = nil
@@ -354,147 +368,170 @@ extension ReaderModel {
             var discoveredPaperIDs = Set<UUID>()
             var pendingTurnProposals: [MemoryStatementProposal] = []
             var didRecordRecall = false
-            try await AgentLoopRunner.run(
-                client: client.agentClient(), settings: config, key: key, limits: paperLimits,
-                instructions: systemInstructions, userQuestion: userPrompt, personalContext: personalContext,
-                priorHistory: priorHistory,
-                availableTools: { allowedTools },
-                beforeRequest: { @MainActor in
-                    try Task.checkCancellation()
-                    guard self.lastPaperDeletion[paper.id] == deletion else { throw CancellationError() }
-                    try self.validateAssistantBackground(liveSources, paperID: paper.id)
-                    drafts = AssistantDraftCadence()
-                    reasoningCadence = AssistantDraftCadence()
-                    roundReasoning = ""
-                },
-                onPersonalContextIncluded: { @MainActor in
-                    guard !personalContext.isEmpty else { return }
-                    if !didRecordRecall {
-                        liveSources.include(capturedPersonalSources)
-                        suppliedPreferences = style.map(\.id)
-                    }
-                    try self.validateAssistantBackground(liveSources, paperID: paper.id)
-                    if var draft = self.assistantDraft, draft.id == turnID {
-                        draft.backgroundSources = liveSources
-                        draft.suppliedPreferenceIDs = suppliedPreferences
-                        self.assistantDraft = draft
-                    }
-                    if !didRecordRecall {
-                        didRecordRecall = true
-                        if !recalledMemoryIDs.isEmpty {
-                            self.recordMemoryRecall(recalledMemoryIDs)
-                        }
-                    }
-                },
-                onPartialText: { text in
-                    try Task.checkCancellation()
-                    guard drafts.shouldPublish(text) else { return }
-                    try self.receiveAssistantDraft(text, turnID: turnID)
-                },
-                onPartialReasoning: { thought in
-                    try Task.checkCancellation()
-                    guard reasoningCadence.shouldPublish(thought) else { return }
-                    roundReasoning = thought
-                    if var draft = self.assistantDraft, draft.id == turnID {
-                        draft.reasoning = (collectedReasoning + [thought]).joined(separator: "\n\n")
-                        self.assistantDraft = draft
-                    }
-                },
-                onBudgetExceeded: { @MainActor in
-                    if var draft = self.assistantDraft, draft.id == turnID {
-                        draft.answer = ""
-                        self.assistantDraft = draft
-                    }
-                },
-                onAssistantResponse: { @MainActor response, isToolRound in
-                    if let finalThought = response.reasoningContent?.trimmingCharacters(
-                        in: .whitespacesAndNewlines), !finalThought.isEmpty
-                    {
-                        // The complete response is authoritative when streaming stopped early.
-                        roundReasoning = finalThought
-                    }
-                    if !roundReasoning.isEmpty {
-                        collectedReasoning.append(roundReasoning)
-                        roundReasoning = ""
-                    }
-                    if isToolRound, var draft = self.assistantDraft, draft.id == turnID, !draft.answer.isEmpty {
-                        draft.answer = ""
-                        draft.reasoning =
-                            collectedReasoning.isEmpty
-                            ? nil : collectedReasoning.joined(separator: "\n\n")
-                        self.assistantDraft = draft
-                    }
-                },
-                executeBatch: { @MainActor calls, _ in
-                    let statusLabel = ReaderAgentBase.activityStatusLabel(for: calls)
-                    self.assistantActivityStatus = statusLabel
-                    collectedToolTrace.append(
-                        statusLabel.replacingOccurrences(of: "正在", with: "").replacingOccurrences(of: "…", with: ""))
-                    defer { self.assistantActivityStatus = nil }
-                    let paperShelfID = self.state.paperShelfIDs[paper.id.uuidString]
-                    let invalidSingleCallBatch = AgentToolGroup.violatesSingleCallConstraint(calls)
-                    let outcomes = try await AgentBatchDispatcher.dispatch(
-                        calls: calls, canRunConcurrently: !invalidSingleCallBatch
-                    ) { [weak self] _, call -> PaperAssistantToolOutcome in
-                        guard let self else { return .error("工具执行已取消。", nil) }
-                        guard self.lastPaperDeletion[paper.id] == deletion else { return .cancelled }
-                        if invalidSingleCallBatch {
-                            return .error(
-                                "包含需单独调用的工具，整批未执行，请拆分后重新调用。", .singleCallViolation)
-                        }
-                        let pinnedIDs = Set(pinnedComparePapers.map(\.id))
-                        let allowedComparePapers =
-                            pinnedComparePapers
-                            + self.state.papers.filter { candidate in
-                                discoveredPaperIDs.contains(candidate.id) && candidate.id != paper.id
-                                    && !pinnedIDs.contains(candidate.id)
-                            }
-                        return await self.runPaperAssistantTool(
-                            call, paper: paper, comparePapers: allowedComparePapers, turnID: turnID,
-                            question: question, useMemory: useMemory,
-                            canProposeMemory: canProposeMemory, canMutateMemory: canMutateMemory,
-                            declarations: declarations, limits: paperLimits, currentEvidence: liveEvidence,
-                            recalledMemoryIDs: recalledMemoryIDs)
-                    }
-
-                    var toolMessages: [AgentMessage] = []
-                    for (call, outcome) in zip(calls, outcomes) {
+            var injectedLessonIDs: [UUID] = []
+            do {
+                try await AgentLoopRunner.run(
+                    client: client.agentClient(), settings: config, key: key, limits: paperLimits,
+                    instructions: systemInstructions, userQuestion: userPrompt, personalContext: personalContext,
+                    priorHistory: priorHistory,
+                    availableTools: { allowedTools },
+                    beforeRequest: { @MainActor in
                         try Task.checkCancellation()
                         guard self.lastPaperDeletion[paper.id] == deletion else { throw CancellationError() }
-                        switch outcome {
-                        case .error(_, let errorKind):
-                            agent.recordToolProceduralFeedback(
-                                toolName: call.function.name, errorKind: errorKind, shelfID: paperShelfID,
-                                turnID: turnID)
-                        case .cancelled:
-                            break
-                        default:
-                            agent.recordToolProceduralFeedback(
-                                toolName: call.function.name, errorKind: nil, shelfID: paperShelfID, turnID: turnID)
-                        }
-                        let reply = try await self.mergePaperAssistantToolOutcome(
-                            outcome, agent: agent, paper: paper, limits: paperLimits, evidence: &liveEvidence,
-                            sources: &liveSources, recalledMemoryIDs: &recalledMemoryIDs,
-                            discoveredPaperIDs: &discoveredPaperIDs,
-                            pendingTurnProposals: &pendingTurnProposals)
-                        if var draft = self.assistantDraft, draft.id == turnID {
-                            draft.evidence = liveEvidence
-                            draft.backgroundSources = liveSources
-                            self.assistantDraft = draft
+                        try self.validateAssistantBackground(liveSources, paperID: paper.id)
+                        drafts = AssistantDraftCadence()
+                        reasoningCadence = AssistantDraftCadence()
+                        roundReasoning = ""
+                    },
+                    onPersonalContextIncluded: { @MainActor in
+                        guard !personalContext.isEmpty else { return }
+                        if !didRecordRecall {
+                            liveSources.include(capturedPersonalSources)
+                            suppliedPreferences = style.map(\.id)
+                            injectedLessonIDs = prepared.promotedLessonIDs
                         }
                         try self.validateAssistantBackground(liveSources, paperID: paper.id)
-                        toolMessages.append(AgentMessage(role: "tool", content: reply, toolCallID: call.id))
-                    }
-                    return .init(toolMessages: toolMessages)
-                },
-                onCheckpoint: { _, _, _ in },
-                onFinalAnswer: { @MainActor response, _, _, _ in
-                    guard let text = response.content?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
-                    else {
-                        throw ReaderError.message("模型没有返回完整回答。")
-                    }
-                    finalAnswer = text
-                })
+                        if var draft = self.assistantDraft, draft.id == turnID {
+                            draft.backgroundSources = liveSources
+                            draft.suppliedPreferenceIDs = suppliedPreferences
+                            self.assistantDraft = draft
+                        }
+                        if !didRecordRecall {
+                            didRecordRecall = true
+                            if !recalledMemoryIDs.isEmpty {
+                                self.recordMemoryRecall(recalledMemoryIDs)
+                            }
+                        }
+                    },
+                    onPartialText: { text in
+                        try Task.checkCancellation()
+                        guard drafts.shouldPublish(text) else { return }
+                        try self.receiveAssistantDraft(text, turnID: turnID)
+                    },
+                    onPartialReasoning: { thought in
+                        try Task.checkCancellation()
+                        guard reasoningCadence.shouldPublish(thought) else { return }
+                        roundReasoning = thought
+                        if var draft = self.assistantDraft, draft.id == turnID {
+                            draft.reasoning = (collectedReasoning + [thought]).joined(separator: "\n\n")
+                            self.assistantDraft = draft
+                        }
+                    },
+                    onBudgetExceeded: { @MainActor in
+                        if var draft = self.assistantDraft, draft.id == turnID {
+                            draft.answer = ""
+                            self.assistantDraft = draft
+                        }
+                    },
+                    onUsage: { @MainActor usage in
+                        agent.recordStreamUsage(usage)
+                        self.lastPaperAssistantStreamUsage = usage
+                    },
+                    onAssistantResponse: { @MainActor response, isToolRound in
+                        if let finalThought = response.reasoningContent?.trimmingCharacters(
+                            in: .whitespacesAndNewlines), !finalThought.isEmpty
+                        {
+                            // The complete response is authoritative when streaming stopped early.
+                            roundReasoning = finalThought
+                        }
+                        if !roundReasoning.isEmpty {
+                            collectedReasoning.append(roundReasoning)
+                            roundReasoning = ""
+                        }
+                        if isToolRound, var draft = self.assistantDraft, draft.id == turnID, !draft.answer.isEmpty {
+                            draft.answer = ""
+                            draft.reasoning =
+                                collectedReasoning.isEmpty
+                                ? nil : collectedReasoning.joined(separator: "\n\n")
+                            self.assistantDraft = draft
+                        }
+                    },
+                    executeBatch: { @MainActor calls, _ in
+                        let statusLabel = ReaderAgentBase.activityStatusLabel(for: calls)
+                        self.assistantActivityStatus = statusLabel
+                        collectedToolTrace.append(
+                            statusLabel.replacingOccurrences(of: "正在", with: "").replacingOccurrences(of: "…", with: "")
+                        )
+                        defer { self.assistantActivityStatus = nil }
+                        let paperShelfID = self.state.paperShelfIDs[paper.id.uuidString]
+                        let invalidSingleCallBatch = AgentToolGroup.violatesSingleCallConstraint(calls)
+                        let outcomes = try await AgentBatchDispatcher.dispatch(
+                            calls: calls, canRunConcurrently: !invalidSingleCallBatch
+                        ) { [weak self] _, call -> PaperAssistantToolOutcome in
+                            guard let self else { return .error("工具执行已取消。", nil) }
+                            guard self.lastPaperDeletion[paper.id] == deletion else { return .cancelled }
+                            if invalidSingleCallBatch {
+                                let attributedKind: AgentToolErrorKind =
+                                    ReaderAgentBase.shouldAttributeBatchViolation(
+                                        toolName: call.function.name, invalidSingleCallBatch: true,
+                                        mixedCardBatch: false)
+                                    ? .singleCallViolation : .policyDenied
+                                return .error(
+                                    "包含需单独调用的工具，整批未执行，请拆分后重新调用。", attributedKind)
+                            }
+                            let pinnedIDs = Set(pinnedComparePapers.map(\.id))
+                            let allowedComparePapers =
+                                pinnedComparePapers
+                                + self.state.papers.filter { candidate in
+                                    discoveredPaperIDs.contains(candidate.id) && candidate.id != paper.id
+                                        && !pinnedIDs.contains(candidate.id)
+                                }
+                            return await self.runPaperAssistantTool(
+                                call, agent: agent, paper: paper, comparePapers: allowedComparePapers, turnID: turnID,
+                                question: question, useMemory: useMemory,
+                                canProposeMemory: canProposeMemory, canMutateMemory: canMutateMemory,
+                                declarations: declarations, limits: paperLimits, currentEvidence: liveEvidence,
+                                recalledMemoryIDs: recalledMemoryIDs)
+                        }
+
+                        var toolMessages: [AgentMessage] = []
+                        for (call, outcome) in zip(calls, outcomes) {
+                            try Task.checkCancellation()
+                            guard self.lastPaperDeletion[paper.id] == deletion else { throw CancellationError() }
+                            switch outcome {
+                            case .error(_, let errorKind):
+                                agent.recordToolProceduralFeedback(
+                                    toolName: call.function.name, errorKind: errorKind, shelfID: paperShelfID,
+                                    turnID: turnID)
+                            case .cancelled:
+                                break
+                            default:
+                                agent.recordToolProceduralFeedback(
+                                    toolName: call.function.name, errorKind: nil, shelfID: paperShelfID, turnID: turnID)
+                            }
+                            let reply = try await self.mergePaperAssistantToolOutcome(
+                                outcome, agent: agent, paper: paper, limits: paperLimits, evidence: &liveEvidence,
+                                sources: &liveSources, recalledMemoryIDs: &recalledMemoryIDs,
+                                discoveredPaperIDs: &discoveredPaperIDs,
+                                pendingTurnProposals: &pendingTurnProposals)
+                            if var draft = self.assistantDraft, draft.id == turnID {
+                                draft.evidence = liveEvidence
+                                draft.backgroundSources = liveSources
+                                self.assistantDraft = draft
+                            }
+                            try self.validateAssistantBackground(liveSources, paperID: paper.id)
+                            toolMessages.append(AgentMessage(role: "tool", content: reply, toolCallID: call.id))
+                        }
+                        return .init(toolMessages: toolMessages)
+                    },
+                    onCheckpoint: { _, _, _ in },
+                    onFinalAnswer: { @MainActor response, _, _, _ in
+                        guard let text = response.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+                            !text.isEmpty
+                        else {
+                            throw ReaderError.message("模型没有返回完整回答。")
+                        }
+                        finalAnswer = text
+                    })
+            } catch {
+                if !(error is CancellationError),
+                    !ReaderAgentBase.isTransientOrConfigError(
+                        ReaderAgentBase.safeUserError(error, fallback: ""))
+                {
+                    agent.reportProceduralInjectionOutcome(lessonIDs: injectedLessonIDs, succeeded: false)
+                }
+                throw error
+            }
             let answer = finalAnswer
             evidence = liveEvidence
             sources = liveSources
@@ -507,10 +544,12 @@ extension ReaderModel {
             turn.toolTrace = collectedToolTrace.isEmpty ? nil : collectedToolTrace
             guard lastPaperDeletion[paper.id] == deletion else { return }
             try validateAssistantBackground(sources, paperID: paper.id)
-            turn.answer = Self.sanitizeAssistantAnswer(answer, evidence: evidence)
+            turn.answer = ReaderAgentBase.sanitizeAssistantAnswer(answer, evidence: evidence)
             assistantDraft = nil
             state.chats.append(turn)
             await save()
+            agent.reportProceduralInjectionOutcome(lessonIDs: injectedLessonIDs, succeeded: true)
+            lastPaperAssistantInjectedLessonIDs = injectedLessonIDs
             guard lastPaperDeletion[paper.id] == deletion else { return }
             var failedPreferenceCommits = 0
             if !declarations.isEmpty {
@@ -554,63 +593,9 @@ extension ReaderModel {
         }
     }
 
-    private static let citationRegex = try! NSRegularExpression(pattern: #"\[(S\d+)\]"#)
-    private static let sentenceRegex = try! NSRegularExpression(pattern: #"[^。！？!?\n]+[。！？!?\n]*"#)
-    private static let locatorRegex = try! NSRegularExpression(
-        pattern:
-            #"(?i)第\s*\d+\s*[页章节步组条篇轮次段]|\b(?:page|p\.?|section|sec\.?|step|round)\s*\d+\b|\[(?:前轮)?S\d+\]|\[未验证引用\]"#
-    )
-    private static let hasDigitRegex = try! NSRegularExpression(pattern: #"\d"#)
-
-    /// Sanitizes fabricated `[S#]` markers and verifies that numeric claims attached to valid
-    /// citations appear in the cited evidence passages (inspired by claim-to-source grounding).
+    /// Forwarding shim preserved for existing callers and workflow tests.
     static func sanitizeAssistantAnswer(_ answer: String, evidence: [Evidence]) -> String {
-        let byID = Dictionary(uniqueKeysWithValues: evidence.map { ($0.id, $0) })
-        let citationRegex = Self.citationRegex
-        var sanitized = answer
-        for match in citationRegex.matches(in: answer, range: NSRange(answer.startIndex..., in: answer)).reversed() {
-            if let range = Range(match.range(at: 1), in: answer), byID[String(answer[range])] == nil,
-                let full = Range(match.range, in: sanitized)
-            {
-                sanitized.replaceSubrange(full, with: "[未验证引用]")
-            }
-        }
-        guard !byID.isEmpty else {
-            return sanitized
-        }
-        let sentenceRegex = Self.sentenceRegex
-        let locatorRegex = Self.locatorRegex
-        let hasDigitRegex = Self.hasDigitRegex
-        let matches = sentenceRegex.matches(in: sanitized, range: NSRange(sanitized.startIndex..., in: sanitized))
-        var result = sanitized
-        for sentenceMatch in matches.reversed() {
-            guard let sentenceRange = Range(sentenceMatch.range, in: result) else { continue }
-            let sentence = String(result[sentenceRange])
-            let cites = citationRegex.matches(in: sentence, range: NSRange(sentence.startIndex..., in: sentence))
-            guard let lastCite = cites.last else { continue }
-            var citedTexts: [String] = []
-            for cite in cites {
-                if let idRange = Range(cite.range(at: 1), in: sentence),
-                    let item = byID[String(sentence[idRange])]
-                {
-                    citedTexts.append(item.text)
-                }
-            }
-            guard !citedTexts.isEmpty else { continue }
-            let stripped = locatorRegex.stringByReplacingMatches(
-                in: sentence, range: NSRange(sentence.startIndex..., in: sentence), withTemplate: " ")
-            guard hasDigitRegex.firstMatch(in: stripped, range: NSRange(stripped.startIndex..., in: stripped)) != nil
-            else { continue }
-            let combinedEvidence = citedTexts.joined(separator: "\n")
-            if !CloseReadingEngine.numbersAreGrounded(stripped, in: combinedEvidence),
-                let localEnd = Range(lastCite.range, in: sentence)?.upperBound
-            {
-                let offset = sentence.distance(from: sentence.startIndex, to: localEnd)
-                let insertIndex = result.index(sentenceRange.lowerBound, offsetBy: offset)
-                result.insert(contentsOf: "（数值待核对）", at: insertIndex)
-            }
-        }
-        return result
+        ReaderAgentBase.sanitizeAssistantAnswer(answer, evidence: evidence)
     }
 
     private static func nextCitationID(in evidence: [Evidence]) -> String {
@@ -655,15 +640,11 @@ extension ReaderModel {
     }
 
     private enum PaperAssistantToolOutcome: Sendable {
-        struct NoteHit: Sendable {
-            let evidence: Evidence
-            let note: ReadingNote
-        }
         struct LibraryHit: Sendable {
             let evidence: Evidence
         }
         case readPaper(target: Paper, page: Int, passages: [PaperPagePassage])
-        case searchReadingNotes([NoteHit])
+        case searchReadingNotes([ReaderAgentBase.ResolvedNoteHit])
         case searchLibrary([LibraryHit])
         case explorePaperGraph(KnowledgeGraphExplorationResult, shelfID: UUID?)
         case rememberPreference
@@ -674,67 +655,50 @@ extension ReaderModel {
     }
 
     private func runPaperAssistantTool(
-        _ call: AgentToolCall, paper: Paper, comparePapers: [Paper], turnID: UUID, question: String, useMemory: Bool,
-        canProposeMemory: Bool, canMutateMemory: Bool, declarations: [String], limits: AgentLimits,
-        currentEvidence: [Evidence], recalledMemoryIDs: Set<UUID>
+        _ call: AgentToolCall, agent: PaperAssistantAgent, paper: Paper, comparePapers: [Paper], turnID: UUID,
+        question: String, useMemory: Bool, canProposeMemory: Bool, canMutateMemory: Bool, declarations: [String],
+        limits: AgentLimits, currentEvidence: [Evidence], recalledMemoryIDs: Set<UUID>
     ) async -> PaperAssistantToolOutcome {
         do {
             let parsed = try AgentToolArguments.parse(
                 name: call.function.name, json: call.function.arguments, limits: limits)
+            let paperShelfID = state.paperShelfIDs[paper.id.uuidString]
             switch parsed {
             case .readPaper(let rawID, let page):
-                let targetPaper = ([paper] + comparePapers).first { UUID(uuidString: rawID) == $0.id }
-                guard let targetPaper, (1...targetPaper.pageCount).contains(page) else {
-                    throw ReaderError.message("仅可读取当前论文或本轮 @ 选定对比论文的合法页码。")
-                }
-                let passages = try await readPaperPassages(for: targetPaper, page: page)
-                return .readPaper(target: targetPaper, page: page, passages: passages)
+                let allowedPapers = [paper] + comparePapers
+                let read = try await agent.sharedReadPaper(
+                    rawID: rawID, page: page,
+                    allowedPaper: { id in allowedPapers.first { $0.id == id } },
+                    unregisteredMessage: "仅可读取当前论文或本轮 @ 选定对比论文的合法页码。",
+                    pageOutOfRangeMessage: "仅可读取当前论文或本轮 @ 选定对比论文的合法页码。")
+                return .readPaper(target: read.paper, page: page, passages: read.passages)
             case .searchReadingNotes(let query):
-                guard useMemory else { throw ReaderError.message("本轮已跳过个人记忆。") }
-                let hits = try await readingNoteEvidence(query: query, excluding: nil, limit: 5)
-                try Task.checkCancellation()
-                let resolved = hits.compactMap { hit -> PaperAssistantToolOutcome.NoteHit? in
-                    guard let note = referencedReadingNote(for: hit) else { return nil }
-                    return .init(evidence: hit, note: note)
-                }
+                let resolved = try await agent.sharedSearchReadingNotes(
+                    query: query, excludingPaperID: nil, limit: 5, useMemory: useMemory)
                 return .searchReadingNotes(resolved)
             case .searchLibrary(let query):
-                guard useMemory else { throw ReaderError.message("本轮已跳过个人记忆。") }
-                let paperShelfID = state.paperShelfIDs[paper.id.uuidString]
-                let matches = try await searchLibraryPapersForAssistant(
-                    query: query, excludingPaperID: paper.id, limit: 5, shelfID: paperShelfID)
-                try Task.checkCancellation()
+                let matches = try await agent.sharedSearchLibrary(
+                    query: query, excludingPaperID: paper.id, limit: 5, shelfID: paperShelfID, useMemory: useMemory)
                 let resolved = matches.compactMap { hit -> PaperAssistantToolOutcome.LibraryHit? in
                     guard !hit.excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
                     let item = Evidence(
                         id: "", title: hit.title, text: String(hit.excerpt.prefix(1_200)),
-                        paperID: hit.paperID, blockID: hit.blockID, sourcePage: hit.sourcePage.map { $0 - 1 })
+                        paperID: hit.paperID, blockID: hit.blockID, sourcePage: hit.sourcePage.map { $0 - 1 },
+                        matchedLexical: hit.matchedLexical, matchedSemantic: hit.matchedSemantic)
                     return .init(evidence: item)
                 }
                 return .searchLibrary(resolved)
             case .explorePaperGraph(let requestedPaperID, let query, let depth, let relations):
-                guard useMemory else { throw ReaderError.message("本轮已跳过个人记忆。") }
                 let allowedIDs = Set(([paper] + comparePapers).map(\.id))
-                let effectivePaperID: UUID?
-                if let requestedPaperID {
-                    guard allowedIDs.contains(requestedPaperID) else {
-                        throw ReaderError.toolValidation(
-                            .unregisteredID, "论文助读仅支持以当前论文或本轮 @ 选定对比论文作为图谱起点。")
-                    }
-                    effectivePaperID = requestedPaperID
-                } else {
-                    effectivePaperID = paper.id
-                }
-                let paperShelfID = state.paperShelfIDs[paper.id.uuidString]
-                let exploration = await exploreKnowledgeGraph(
-                    paperID: effectivePaperID, query: query, depth: depth, relations: relations,
-                    shelfID: paperShelfID, limit: 8)
-                try Task.checkCancellation()
+                let exploration = try await agent.sharedExplorePaperGraph(
+                    requestedPaperID: requestedPaperID, defaultPaperID: paper.id, allowedPaperIDs: allowedIDs,
+                    unregisteredMessage: "论文助读仅支持以当前论文或本轮 @ 选定对比论文作为图谱起点。",
+                    query: query, depth: depth, relations: relations,
+                    useMemory: useMemory, shelfID: paperShelfID, limit: 8)
                 return .explorePaperGraph(exploration, shelfID: paperShelfID)
             case .rememberPreference(let quote):
-                guard let declared = declarations.first(where: { ReaderPreference.sameStatement($0, quote) }) else {
-                    throw ReaderError.message("请仅引用读者本轮明确表达的长期偏好。")
-                }
+                let declared = try agent.sharedValidateRememberPreference(
+                    quote: quote, declarations: declarations, toolAllowed: true)
                 // The final answer path saves declared preferences only after the ChatTurn is
                 // persisted. Saving here would leave a memory whose source turn never exists if
                 // the request fails or is cancelled before the answer is stored.
@@ -742,37 +706,28 @@ extension ReaderModel {
                     for: declared, turnID: turnID, paperID: paper.id, paperTurn: true)
                 return .rememberPreference
             case .proposeMemory(let statement, let noteResult, let quote):
-                guard canProposeMemory else { throw ReaderError.message("本轮不记录新的长期记忆。") }
-                let proposal: MemoryStatementProposal
-                if let noteResult {
-                    guard
-                        let hit = currentEvidence.first(where: { $0.readingNoteID == noteResult }),
+                let proposal = try agent.sharedBuildMemoryProposal(
+                    statement: statement, noteResult: noteResult, quote: quote, turnID: turnID, question: question,
+                    canPropose: canProposeMemory
+                ) { noteID in
+                    guard let hit = currentEvidence.first(where: { $0.readingNoteID == noteID }),
                         let note = referencedReadingNote(for: hit)
-                    else { throw ReaderError.message("请先在本轮检索当前的个人阅读笔记。") }
-                    proposal = try MemoryStatementProposal(
-                        statement: statement, quote: quote, registeredExcerpt: hit.text, note: note)
-                } else {
-                    proposal = try MemoryStatementProposal(
-                        statement: statement, readerTurnID: turnID, readerMessage: question, quote: quote)
+                    else { return nil }
+                    return (note, hit.text)
                 }
-                guard
-                    MemoryStatementProposal.isEligible(
-                        proposal.item, in: state, excluding: pendingImportIDs)
-                else { throw ReaderError.message("线索与既有记忆重复、已撤回，或来自派生笔记。") }
                 return .proposeMemory(proposal)
             case .reviseMemory(let memoryID, let statement, let expectedRevision):
-                guard canMutateMemory else { throw ReaderError.message("本轮未开放修订研究记忆。") }
-                let mutation = try buildMemoryRevisionMutation(
-                    memoryID: memoryID, statement: statement, expectedRevision: expectedRevision, question: question)
+                let mutation = try agent.sharedPrepareReviseMemory(
+                    memoryID: memoryID, statement: statement, expectedRevision: expectedRevision,
+                    question: question, canMutate: canMutateMemory)
                 return .mutateMemory(mutation)
             case .forgetMemory(let memoryID, let expectedRevision):
-                guard canMutateMemory else { throw ReaderError.message("本轮未开放删除研究记忆。") }
-                let mutation = try buildMemoryForgetMutation(
-                    memoryID: memoryID, expectedRevision: expectedRevision, question: question,
-                    recalledIDs: recalledMemoryIDs)
+                let mutation = try agent.sharedPrepareForgetMemory(
+                    memoryID: memoryID, expectedRevision: expectedRevision,
+                    question: question, canMutate: canMutateMemory, recalledIDs: recalledMemoryIDs)
                 return .mutateMemory(mutation)
             default:
-                throw ReaderError.message("论文助读当前未开放此工具。")
+                throw ReaderError.toolValidation(.policyDenied, "论文助读当前未开放此工具。")
             }
         } catch is CancellationError {
             return .cancelled

@@ -22,32 +22,96 @@ public actor LibraryStore {
             openFailure: ReaderError.message("无法打开本地书库。")
         ) { db in
             sqlite3_busy_timeout(db, 5000)
-            _ = try? Self.execute(db, "PRAGMA temp_store=MEMORY")
-            _ = try? Self.execute(db, "PRAGMA synchronous=NORMAL")
+            _ = try? SQLiteHelpers.execute(db, "PRAGMA temp_store=MEMORY")
+            _ = try? SQLiteHelpers.execute(db, "PRAGMA synchronous=NORMAL")
         }
         try connection.withDatabase { db in
-            let version = try Self.integer(db, "PRAGMA user_version")
+            let version = try SQLiteHelpers.integer(db, "PRAGMA user_version")
             guard (0...3).contains(version) else { throw ReaderError.message("书库来自更新版本，请升级应用。") }
-            try Self.execute(db, "PRAGMA journal_mode=WAL")
+            try SQLiteHelpers.execute(db, "PRAGMA journal_mode=WAL")
             if version == 0 {
-                try Self.transaction(db) {
-                    guard try Self.integer(db, "PRAGMA user_version") == 0 else { return }
-                    try Self.execute(
+                try SQLiteHelpers.withImmediateTransaction(db) {
+                    guard try SQLiteHelpers.integer(db, "PRAGMA user_version") == 0 else { return }
+                    try SQLiteHelpers.execute(
                         db,
                         "CREATE TABLE IF NOT EXISTS library (id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL)"
                     )
-                    try Self.execute(db, "PRAGMA user_version=1")
+                    try SQLiteHelpers.execute(db, "PRAGMA user_version=1")
                 }
             }
         }
     }
 
+    /// Creates an online consistent snapshot of `library.sqlite` using SQLite's backup API
+    /// (`sqlite3_backup_init`/`step`/`finish`), safe under WAL mode without blocking readers.
+    public func backupSnapshot(to destinationURL: URL) throws {
+        try withDatabase { db in
+            try Self.backupDatabase(db, to: destinationURL)
+        }
+    }
+
+    private static func backupDatabase(_ sourceDB: OpaquePointer, to destinationURL: URL) throws {
+        let parent = destinationURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let stagingURL = parent.appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { SQLiteHelpers.removeDatabaseFiles(at: stagingURL) }
+
+        var destPointer: OpaquePointer?
+        guard
+            sqlite3_open_v2(
+                stagingURL.path, &destPointer,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+            let destDB = destPointer
+        else {
+            if let destPointer { sqlite3_close_v2(destPointer) }
+            throw ReaderError.message("无法创建书库备份快照。")
+        }
+        defer {
+            if let db = destPointer { sqlite3_close_v2(db) }
+        }
+
+        guard let backup = sqlite3_backup_init(destDB, "main", sourceDB, "main") else {
+            throw ReaderError.message("无法初始化书库备份快照。")
+        }
+        let stepStatus = sqlite3_backup_step(backup, -1)
+        let finishStatus = sqlite3_backup_finish(backup)
+        guard stepStatus == SQLITE_DONE, finishStatus == SQLITE_OK else {
+            throw ReaderError.message("写入书库备份快照失败，请检查磁盘空间和读写权限。")
+        }
+        sqlite3_close_v2(destDB)
+        destPointer = nil
+
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagingURL)
+        } else {
+            try FileManager.default.moveItem(at: stagingURL, to: destinationURL)
+        }
+    }
+
+    private static func needsMigration(_ db: OpaquePointer) -> Bool {
+        guard let userVersion = try? SQLiteHelpers.integer(db, "PRAGMA user_version") else { return false }
+        if userVersion == 1 || userVersion == 2 { return true }
+        guard
+            let data =
+                (try? SQLiteHelpers.prepare(db, "SELECT payload FROM library WHERE id=1") { stmt -> Data? in
+                    guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+                    return SQLiteHelpers.columnBlob(stmt, column: 0)
+                }) ?? nil,
+            let header = try? JSONCoding.decode(Header.self, from: data)
+        else { return false }
+        return header.recordFormat == nil || header.version < LibraryState.currentVersion
+    }
+
     public func load() throws -> LibraryState {
         baseline = nil
         let loaded = try withDatabase { db in
-            try Self.transaction(db) { () -> (state: LibraryState, revision: Int64) in
-                if try Self.integer(db, "PRAGMA user_version") == 1 {
-                    try Self.execute(
+            if Self.needsMigration(db) {
+                let backupURL = directory.appendingPathComponent("library.sqlite.pre-migration.bak")
+                try Self.backupDatabase(db, to: backupURL)
+            }
+            return try SQLiteHelpers.withImmediateTransaction(db) { () -> (state: LibraryState, revision: Int64) in
+                if try SQLiteHelpers.integer(db, "PRAGMA user_version") == 1 {
+                    try SQLiteHelpers.execute(
                         db,
                         """
                         CREATE TABLE IF NOT EXISTS library_records (
@@ -55,44 +119,43 @@ public actor LibraryStore {
                             PRIMARY KEY(kind,record_key)
                         ) WITHOUT ROWID
                         """)
-                    try Self.execute(
+                    try SQLiteHelpers.execute(
                         db,
                         "CREATE TABLE IF NOT EXISTS library_generation (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)"
                     )
-                    try Self.execute(db, "INSERT OR IGNORE INTO library_generation VALUES(1,0)")
-                    try Self.execute(db, "PRAGMA user_version=2")
+                    try SQLiteHelpers.execute(db, "INSERT OR IGNORE INTO library_generation VALUES(1,0)")
+                    try SQLiteHelpers.execute(db, "PRAGMA user_version=2")
                 }
-                if try Self.integer(db, "PRAGMA user_version") == 2 {
+                if try SQLiteHelpers.integer(db, "PRAGMA user_version") == 2 {
                     try Self.ensureResearchSchema(db)
-                    try Self.execute(db, "PRAGMA user_version=3")
+                    try SQLiteHelpers.execute(db, "PRAGMA user_version=3")
                 }
-                if try Self.integer(db, "PRAGMA user_version") >= 3 {
+                if try SQLiteHelpers.integer(db, "PRAGMA user_version") >= 3 {
                     // Keep the append-only log and its checkpoints explicit even if an interrupted
                     // migration left only part of the table set behind.
                     try Self.ensureResearchSchema(db)
                 }
-                let data: Data? = try LibraryRecords.statement(db, "SELECT payload FROM library WHERE id=1") { stmt in
+                let data: Data? = try SQLiteHelpers.prepare(db, "SELECT payload FROM library WHERE id=1") { stmt in
                     let result = sqlite3_step(stmt)
                     if result == SQLITE_DONE { return nil }
                     guard result == SQLITE_ROW else { throw LibraryRecords.writeFailure }
                     return try LibraryRecords.blob(stmt, column: 0)
                 }
-                var revision = try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1")
+                var revision = try SQLiteHelpers.integer(db, "SELECT revision FROM library_generation WHERE id=1")
                 guard let data else {
                     guard revision == 0 else { throw ReaderError.message("书库目录信息缺失，原资料已保留。") }
                     return (LibraryState(), revision)
                 }
-                let decoder = JSONDecoder()
-                let header = try decoder.decode(Header.self, from: data)
+                let header = try JSONCoding.decode(Header.self, from: data)
                 let rows = LibraryRecords(db)
                 let state: LibraryState
                 if header.recordFormat == nil {
                     // The payload remains authoritative until every migrated row and its order commit together.
-                    state = try decoder.decode(LibraryState.self, from: data)
-                    try Self.execute(db, "DELETE FROM library_records")
+                    state = try JSONCoding.decode(LibraryState.self, from: data)
+                    try SQLiteHelpers.execute(db, "DELETE FROM library_records")
                     try rows.write(from: LibraryState(), to: state)
                     try Self.writeCatalog(Catalog(state), db: db)
-                    try Self.execute(db, "UPDATE library_generation SET revision=revision+1 WHERE id=1")
+                    try SQLiteHelpers.execute(db, "UPDATE library_generation SET revision=revision+1 WHERE id=1")
                     revision += 1
                 } else {
                     guard header.recordFormat == 2,
@@ -100,7 +163,7 @@ public actor LibraryStore {
                     else {
                         throw ReaderError.message("书库版本不受支持，原资料已保留。")
                     }
-                    var restored = try decoder.decode(Catalog.self, from: data).state
+                    var restored = try JSONCoding.decode(Catalog.self, from: data).state
                     try rows.read(into: &restored)
                     try restored.validateOrdering()
                     try restored.validateShelves()
@@ -108,7 +171,7 @@ public actor LibraryStore {
                     if header.version < LibraryState.currentVersion {
                         // v14 adds suppression and v15 adds optional preference attribution. Existing rows keep their IDs.
                         try Self.writeCatalog(Catalog(restored), db: db)
-                        try Self.execute(db, "UPDATE library_generation SET revision=revision+1 WHERE id=1")
+                        try SQLiteHelpers.execute(db, "UPDATE library_generation SET revision=revision+1 WHERE id=1")
                         revision += 1
                     }
                     state = restored
@@ -158,14 +221,14 @@ public actor LibraryStore {
                     let data = try Self.checkpoint(db, .sleep)
                 {
                     let eligible = MemorySleepEdition.eligible(state)
-                    if var edition = try? JSONDecoder().decode(MemorySleepEdition.self, from: data) {
+                    if var edition = try? JSONCoding.decode(MemorySleepEdition.self, from: data) {
                         let previousEdition = edition
                         try edition.reconcile(eligible)
                         if edition != previousEdition {
-                            try Self.writeCheckpoint(try JSONEncoder().encode(edition), db, .sleep)
+                            try Self.writeCheckpoint(try JSONCoding.encode(edition), db, .sleep)
                         }
                     } else {
-                        try Self.execute(db, "DELETE FROM memory_sleep")
+                        try SQLiteHelpers.execute(db, "DELETE FROM memory_sleep")
                     }
                 }
                 if catalogChanged { try Self.writeCatalog(catalog, db: db) }
@@ -399,7 +462,7 @@ public actor LibraryStore {
                 let state = ResearchIndexState(
                     lastResearchRevision: researchRevision, lastEventSequence: watermark,
                     lastAuditAt: auditedAt ?? prior?.lastAuditAt, format: 1)
-                let payload = try JSONEncoder().encode(state)
+                let payload = try JSONCoding.encode(state)
                 try Self.execute(
                     db,
                     "CREATE TABLE IF NOT EXISTS research_index_state(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL)"
@@ -581,7 +644,7 @@ public actor LibraryStore {
                 else { return nil }
                 guard let data = try? LibraryRecords.blob(stmt, column: 1),
                     data.count <= 256 * 1024,
-                    let relations = try? JSONDecoder().decode([NoteRelation].self, from: data)
+                    let relations = try? JSONCoding.decode([NoteRelation].self, from: data)
                 else { return nil }
                 return relations
             }
@@ -589,7 +652,7 @@ public actor LibraryStore {
     }
 
     public func saveNoteRelations(_ relations: [NoteRelation], sourceID: UUID, sourceModifiedAt: Date) throws {
-        let data = try JSONEncoder().encode(relations)
+        let data = try JSONCoding.encode(relations)
         guard data.count <= 256 * 1024 else { return }
         try withDatabase { db in
             try LibraryRecords.statement(
@@ -654,7 +717,7 @@ public actor LibraryStore {
 
     private static func readResearchIndexState(_ db: OpaquePointer) throws -> ResearchIndexState? {
         guard let data = try checkpoint(db, .index) else { return nil }
-        return try? JSONDecoder().decode(ResearchIndexState.self, from: data)
+        return try? JSONCoding.decode(ResearchIndexState.self, from: data)
     }
 
     private static func researchUUID(_ text: UnsafePointer<UInt8>) throws -> UUID {
@@ -662,22 +725,12 @@ public actor LibraryStore {
         return id
     }
 
-    private static var researchTransient: sqlite3_destructor_type {
-        unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    }
-
     private static func bindResearchText(_ text: String, to column: Int32, in stmt: OpaquePointer) throws {
-        guard sqlite3_bind_text(stmt, column, text, -1, researchTransient) == SQLITE_OK else {
-            throw LibraryRecords.writeFailure
-        }
+        try SQLiteHelpers.bindText(text, to: column, in: stmt)
     }
 
     private static func bindResearchOptional(_ text: String?, to column: Int32, in stmt: OpaquePointer) throws {
-        if let text {
-            try bindResearchText(text, to: column, in: stmt)
-        } else {
-            sqlite3_bind_null(stmt, column)
-        }
+        try SQLiteHelpers.bindOptionalText(text, to: column, in: stmt)
     }
 
     private static func hasResearchCheckpoint(_ db: OpaquePointer, _ table: ResearchTable) throws -> Bool {
@@ -798,49 +851,21 @@ public actor LibraryStore {
     }
 
     private static func writeCatalog(_ catalog: Catalog, db: OpaquePointer) throws {
-        try LibraryRecords.statement(db, "INSERT OR REPLACE INTO library(id,payload) VALUES(1,?)") { stmt in
-            try LibraryRecords.bind(JSONEncoder().encode(catalog), to: 1, in: stmt)
+        try SQLiteHelpers.prepare(db, "INSERT OR REPLACE INTO library(id,payload) VALUES(1,?)") { stmt in
+            try SQLiteHelpers.bindBlob(JSONCoding.encode(catalog), to: 1, in: stmt)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
         }
     }
 
     private static func integer(_ db: OpaquePointer, _ sql: String) throws -> Int64 {
-        try LibraryRecords.statement(db, sql) { stmt in
-            guard sqlite3_step(stmt) == SQLITE_ROW else { throw LibraryRecords.writeFailure }
-            return sqlite3_column_int64(stmt, 0)
-        }
+        try SQLiteHelpers.integer(db, sql)
     }
 
     static func transaction<T>(_ db: OpaquePointer, _ body: () throws -> T) throws -> T {
-        try execute(db, "BEGIN IMMEDIATE")
-        do {
-            let value = try body()
-            try execute(db, "COMMIT")
-            return value
-        } catch {
-            try? execute(db, "ROLLBACK")
-            throw error
-        }
-    }
-
-    static func database<T>(at url: URL, body: (OpaquePointer) throws -> T) throws -> T {
-        var pointer: OpaquePointer?
-        guard
-            sqlite3_open_v2(url.path, &pointer, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
-                == SQLITE_OK,
-            let db = pointer
-        else {
-            if let pointer { sqlite3_close(pointer) }
-            throw ReaderError.message("无法打开本地书库。")
-        }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 5000)
-        return try body(db)
+        try SQLiteHelpers.withImmediateTransaction(db, body)
     }
 
     static func execute(_ db: OpaquePointer, _ sql: String) throws {
-        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
-            throw ReaderError.message("书库事务失败，原有内容未被替换。")
-        }
+        try SQLiteHelpers.execute(db, sql)
     }
 }

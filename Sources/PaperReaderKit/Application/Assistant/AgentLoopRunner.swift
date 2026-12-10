@@ -2,13 +2,10 @@ import Foundation
 
 public enum AgentToolConcurrency {
     public static let readOnlyTools: Set<String> = AgentToolName.readOnlyNames
-
-    public static func canRunConcurrently(_ calls: [AgentToolCall]) -> Bool {
-        calls.count > 1 && calls.allSatisfy { readOnlyTools.contains($0.function.name) }
-    }
 }
 
-/// UI-agnostic bounded multi-round tool-calling loop with context compaction and budget tracking.
+/// UI-agnostic bounded multi-round tool-calling loop with context compaction,
+/// session-scoped read-only tool result caching, stall/loop protection, and budget tracking.
 @MainActor
 public enum AgentLoopRunner {
     public struct BatchOutcome: Sendable {
@@ -36,6 +33,7 @@ public enum AgentLoopRunner {
         onPartialText: @escaping @MainActor @Sendable (String) async throws -> Void,
         onPartialReasoning: (@MainActor @Sendable (String) async throws -> Void)?,
         onBudgetExceeded: @MainActor @Sendable () async -> Void = {},
+        onUsage: (@MainActor @Sendable (StreamUsage) async -> Void)? = nil,
         onAssistantResponse: @MainActor @Sendable (_ response: AgentMessage, _ isToolRound: Bool) async throws -> Void,
         executeBatch:
             @MainActor @Sendable (_ calls: [AgentToolCall], _ current: [AgentMessage]) async throws
@@ -62,10 +60,11 @@ public enum AgentLoopRunner {
         var prior = Array(priorHistory.suffix(max(0, limits.maxHistoryTurns))).map { turn in
             turn.map { message in
                 var clean = message
-                // Reasoning belongs to the response that produced it. Replaying it in a later
-                // reader turn wastes context and some gateways reject the non-standard field.
+                // Reasoning and local usage metadata belong only to the response that produced them.
+                // Keep prior message content byte-for-byte stable to preserve server KV Prompt Cache.
                 clean.reasoningContent = nil
                 clean.reasoningSignature = nil
+                clean.usage = nil
                 return clean
             }
         }
@@ -75,6 +74,7 @@ public enum AgentLoopRunner {
         var callIDs = Set(prior.flatMap { $0 }.flatMap { $0.toolCalls ?? [] }.map(\.id))
         var repeatCounts: [String: Int] = [:]
         var roundSignatures: [String] = []
+        var readOnlyCache: [String: AgentMessage] = [:]
         var seenSearchResultIDs: Set<String> = []
         var consecutiveNoGainReadRounds = 0
         let searchReadTools: Set<String> = AgentToolName.searchReadNames
@@ -91,11 +91,13 @@ public enum AgentLoopRunner {
             var trailingBudget: AgentMessage?
             if let lastTool = current.lastIndex(where: { $0.role == "tool" }) {
                 // Stamp each completed tool round once on its trailing `tool` payload so earlier
-                // prefixes stay immutable for KV Prompt Cache. On an answer-only transition, update
-                // that trailing `tool` stamp directly instead of appending a `user` message after
-                // `tool` (which strict OpenAI/Anthropic/Gemini gateways reject).
-                if roundBudgetNotes[lastTool] == nil || answerOnly {
+                // prefixes stay immutable for KV Prompt Cache. If an answer-only transition occurs
+                // after the trailing `tool` was already stamped (e.g. overdraw or compaction),
+                // append a trailing status message instead of mutating the stamped prefix.
+                if roundBudgetNotes[lastTool] == nil {
                     roundBudgetNotes[lastTool] = budget
+                } else if answerOnly {
+                    trailingBudget = AgentMessage(role: "user", content: "（系统状态）" + budget)
                 }
             } else if answerOnly, finalReason != nil {
                 if let lastUser = current.lastIndex(where: { $0.role == "user" }), lastUser == current.count - 1 {
@@ -140,6 +142,9 @@ public enum AgentLoopRunner {
                 response = try await client.respondStreaming(
                     settings: settings, key: key, messages: messages, limits: requestLimits,
                     onPartial: onPartialText, onReasoning: onPartialReasoning)
+                if let usage = response.usage {
+                    await onUsage?(usage)
+                }
                 if (response.toolCalls?.count ?? 0) > requestLimits.maxToolCalls {
                     throw AgentToolBudgetError.batchExceedsRemainingCalls
                 }
@@ -215,11 +220,48 @@ public enum AgentLoopRunner {
                 }
                 finalReason = "检测到连续重复工具调用，已停止重复执行。"
                 outcome = BatchOutcome(toolMessages: blocked)
-            } else if !stuckIndices.isEmpty {
-                let runnable = calls.enumerated().compactMap { stuckIndices.contains($0.offset) ? nil : $0.element }
-                let partial = try await executeBatch(runnable, current)
+            } else {
+                // Separate stuck calls, session-cached read-only hits, and uncached runnable calls.
+                var cachedResponses: [Int: AgentMessage] = [:]
+                var uncachedIndices: [Int] = []
+                var uncachedCalls: [AgentToolCall] = []
+                var executedWriteTool = false
+                for (index, call) in calls.enumerated() where !stuckIndices.contains(index) {
+                    let isReadOnly = AgentToolName.readOnlyNames.contains(call.function.name)
+                    if isReadOnly, let cached = readOnlyCache[signatures[index]] {
+                        var reused = cached
+                        reused.toolCallID = call.id
+                        cachedResponses[index] = reused
+                    } else {
+                        if !isReadOnly { executedWriteTool = true }
+                        uncachedIndices.append(index)
+                        uncachedCalls.append(call)
+                    }
+                }
+                let batchResult: BatchOutcome
+                if uncachedCalls.isEmpty {
+                    batchResult = BatchOutcome(toolMessages: [], shouldStopEarly: false)
+                } else {
+                    batchResult = try await executeBatch(uncachedCalls, current)
+                }
+                if executedWriteTool {
+                    // Any mutation invalidates the session read-only cache so subsequent reads see fresh state.
+                    readOnlyCache.removeAll(keepingCapacity: true)
+                } else {
+                    for (offset, originalIndex) in uncachedIndices.enumerated()
+                    where batchResult.toolMessages.indices.contains(offset) {
+                        let call = calls[originalIndex]
+                        let message = batchResult.toolMessages[offset]
+                        if AgentToolName.readOnlyNames.contains(call.function.name),
+                            Self.isCacheableToolResult(message.content)
+                        {
+                            readOnlyCache[signatures[originalIndex]] = message
+                        }
+                    }
+                }
                 var merged: [AgentMessage] = []
-                var runnableCursor = 0
+                merged.reserveCapacity(calls.count)
+                var uncachedCursor = 0
                 for (index, call) in calls.enumerated() {
                     if stuckIndices.contains(index) {
                         merged.append(
@@ -228,24 +270,25 @@ public enum AgentLoopRunner {
                                 content:
                                     #"{"ok":false,"loop_detected":true,"message":"该调用已连续重复三次，本次未再执行，请更换参数或直接作答。"}"#,
                                 toolCallID: call.id))
-                    } else if runnableCursor < partial.toolMessages.count {
-                        merged.append(partial.toolMessages[runnableCursor])
-                        runnableCursor += 1
-                    }
-                }
-                outcome = BatchOutcome(toolMessages: merged, shouldStopEarly: partial.shouldStopEarly)
-            } else {
-                var executed = try await executeBatch(calls, current)
-                if !warnIndices.isEmpty {
-                    for index in warnIndices where executed.toolMessages.indices.contains(index) {
-                        if let raw = executed.toolMessages[index].content,
+                    } else if var reused = cachedResponses[index] {
+                        if warnIndices.contains(index), let raw = reused.content,
                             let annotated = Self.annotatingLoopWarning(raw)
                         {
-                            executed.toolMessages[index].content = annotated
+                            reused.content = annotated
                         }
+                        merged.append(reused)
+                    } else if uncachedCursor < batchResult.toolMessages.count {
+                        var message = batchResult.toolMessages[uncachedCursor]
+                        uncachedCursor += 1
+                        if warnIndices.contains(index), let raw = message.content,
+                            let annotated = Self.annotatingLoopWarning(raw)
+                        {
+                            message.content = annotated
+                        }
+                        merged.append(message)
                     }
                 }
-                outcome = executed
+                outcome = BatchOutcome(toolMessages: merged, shouldStopEarly: batchResult.shouldStopEarly)
             }
             var finalOutcome = outcome
             let isSearchOnlyRound =
@@ -280,6 +323,66 @@ public enum AgentLoopRunner {
             try await onCheckpoint(current, prior, system)
             if finalOutcome.shouldStopEarly { return }
         }
+    }
+
+    /// Strips reasoning traces, local-only usage metadata, stale `_system_budget` / warning stamps,
+    /// and expired procedural runtime hints from persisted prior turns so revoked lessons or old
+    /// budget strings never leak into subsequent turns.
+    public static func sanitizePriorHistory(_ turns: [[AgentMessage]]) -> [[AgentMessage]] {
+        turns.map { turn in
+            turn.map { message in
+                var clean = message
+                // Reasoning belongs to the response that produced it. Replaying it in a later
+                // reader turn wastes context and some gateways reject the non-standard field.
+                clean.reasoningContent = nil
+                clean.reasoningSignature = nil
+                clean.usage = nil
+                if clean.role == "tool", let raw = clean.content {
+                    clean.content = strippingTransientToolFields(from: raw)
+                } else if clean.role == "user", let raw = clean.content {
+                    clean.content = strippingTransientUserHints(from: raw)
+                }
+                return clean
+            }
+        }
+    }
+
+    private static let transientToolKeys: [String] = ["_system_budget", "loop_warning", "stall_warning"]
+
+    private static func strippingTransientToolFields(from raw: String) -> String {
+        guard transientToolKeys.contains(where: { raw.contains($0) }),
+            var object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        else { return raw }
+        var changed = false
+        for key in transientToolKeys where object.removeValue(forKey: key) != nil {
+            changed = true
+        }
+        guard changed,
+            let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        else { return raw }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static let transientProceduralHintRegex = try! NSRegularExpression(
+        pattern: #"(?:\n|^)（隐式执行经验：[^）\n]*）(?=\n|$)"#)
+    private static let transientSystemStatusRegex = try! NSRegularExpression(
+        pattern: #"(?:\n|^)（系统状态）[^\n]*(?=\n|$)"#)
+
+    private static func strippingTransientUserHints(from raw: String) -> String {
+        guard raw.contains("（隐式执行经验：") || raw.contains("（系统状态）") else { return raw }
+        var updated = transientProceduralHintRegex.stringByReplacingMatches(
+            in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "")
+        updated = transientSystemStatusRegex.stringByReplacingMatches(
+            in: updated, range: NSRange(updated.startIndex..., in: updated), withTemplate: "")
+        return updated.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isCacheableToolResult(_ raw: String?) -> Bool {
+        guard let raw, !raw.isEmpty,
+            let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        else { return false }
+        if let ok = object["ok"] as? Bool, !ok { return false }
+        return true
     }
 
     private static func canonicalSignature(_ call: AgentToolCall) -> String {
@@ -329,18 +432,42 @@ public enum AgentLoopRunner {
 
     private static func extractResultIDs(from toolMessages: [AgentMessage]) -> Set<String> {
         var ids = Set<String>()
+        let rowKeys = [
+            "paper_id", "candidate_id", "reading_note_id", "memory_id", "block_id", "result_id", "citation_id",
+            "node_id", "id",
+        ]
         for message in toolMessages {
             guard let raw = message.content,
-                let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
-                let results = object["results"] as? [[String: Any]]
+                let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
             else { continue }
-            for row in results {
-                for key in [
-                    "paper_id", "candidate_id", "reading_note_id", "memory_id", "block_id", "result_id", "citation_id",
-                ] {
-                    if let value = row[key] as? String, !value.isEmpty {
-                        ids.insert("\(key):\(value)")
-                        break
+            // `read_paper` page-level fingerprint: paper_id + source_page/page.
+            if let paperID = object["paper_id"] as? String, !paperID.isEmpty {
+                if let page = object["source_page"] as? Int ?? object["page"] as? Int {
+                    ids.insert("read_page:\(paperID):\(page)")
+                } else {
+                    ids.insert("paper_id:\(paperID)")
+                }
+            }
+            // Standard list-bearing search/graph/reading arrays (`results`, `nodes`, `related`, `blocks`).
+            for arrayKey in ["results", "nodes", "related", "blocks"] {
+                guard let rows = object[arrayKey] as? [[String: Any]] else { continue }
+                for row in rows {
+                    for key in rowKeys {
+                        if let value = row[key] as? String, !value.isEmpty {
+                            ids.insert("\(key):\(value)")
+                            break
+                        }
+                    }
+                }
+            }
+            // Graph edges fingerprint (`source_id -> target_id : relation`).
+            if let edges = object["edges"] as? [[String: Any]] {
+                for edge in edges {
+                    let src = (edge["source_id"] as? String) ?? (edge["from"] as? String) ?? ""
+                    let dst = (edge["target_id"] as? String) ?? (edge["to"] as? String) ?? ""
+                    let rel = (edge["relation"] as? String) ?? ""
+                    if !src.isEmpty || !dst.isEmpty {
+                        ids.insert("edge:\(src)->\(dst):\(rel)")
                     }
                 }
             }

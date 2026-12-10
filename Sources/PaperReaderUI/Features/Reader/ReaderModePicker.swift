@@ -45,11 +45,7 @@ struct ReaderModePicker: View {
                 .foregroundStyle(selected ? ReaderTheme.surface : ReaderTheme.muted)
                 .lineLimit(1)
                 .frame(width: segmentWidth)
-                #if os(macOS)
-                    .frame(minHeight: 30)
-                #else
-                    .frame(minHeight: 44)
-                #endif
+                .frame(minHeight: 30)
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)

@@ -8,12 +8,52 @@ public struct KnowledgeGraphExplorationResult: Sendable, Equatable {
     public let multiHopHits: [KnowledgeGraphPPRHit]
 }
 
+/// Thread-safe in-memory cache of extracted PDF trailing reference lines keyed by `paper.digest`,
+/// preventing repeated PDFKit document opens across incremental knowledge-graph refreshes.
+private final class PDFReferenceEntryCache: @unchecked Sendable {
+    static let shared = PDFReferenceEntryCache()
+    private let lock = NSLock()
+    private var entriesByDigest: [String: [String]] = [:]
+
+    func entries(forDigest digest: String) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entriesByDigest[digest]
+    }
+
+    func store(_ entries: [String], forDigest digest: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entriesByDigest.count >= 512 {
+            entriesByDigest.removeAll(keepingCapacity: true)
+        }
+        entriesByDigest[digest] = entries
+    }
+}
+
 extension ReaderModel {
     /// Incrementally synchronizes the deterministic structural knowledge graph (`DerivedIndexes/knowledge_graph.sqlite`)
     /// whenever the library fingerprint changes, preserving valid bi-temporal semantic edges.
     @discardableResult
     public func refreshKnowledgeGraph(force: Bool = false) async -> KnowledgeGraphSnapshot {
-        let fingerprint = KnowledgeGraphEngine.libraryFingerprint(for: state, excluding: pendingImportIDs)
+        let snapshotState = state
+        let snapshotPending = pendingImportIDs
+        let snapshotRevision = stateRevision
+        let fingerprint: String
+        if let cached = knowledgeGraphFingerprintCache,
+            cached.revision == snapshotRevision,
+            cached.pending == snapshotPending
+        {
+            fingerprint = cached.fingerprint
+        } else {
+            let computed = await Task.detached(priority: .utility) {
+                KnowledgeGraphEngine.libraryFingerprint(for: snapshotState, excluding: snapshotPending)
+            }.value
+            if stateRevision == snapshotRevision, pendingImportIDs == snapshotPending {
+                knowledgeGraphFingerprintCache = (snapshotRevision, snapshotPending, computed)
+            }
+            fingerprint = computed
+        }
         if !force, knowledgeGraphSnapshot.fingerprint == fingerprint, !knowledgeGraphSnapshot.nodes.isEmpty {
             return knowledgeGraphSnapshot
         }
@@ -23,8 +63,6 @@ extension ReaderModel {
             knowledgeGraphSnapshot = loaded
             return loaded
         }
-        let snapshotState = state
-        let snapshotPending = pendingImportIDs
         let snapshotRoot = root
         let structural = await Task.detached(priority: .utility) {
             let referencesByPaper = Self.extractCachedReferenceEntries(
@@ -329,23 +367,29 @@ extension ReaderModel {
                 guard trimmed.count >= 24, trimmed.count <= 600 else { return nil }
                 return Self.looksLikeReferenceEntry(trimmed) ? trimmed : nil
             }
-            // For pure-original PDFs without extracted blocks, scan up to the last 3 PDF pages once.
+            // For pure-original PDFs without extracted blocks, scan up to the last 3 PDF pages once
+            // and cache by immutable `paper.digest` so subsequent refreshes never reopen the PDF.
             if entries.isEmpty, paper.pageCount > 0 {
-                let pdfURL = root.appendingPathComponent(paper.originalPath)
-                if let document = PDFDocument(url: pdfURL) {
-                    let startPage = max(0, document.pageCount - 3)
-                    for pageIndex in startPage..<document.pageCount {
-                        guard let text = document.page(at: pageIndex)?.string else { continue }
-                        for rawLine in text.components(separatedBy: .newlines) {
-                            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard line.count >= 24, line.count <= 600, Self.looksLikeReferenceEntry(line) else {
-                                continue
+                if let cached = PDFReferenceEntryCache.shared.entries(forDigest: paper.digest) {
+                    entries = cached
+                } else {
+                    let pdfURL = root.appendingPathComponent(paper.originalPath)
+                    if let document = PDFDocument(url: pdfURL) {
+                        let startPage = max(0, document.pageCount - 3)
+                        for pageIndex in startPage..<document.pageCount {
+                            guard let text = document.page(at: pageIndex)?.string else { continue }
+                            for rawLine in text.components(separatedBy: .newlines) {
+                                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard line.count >= 24, line.count <= 600, Self.looksLikeReferenceEntry(line) else {
+                                    continue
+                                }
+                                entries.append(line)
+                                if entries.count >= 120 { break }
                             }
-                            entries.append(line)
                             if entries.count >= 120 { break }
                         }
-                        if entries.count >= 120 { break }
                     }
+                    PDFReferenceEntryCache.shared.store(entries, forDigest: paper.digest)
                 }
             }
             if !entries.isEmpty {

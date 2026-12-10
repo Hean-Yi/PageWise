@@ -708,7 +708,8 @@ func downloadsFromTwoRecommendationCardsQueueOnceAndRespectCancellation(cancelSe
     agent.send("q")
     try await eventually { !agent.isRunning }
     #expect(await client.requests.count == 3)
-    #expect(agent.turns[0].activities.count == 2)
+    // Second identical read-only search_library call hits the session cache instead of re-executing.
+    #expect(agent.turns[0].activities.count == 1)
     #expect(agent.turns[0].error != nil)
     limits.maxQuestionBytes = 2
     let bounded = LibraryAgent(reader: reader, client: client, discovery: AgentDiscoveryFixture(), limits: limits)

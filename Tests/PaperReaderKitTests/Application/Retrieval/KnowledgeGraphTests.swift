@@ -1,3 +1,4 @@
+import CSQLite
 import Foundation
 import Testing
 
@@ -297,7 +298,8 @@ import Testing
     let fpWithBlocks = KnowledgeGraphEngine.libraryFingerprint(for: state)
     #expect(fpWithBlocks != fpWithBib)
 
-    // Shelf-isolated implicit graph relation feedback modulates PPR multipliers.
+    // Shelf-isolated implicit graph relation feedback modulates PPR multipliers:
+    // cold shelves inherit global priors, while warm shelves isolate their own signal.
     var feedback = ImplicitFeedbackProfile()
     let now = Date()
     for _ in 0..<4 {
@@ -305,10 +307,15 @@ import Testing
         feedback.recordGraphRelation(.sharedAuthor, dismissed: true, shelfID: shelfA, at: now)
     }
     let multA = feedback.graphRelationWeightMultipliers(shelfID: shelfA, at: now)
-    let multB = feedback.graphRelationWeightMultipliers(shelfID: shelfB, at: now)
+    let multBCold = feedback.graphRelationWeightMultipliers(shelfID: shelfB, at: now)
     #expect((multA[.comparedWith] ?? 1.0) > 1.0)
     #expect((multA[.sharedAuthor] ?? 1.0) < 1.0)
-    #expect(multB.isEmpty)
+    #expect(multBCold == multA)
+    for _ in 0..<4 {
+        feedback.recordGraphRelation(.comparedWith, dismissed: true, shelfID: shelfB, at: now)
+    }
+    let multBWarm = feedback.graphRelationWeightMultipliers(shelfID: shelfB, at: now)
+    #expect((multBWarm[.comparedWith] ?? 1.0) < 1.0)
 
     // Procedural semantic graph dismissal hint requires >= 2 distinct turns and decays on positive outcome.
     var procedural = AgentProceduralProfile()
@@ -496,4 +503,51 @@ private struct ConstantTestEncoder: SemanticTextEncoder {
     let reloaded = try await store.loadSnapshot()
     #expect(reloaded.fingerprint == "recovered-fp")
     #expect(reloaded.nodes.count == 1)
+
+    // Verify all TEXT columns are stored with SQLite TEXT affinity (not BLOB).
+    let rawHandle = SQLitePersistentHandle(url: dbURL) { _ in }
+    defer { rawHandle.close() }
+    let nodeIDType = try rawHandle.withDatabase { db in
+        try SQLiteHelpers.prepare(db, "SELECT typeof(id) FROM kg_nodes LIMIT 1") { stmt in
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return "" }
+            return SQLiteHelpers.columnText(stmt, column: 0) ?? ""
+        }
+    }
+    let metaKeyType = try rawHandle.withDatabase { db in
+        try SQLiteHelpers.prepare(db, "SELECT typeof(key) FROM kg_meta LIMIT 1") { stmt in
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return "" }
+            return SQLiteHelpers.columnText(stmt, column: 0) ?? ""
+        }
+    }
+    #expect(nodeIDType == "text")
+    #expect(metaKeyType == "text")
+}
+
+@Test func corruptedLibraryFTSIndexAutoRebuildsAndBatchReplaces() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let ftsURL = root.appendingPathComponent("DerivedIndexes/search.sqlite")
+    try FileManager.default.createDirectory(
+        at: ftsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("CORRUPTED_FTS5_HEADER_BYTES_NOT_A_DATABASE".utf8).write(to: ftsURL)
+
+    let index = LibraryFTSIndex(url: ftsURL)
+    #expect(index.isAvailable)
+    let p1 = UUID()
+    let p2 = UUID()
+    index.replaceBatch(
+        removing: [],
+        upserting: [
+            .init(
+                paperID: p1, title: "Attention Is All You Need",
+                passages: [(nil, 0, "Transformer self-attention replaces recurrence.")],
+                fingerprint: "fp1"),
+            .init(
+                paperID: p2, title: "FlashAttention Fast Exact Attention",
+                passages: [(nil, 0, "IO-aware tiling minimizes HBM reads and writes.")],
+                fingerprint: "fp2"),
+        ])
+    let hits = index.search(terms: ["tiling"], limit: 5)
+    #expect(hits.map(\.paperID) == [p2])
+    #expect(index.storedFingerprint(for: p1) == "fp1")
 }

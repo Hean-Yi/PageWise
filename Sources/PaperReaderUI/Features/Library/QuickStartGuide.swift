@@ -36,11 +36,7 @@ enum QuickStartStep: Int, CaseIterable {
     var instruction: String {
         switch self {
         case .importPaper:
-            #if os(macOS)
-                "拖入 PDF 或点「导入 PDF」添加本地论文，点书架加号格可在线查找；指针停在封面上按住空格即可预览摘要。也可以直接试读内置两页示例《\(DemoPaper.title)》。"
-            #else
-                "点「导入 PDF」添加本地论文，点书架加号格可在线查找；长按封面即可预览摘要。也可以直接试读内置两页示例《\(DemoPaper.title)》。"
-            #endif
+            "拖入 PDF 或点「导入 PDF」添加本地论文，点书架加号格可在线查找；指针停在封面上按住空格即可预览摘要。也可以直接试读内置两页示例《\(DemoPaper.title)》。"
         case .modelSettings:
             "点齿轮打开「设置 → 模型服务」，选择服务商并填入 API 密钥。双语重排、AI 精读与科研助理共用此配置；离线阅读和写笔记可直接跳过。"
         case .bilingual:

@@ -9,11 +9,7 @@ struct AssistantMarkdownText: View {
     var onCitations: ([String]) -> Void = { _ in }
     var onCitation: (String) -> Void = { _ in }
     @Environment(\.colorScheme) private var colorScheme
-    #if os(macOS)
-        @ScaledMetric(relativeTo: .callout) private var fontSize: CGFloat = 13
-    #else
-        @ScaledMetric(relativeTo: .callout) private var fontSize: CGFloat = 16
-    #endif
+    @ScaledMetric(relativeTo: .callout) private var fontSize: CGFloat = 13
     @State private var height: CGFloat?
 
     var body: some View {
@@ -120,13 +116,7 @@ struct AssistantMarkdownText: View {
                 WKUserScript(
                     source: AssistantMarkdownCanvas.script, injectionTime: .atDocumentEnd,
                     forMainFrameOnly: true, in: .defaultClient))
-            #if os(macOS)
-                let view = SidebarAnswerWebView(frame: .zero, configuration: config)
-            #else
-                let view = WKWebView(frame: .zero, configuration: config)
-                view.isOpaque = false
-                view.scrollView.isScrollEnabled = false
-            #endif
+            let view = SidebarAnswerWebView(frame: .zero, configuration: config)
             self.view = view
             view.navigationDelegate = self
             view.underPageBackgroundColor = .clear
@@ -185,11 +175,7 @@ struct AssistantMarkdownText: View {
         }
 
         private func setVisible(_ visible: Bool, in view: WKWebView) {
-            #if os(macOS)
-                view.alphaValue = visible ? 1 : 0
-            #else
-                view.alpha = visible ? 1 : 0
-            #endif
+            view.alphaValue = visible ? 1 : 0
         }
 
         private func applyStyle() {
@@ -312,26 +298,18 @@ struct AssistantMarkdownText: View {
         """
 }
 
-#if os(macOS)
-    private final class SidebarAnswerWebView: WKWebView {
-        override func scrollWheel(with event: NSEvent) {
-            if abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) {
-                nextResponder?.scrollWheel(with: event)
-            } else {
-                super.scrollWheel(with: event)
-            }
+private final class SidebarAnswerWebView: WKWebView {
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) {
+            nextResponder?.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
         }
     }
+}
 
-    extension AssistantMarkdownCanvas: NSViewRepresentable {
-        func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.update(self) }
-        static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop() }
-    }
-#else
-    extension AssistantMarkdownCanvas: UIViewRepresentable {
-        func makeUIView(context: Context) -> WKWebView { context.coordinator.makeView() }
-        func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.update(self) }
-        static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop() }
-    }
-#endif
+extension AssistantMarkdownCanvas: NSViewRepresentable {
+    func makeNSView(context: Context) -> WKWebView { context.coordinator.makeView() }
+    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.update(self) }
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop() }
+}
