@@ -24,9 +24,15 @@ extension ReaderModel {
     }
 
     public func startAsking(_ question: String) {
-        guard !busyAI, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        assistantTask?.cancel()
+        guard !busyAI, assistantTask == nil,
+            !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
         assistantTask = Task { @MainActor [weak self] in
+            defer {
+                if !Task.isCancelled {
+                    self?.assistantTask = nil
+                }
+            }
             guard let self else { return }
             await self.ask(question)
         }
@@ -88,6 +94,8 @@ extension ReaderModel {
         let isExplicitRetry =
             previousFailure?.question.trimmingCharacters(in: .whitespacesAndNewlines)
             == question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previousInjectedLessonIDs = lastPaperAssistantInjectedLessonIDs
+        lastPaperAssistantInjectedLessonIDs = []
         agent.evaluateTurnRetryFeedback(
             previousQuestion: previousFailure?.question ?? previousTurn?.question,
             previousError: previousFailure?.message,
@@ -95,7 +103,7 @@ extension ReaderModel {
             isExplicitRetry: isExplicitRetry,
             shelfID: retryShelfID,
             turnID: UUID(),
-            previousInjectedLessonIDs: lastPaperAssistantInjectedLessonIDs)
+            previousInjectedLessonIDs: previousInjectedLessonIDs)
         busyAI = true
         assistantActivityStatus = nil
         lastAssistantFailure = nil
@@ -247,8 +255,8 @@ extension ReaderModel {
             let shelfID = state.paperShelfIDs[paper.id.uuidString]
             let memoryScope: ResearchBrief.Scope = shelfID.map(ResearchBrief.Scope.shelf) ?? .library
             let prepared = try await agent.preparePersonalMemoryContext(
-                question: question, paperID: paper.id, shelfID: shelfID, overrides: overrides,
-                scope: memoryScope, includeMemory: true, filterLiveMemories: true,
+                question: question, paperID: paper.id, shelfID: shelfID, proceduralShelfID: shelfID,
+                overrides: overrides, scope: memoryScope, includeMemory: true, filterLiveMemories: true,
                 memoryHeader: "读者背景（非学术证据）：",
                 beforeSleepValidation: { [weak self] in
                     guard let self else { throw CancellationError() }
@@ -369,6 +377,8 @@ extension ReaderModel {
             var pendingTurnProposals: [MemoryStatementProposal] = []
             var didRecordRecall = false
             var injectedLessonIDs: [UUID] = []
+            var invokedTools: Set<String> = []
+            var failedTools: Set<String> = []
             do {
                 try await AgentLoopRunner.run(
                     client: client.agentClient(), settings: config, key: key, limits: paperLimits,
@@ -490,12 +500,17 @@ extension ReaderModel {
                             guard self.lastPaperDeletion[paper.id] == deletion else { throw CancellationError() }
                             switch outcome {
                             case .error(_, let errorKind):
+                                invokedTools.insert(call.function.name)
+                                if errorKind?.isAgentAttributable == true {
+                                    failedTools.insert(call.function.name)
+                                }
                                 agent.recordToolProceduralFeedback(
                                     toolName: call.function.name, errorKind: errorKind, shelfID: paperShelfID,
                                     turnID: turnID)
                             case .cancelled:
                                 break
                             default:
+                                invokedTools.insert(call.function.name)
                                 agent.recordToolProceduralFeedback(
                                     toolName: call.function.name, errorKind: nil, shelfID: paperShelfID, turnID: turnID)
                             }
@@ -528,7 +543,11 @@ extension ReaderModel {
                     !ReaderAgentBase.isTransientOrConfigError(
                         ReaderAgentBase.safeUserError(error, fallback: ""))
                 {
-                    agent.reportProceduralInjectionOutcome(lessonIDs: injectedLessonIDs, succeeded: false)
+                    let deferred = agent.settleTurnToolProceduralOutcomes(
+                        injectedLessonIDs: injectedLessonIDs,
+                        invokedTools: invokedTools,
+                        failedTools: failedTools)
+                    agent.reportProceduralInjectionOutcome(lessonIDs: deferred, succeeded: false)
                 }
                 throw error
             }
@@ -548,8 +567,10 @@ extension ReaderModel {
             assistantDraft = nil
             state.chats.append(turn)
             await save()
-            agent.reportProceduralInjectionOutcome(lessonIDs: injectedLessonIDs, succeeded: true)
-            lastPaperAssistantInjectedLessonIDs = injectedLessonIDs
+            lastPaperAssistantInjectedLessonIDs = agent.settleTurnToolProceduralOutcomes(
+                injectedLessonIDs: injectedLessonIDs,
+                invokedTools: invokedTools,
+                failedTools: failedTools)
             guard lastPaperDeletion[paper.id] == deletion else { return }
             var failedPreferenceCommits = 0
             if !declarations.isEmpty {

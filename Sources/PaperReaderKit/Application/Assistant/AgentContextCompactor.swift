@@ -159,11 +159,11 @@ public enum AgentContextCompactor {
             message.content = slim
             return true
         }
-        if message.role == "assistant", let raw = message.reasoningContent,
+        if message.role == "assistant", message.reasoningSignature == nil,
+            let raw = message.reasoningContent,
             let slim = compactReasoning(raw), slim.count < raw.count
         {
             message.reasoningContent = slim
-            message.reasoningSignature = nil
             return true
         }
         return false

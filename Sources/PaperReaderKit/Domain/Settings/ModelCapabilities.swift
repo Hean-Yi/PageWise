@@ -17,8 +17,8 @@ public struct ModelCapabilities: Sendable, Equatable {
     /// Official endpoints that accept `tool_choice: "none"` alongside `tools` preserve KV Prompt
     /// Cache across the final answer-only turn. Other gateways omit `tools` when disabled.
     public let keepsToolsWhenDisabled: Bool
-    /// Only providers whose tool-mode protocol expects or tolerates `reasoning_content` on
-    /// assistant tool-call turns receive it back; strict OpenAI/Anthropic/Gemini gateways strip it.
+    /// Only provider families whose tool-mode protocol explicitly expects `reasoning_content` on
+    /// assistant tool-call turns receive it back; OpenAI/Anthropic/Gemini and unknown gateways strip it.
     public let replaysReasoningInToolTurns: Bool
     public let isReasoningModel: Bool
 
@@ -56,7 +56,7 @@ public struct ModelCapabilities: Sendable, Equatable {
             supportsThinkingToggle: provider == .deepSeek || provider == .glm || officialDeepSeek,
             disablesThinkingForStructuredOutput: flash,
             keepsToolsWhenDisabled: officialDeepSeek || provider == .openAI || provider == .anthropic,
-            replaysReasoningInToolTurns: ![.openAI, .anthropic, .gemini].contains(family),
+            replaysReasoningInToolTurns: [.deepSeek, .kimi, .glm, .qwen].contains(family),
             isReasoningModel: reasoningModel)
     }
 

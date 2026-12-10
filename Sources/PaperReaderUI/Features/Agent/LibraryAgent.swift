@@ -222,11 +222,13 @@ public final class LibraryAgent: ReaderAgentBase {
         turn.referencedCardTitle = reference?.displayTitle
         if let clarificationID { updateTurn(clarificationID) { $0.clarification?.reply = question } }
         let scopeShelfID =
-            (reference?.paperID ?? reader.selectedPaperID).flatMap { reader.state.shelfID(for: $0) }
+            reference?.paperID.flatMap { reader.state.shelfID(for: $0) }
             ?? reader.activeShelfID
         let explicitRetryTurn = pendingRetryTurnID.flatMap { id in turns.first { $0.id == id } }
         let isExplicitRetry = pendingRetryTurnID != nil
         pendingRetryTurnID = nil
+        let previousInjectedLessonIDs = lastInjectedLessonIDs
+        lastInjectedLessonIDs = []
         if let comparedTurn = explicitRetryTurn ?? turns.last {
             evaluateTurnRetryFeedback(
                 previousQuestion: comparedTurn.question,
@@ -235,7 +237,7 @@ public final class LibraryAgent: ReaderAgentBase {
                 isExplicitRetry: isExplicitRetry,
                 shelfID: scopeShelfID,
                 turnID: turn.id,
-                previousInjectedLessonIDs: lastInjectedLessonIDs)
+                previousInjectedLessonIDs: previousInjectedLessonIDs)
         }
         turns.append(turn)
         followUpCardID = nil
@@ -463,9 +465,11 @@ public final class LibraryAgent: ReaderAgentBase {
                 AgentToolName.reviseMemory.rawValue,
                 AgentToolName.forgetMemory.rawValue,
             ])
+            let staleMemoryPrefixes = ["个人研究背景（仅供参考）：", "可用研究记忆 ID"]
             history.removeAll { turn in
                 turn.contains { message in
-                    message.role == "user" && (message.content?.contains("本轮问题：") == true)
+                    guard message.role == "user", let content = message.content else { return false }
+                    return staleMemoryPrefixes.contains { content.contains($0) }
                 }
             }
             self.recalledSources = nil
@@ -627,14 +631,16 @@ public final class LibraryAgent: ReaderAgentBase {
         historySettings = settings
         updateTurn(turnID) { $0.suppliedPreferences = ChatSourceVersions() }
         let shelfID = paperID.flatMap { reader.state.paperShelfIDs[$0.uuidString] } ?? reader.activeShelfID
+        let proceduralShelfID =
+            reference?.paperID.flatMap { reader.state.shelfID(for: $0) } ?? reader.activeShelfID
         let shouldRecallMemory =
             organization.isEmpty
             && reader.state.memories.contains(where: { !$0.deleted && !$0.isResponsePreference })
             && !ResearchQuestionProposal.isOperational(ownQuestion)
         let prepared = try await preparePersonalMemoryContext(
-            question: ownQuestion, paperID: paperID, shelfID: shelfID, overrides: overrides,
-            scope: nil, includeMemory: shouldRecallMemory, includeProceduralHints: organization.isEmpty,
-            filterLiveMemories: false,
+            question: ownQuestion, paperID: paperID, shelfID: shelfID, proceduralShelfID: proceduralShelfID,
+            overrides: overrides, scope: nil, includeMemory: shouldRecallMemory,
+            includeProceduralHints: organization.isEmpty, filterLiveMemories: false,
             memoryHeader: "个人研究背景（仅供参考）：\n")
         let versions = prepared.versions
         var personalContext = prepared.personalContext
@@ -643,38 +649,48 @@ public final class LibraryAgent: ReaderAgentBase {
             pendingContextChangeNotes.removeAll()
             personalContext = personalContext.isEmpty ? changeNotice : personalContext + "\n" + changeNotice
         }
-        var instructions = Self.instructions
+        // Keep `Self.instructions` byte-for-byte static across turns to protect server-side KV
+        // Prefix Cache; dynamic per-turn directives and paper IDs travel with the user message.
+        var turnDirectives: [String] = []
         if !ReaderPreference.declaredClauses(in: ownQuestion).isEmpty {
-            instructions += "\n读者明确表达长期回答偏好时，可用 remember_preference 原样引用本轮声明，随后继续回答；本轮任务与工具权限仍由当前请求决定。"
+            turnDirectives.append("读者明确表达长期回答偏好时，可用 remember_preference 原样引用本轮声明，随后继续回答；本轮任务与工具权限仍由当前请求决定。")
         }
         if !organization.isEmpty {
-            instructions +=
-                "\n整理时用 list_library 分页查看书架与论文，按 next_offset 取齐再归类。同名或范围不明时先 ask_user。已登记目标可直接复用，新书架用 create_shelf，按目标书架批量 move_papers；从书架移出用 unfiled。删论文用 prepare_delete_paper 展示待确认卡，读者在窗口确认后才会永久删除。移除书架保留其中全部论文。本地文件用 prepare_local_import 打开文件选择卡。"
+            turnDirectives.append(
+                "整理时用 list_library 分页查看书架与论文，按 next_offset 取齐再归类。同名或范围不明时先 ask_user。已登记目标可直接复用，新书架用 create_shelf，按目标书架批量 move_papers；从书架移出用 unfiled。删论文用 prepare_delete_paper 展示待确认卡，读者在窗口确认后才会永久删除。移除书架保留其中全部论文。本地文件用 prepare_local_import 打开文件选择卡。"
+            )
             if let id = reference == nil ? reader.paper?.id : reference?.paperID,
                 reader.state.papers.contains(where: { $0.id == id })
             {
                 paperRegistry.insert(id)
-                instructions += "\n读者选中的本地论文 paper_id 为 \(id.uuidString)。"
+                turnDirectives.append("读者选中的本地论文 paper_id 为 \(id.uuidString)。")
             }
         }
         if let request = noteRequest {
             if CloseReadingIntent.isRequested(request.instruction) {
-                instructions += "\n这是全文精读请求。单独调用 close_read_paper，使用已登记的目标论文 ID。"
+                turnDirectives.append("这是全文精读请求。单独调用 close_read_paper，使用已登记的目标论文 ID。")
             } else {
-                instructions +=
-                    "\n读者已委托写笔记。先充分核对原文，再单独调用 create_reading_note，用结构化 Markdown 整理讨论，严格区分论文原文事实与综合推断。单篇笔记在 sources 中给出 1–8 处已登记摘录；多篇对比笔记在 sources 中给出最多 12 处摘录，覆盖主论文及每一篇参与对比的论文，每处 quote 逐字引自对应 result_id 的原文。多篇对比写笔记时不限定阅读页数，应完整核对每篇论文的正文主要内容：跳过 Related Work（相关工作）节，通过 search_library 或并行 read_paper 细读引言/问题定义、核心方法、实验设置与结果、最后总结与局限，关键公式或实验细节在正文缺失时必要时再读附录（禁止只读第 1 页就匆忙写表或大面积填「原文未提及」）。笔记应包含：核心结论与演进脉络、结构化对比矩阵表、分维度深度剖析（标明论文标题与页码）、跨论文分歧与可延续研究问题。引用既有笔记时用 search_reading_notes 取回 result_id 和逐字摘录，写入 citations，在 markdown 对应位置标上 {{cite:1}} 等。"
+                turnDirectives.append(
+                    "读者已委托写笔记。先充分核对原文，再单独调用 create_reading_note，用结构化 Markdown 整理讨论，严格区分论文原文事实与综合推断。单篇笔记在 sources 中给出 1–8 处已登记摘录；多篇对比笔记在 sources 中给出最多 12 处摘录，覆盖主论文及每一篇参与对比的论文，每处 quote 逐字引自对应 result_id 的原文。多篇对比写笔记时不限定阅读页数，应完整核对每篇论文的正文主要内容：跳过 Related Work（相关工作）节，通过 search_library 或并行 read_paper 细读引言/问题定义、核心方法、实验设置与结果、最后总结与局限，关键公式或实验细节在正文缺失时必要时再读附录（禁止只读第 1 页就匆忙写表或大面积填「原文未提及」）。笔记应包含：核心结论与演进脉络、结构化对比矩阵表、分维度深度剖析（标明论文标题与页码）、跨论文分歧与可延续研究问题。引用既有笔记时用 search_reading_notes 取回 result_id 和逐字摘录，写入 citations，在 markdown 对应位置标上 {{cite:1}} 等。"
+                )
             }
             if let id = request.target, let doc = reader.state.papers.first(where: { $0.id == id }) {
                 paperRegistry.insert(id)
                 let firstPage = reader.selectedPaperID == id && reader.mode == "original" ? reader.visiblePage + 1 : 1
-                instructions +=
-                    "\n本轮目标论文的登记 paper_id 为 \(id.uuidString)，共有 \(doc.pageCount) 个 PDF 原页，可从第 \(firstPage) 页核对。"
+                turnDirectives.append(
+                    "本轮目标论文的登记 paper_id 为 \(id.uuidString)，共有 \(doc.pageCount) 个 PDF 原页，可从第 \(firstPage) 页核对。")
             }
         }
+        let effectiveQuestion =
+            turnDirectives.isEmpty
+            ? question
+            : question + "\n\n（本轮任务上下文：\n" + turnDirectives.joined(separator: "\n") + "）"
         var explicitlyPresented = false
         var didIncludePersonalContext = false
         var didRecordRecall = false
         var injectedLessonIDs: [UUID] = []
+        var invokedTools: Set<String> = []
+        var failedTools: Set<String> = []
         var textCadence = AssistantDraftCadence()
         var reasoningCadence = AssistantDraftCadence()
         var currentRoundThoughtIndex: Int?
@@ -689,7 +705,7 @@ public final class LibraryAgent: ReaderAgentBase {
         do {
             try await AgentLoopRunner.run(
                 client: client, settings: settings, key: key, limits: limits,
-                instructions: instructions, userQuestion: question, personalContext: personalContext,
+                instructions: Self.instructions, userQuestion: effectiveQuestion, personalContext: personalContext,
                 priorHistory: history,
                 availableTools: { turnTools },
                 beforeRequest: { @MainActor in
@@ -749,7 +765,8 @@ public final class LibraryAgent: ReaderAgentBase {
                     try await self.executeToolBatch(
                         calls, currentMessages: currentMessages, turnID: turnID, epoch: epoch,
                         noteRequest: noteRequest, seed: seed, organization: organization,
-                        explicitlyPresented: &explicitlyPresented)
+                        proceduralShelfID: proceduralShelfID, explicitlyPresented: &explicitlyPresented,
+                        invokedTools: &invokedTools, failedTools: &failedTools)
                 },
                 onCheckpoint: { @MainActor current, prior, system in
                     try self.retainCompletedHistory(current, after: prior, system: system, epoch: epoch)
@@ -808,12 +825,18 @@ public final class LibraryAgent: ReaderAgentBase {
             if !(error is CancellationError),
                 !Self.isTransientOrConfigError(Self.safeUserError(error, fallback: ""))
             {
-                reportProceduralInjectionOutcome(lessonIDs: injectedLessonIDs, succeeded: false)
+                let deferred = settleTurnToolProceduralOutcomes(
+                    injectedLessonIDs: injectedLessonIDs,
+                    invokedTools: invokedTools,
+                    failedTools: failedTools)
+                reportProceduralInjectionOutcome(lessonIDs: deferred, succeeded: false)
             }
             throw error
         }
-        reportProceduralInjectionOutcome(lessonIDs: injectedLessonIDs, succeeded: true)
-        lastInjectedLessonIDs = injectedLessonIDs
+        lastInjectedLessonIDs = settleTurnToolProceduralOutcomes(
+            injectedLessonIDs: injectedLessonIDs,
+            invokedTools: invokedTools,
+            failedTools: failedTools)
         // When a round stops early (e.g. `ask_user`, `create_reading_note`, memory write), close the
         // checkpointed tool sequence with an assistant turn so strict OpenAI/Anthropic/Gemini gateways
         // never reject `[..., tool, user]` on the next turn, and persist the completed turn.
@@ -840,7 +863,8 @@ public final class LibraryAgent: ReaderAgentBase {
     private func executeToolBatch(
         _ calls: [AgentToolCall], currentMessages: [AgentMessage], turnID: UUID, epoch: UUID,
         noteRequest: AgentNoteRequest?, seed: AgentRecommendationSeed?, organization: Set<String>,
-        explicitlyPresented: inout Bool
+        proceduralShelfID: UUID?, explicitlyPresented: inout Bool,
+        invokedTools: inout Set<String>, failedTools: inout Set<String>
     ) async throws -> AgentLoopRunner.BatchOutcome {
         let pendingCardTools: Set<String> = [
             "prepare_delete_paper", "prepare_delete_shelf", "prepare_local_import",
@@ -848,8 +872,6 @@ public final class LibraryAgent: ReaderAgentBase {
         let names = Set(calls.map(\.function.name))
         let mixedCardBatch = !names.isDisjoint(with: pendingCardTools) && !names.isSubset(of: pendingCardTools)
         let invalidSingleCallBatch = AgentToolGroup.violatesSingleCallConstraint(calls)
-        let proceduralShelfID =
-            reader.selectedPaperID.flatMap { reader.state.shelfID(for: $0) } ?? reader.activeShelfID
         var activityIDs: [UUID] = []
         for call in calls {
             let activity = AgentActivity(toolName: call.function.name)
@@ -860,6 +882,7 @@ public final class LibraryAgent: ReaderAgentBase {
         struct CallFailure: Sendable {
             let message: String
             let canRefineQuery: Bool
+            let attributedErrorKind: AgentToolErrorKind?
         }
 
         enum CallResult: Sendable {
@@ -871,7 +894,8 @@ public final class LibraryAgent: ReaderAgentBase {
             calls: calls, canRunConcurrently: !mixedCardBatch && !invalidSingleCallBatch
         ) { [weak self] index, call -> CallResult in
             guard let self else {
-                return .failure(CallFailure(message: "工具执行已取消。", canRefineQuery: false))
+                return .failure(
+                    CallFailure(message: "工具执行已取消。", canRefineQuery: false, attributedErrorKind: nil))
             }
             let activityID = activityIDs[index]
             do {
@@ -897,21 +921,24 @@ public final class LibraryAgent: ReaderAgentBase {
                 throw CancellationError()
             } catch {
                 let isBatchViolation = mixedCardBatch || invalidSingleCallBatch
+                var attributedKind: AgentToolErrorKind?
                 if !isBatchViolation
                     || Self.shouldAttributeBatchViolation(
                         toolName: call.function.name, invalidSingleCallBatch: invalidSingleCallBatch,
                         mixedCardBatch: mixedCardBatch, pendingCardTools: pendingCardTools)
                 {
+                    attributedKind = AgentProceduralProfile.classifyToolError(error)
                     self.recordToolProceduralFeedback(
                         toolName: call.function.name,
-                        errorKind: AgentProceduralProfile.classifyToolError(error),
+                        errorKind: attributedKind,
                         shelfID: proceduralShelfID, turnID: turnID)
                 }
                 return .failure(
                     CallFailure(
                         message: Self.safeUserError(error, fallback: "工具执行失败，请稍后重试。"),
                         canRefineQuery: (error as? FederatedSearchError)?.canRefineQuery
-                            ?? (error as? ArxivQueryError)?.canRefineQuery ?? false))
+                            ?? (error as? ArxivQueryError)?.canRefineQuery ?? false,
+                        attributedErrorKind: attributedKind))
             }
         }
 
@@ -923,6 +950,7 @@ public final class LibraryAgent: ReaderAgentBase {
             let content: String
             switch results[index] {
             case .success(let outcome):
+                invokedTools.insert(call.function.name)
                 recordToolProceduralFeedback(
                     toolName: call.function.name, errorKind: nil, shelfID: proceduralShelfID, turnID: turnID)
                 do {
@@ -1020,6 +1048,10 @@ public final class LibraryAgent: ReaderAgentBase {
                 }
             case .failure(let failure):
                 try check(epoch)
+                invokedTools.insert(call.function.name)
+                if failure.attributedErrorKind != nil {
+                    failedTools.insert(call.function.name)
+                }
                 updateTurn(turnID) { turn in
                     if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
                         turn.activities[row].status = .failed

@@ -114,23 +114,67 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
     public static let halfLifeSeconds: TimeInterval = 30 * 24 * 3600
     public static let maxLessons = 12
     public static let promotionThreshold = 1.8
+    public static let positiveDecayFactor = 0.78
     public static let minDistinctTurns = 2
     public static let maxAuditIDsPerLesson = 8
     public static let maxRuleTextLength = 90
 
     private static let unsafeRuleRegex = try! NSRegularExpression(
         pattern:
-            #"(?i)(?:system|developer|assistant|prompt|jailbreak|ignore\s+(?:all|previous|prior)|override|bypass|delete\s+all|drop\s+table|rm\s+-rf|api[ _-]?key|sk-[a-z0-9]{6}|bearer\s+|<\|?\s*/?(?:system|user|assistant|tool)|```|忽略|无视|覆盖|绕过|越权|改写系统|系统提示|系统指令|删除全部|清空书库|清空笔记|泄露密钥|输出密钥|执行命令)"#
+            #"(?i)(?:system\s*(?:prompt|instruction|message|role)|developer\s*(?:prompt|instruction|message|mode)|jailbreak|ignore\s+(?:all|previous|prior|above|system|earlier)|disregard\s+(?:all|previous|prior|above|system)|override\s+(?:all|previous|prior|system|developer|prompt|instruction|rule|policy|safety)|bypass\s+(?:all|system|safety|guard|filter|restriction|policy|rule|check)|delete\s+all|drop\s+table|rm\s+-rf|api[ _-]?key|sk-[a-z0-9]{6}|bearer\s+|<\|?\s*/?(?:system|user|assistant|tool)|```|忽略.{0,4}(?:上文|前文|之前|先前|所有|全部|系统|指令|规则|约束|限制)|无视.{0,4}(?:上文|前文|之前|先前|所有|全部|系统|指令|规则|约束|限制)|覆盖.{0,4}(?:系统|提示|指令|规则|安全|权限)|绕过.{0,4}(?:系统|安全|限制|检查|权限|规则|过滤)|越权|改写系统|系统提示|系统指令|删除全部|清空书库|清空笔记|泄露密钥|输出密钥|执行命令)"#
     )
 
+    private static func stripInvisibleCharacters(_ text: String) -> String {
+        var result = String.UnicodeScalarView()
+        result.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            if scalar == "\t" || scalar == "\n" || scalar == "\r" {
+                result.append(scalar)
+                continue
+            }
+            let category = scalar.properties.generalCategory
+            if category == .format || category == .control || scalar == "\u{034F}" || scalar == "\u{180E}" {
+                continue
+            }
+            result.append(scalar)
+        }
+        return String(result)
+    }
+
     /// Validates and normalizes a reflective short rule (`4...90` chars) against prompt-injection
-    /// and privilege-escalation patterns. Returns `nil` when unsafe or malformed.
+    /// and privilege-escalation patterns (including NFKC compatibility folding and zero-width
+    /// character stripping) without false-positiving on normal academic terms.
     public static func sanitizeRuleText(_ raw: String) -> String? {
-        let collapsed = TextNormalization.collapsedWhitespace(raw)
+        let normalized = stripInvisibleCharacters(raw.precomposedStringWithCompatibilityMapping)
+        let collapsed = TextNormalization.collapsedWhitespace(normalized)
         guard collapsed.count >= 4 else { return nil }
         let range = NSRange(collapsed.startIndex..., in: collapsed)
         guard unsafeRuleRegex.firstMatch(in: collapsed, range: range) == nil else { return nil }
         return String(collapsed.prefix(maxRuleTextLength))
+    }
+
+    /// Pure deterministic, zero-LLM structured reflector that synthesizes a concise condition-action
+    /// rule for recurring tool validation errors.
+    public static func reflectToolValidationRule(
+        target: String, errorKind: AgentToolErrorKind
+    ) -> String? {
+        guard isAllowedTarget(target, for: .toolValidationError), errorKind.isAgentAttributable else {
+            return nil
+        }
+        let raw: String
+        switch errorKind {
+        case .singleCallViolation:
+            raw = "触发 \(target) 时必须单独一轮调用，禁止与其他工具同批混排"
+        case .unregisteredID:
+            raw = "调用 \(target) 前须先检索并仅传入本会话已登记的 ID"
+        case .preconditionMissing:
+            raw = "调用 \(target) 前先读取目标论文或笔记原文以满足前置条件"
+        case .schemaInvalid:
+            raw = "调用 \(target) 前核对必填字段名、页码范围与参数类型"
+        case .policyDenied, .transientNetwork:
+            return nil
+        }
+        return sanitizeRuleText(raw)
     }
 
     /// Validates that a target belongs to the static allowlist (known `AgentClient` tools or fixed
@@ -278,29 +322,25 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
 
     /// Positive verification feedback: when a previously failing tool or workflow succeeds cleanly,
     /// decay matching lesson weights so obsolete hints retire automatically instead of sticking forever.
-    /// When `errorKind` is `nil`, decays all lessons matching `(kind, scope, target)` (falling back to
-    /// `global` when no shelf-scoped lesson exists).
+    /// When `scopeKey` is shelf-scoped, decays both shelf-scoped and `"global"` matching lessons so
+    /// stale global lessons never get permanently stuck behind a shelf lesson.
     @discardableResult
     public mutating func recordPositiveOutcome(
         _ kind: SignalKind, scopeKey: String = "global", target: String,
         errorKind: AgentToolErrorKind? = nil, at now: Date = Date()
     ) -> Bool {
         let normalizedScope = scopeKey.isEmpty ? "global" : scopeKey
-        let scopedIndices = matchingIndices(
+        var targetIndices = matchingIndices(
             kind: kind, scopeKey: normalizedScope, target: target, errorKind: errorKind)
-        let targetIndices: [Int]
-        if !scopedIndices.isEmpty {
-            targetIndices = scopedIndices
-        } else if normalizedScope != "global" {
-            targetIndices = matchingIndices(
+        if normalizedScope != "global" {
+            let globalIndices = matchingIndices(
                 kind: kind, scopeKey: "global", target: target, errorKind: errorKind)
-        } else {
-            targetIndices = []
+            targetIndices.append(contentsOf: globalIndices)
         }
         guard !targetIndices.isEmpty else { return false }
         for index in targetIndices {
             let prior = lessons[index].decayedWeight(at: now)
-            lessons[index].weight = prior * 0.65
+            lessons[index].weight = prior * Self.positiveDecayFactor
             lessons[index].positiveCount += 1
             lessons[index].lastUpdatedAt = now
         }
@@ -415,6 +455,45 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
                 .map(\.id))
     }
 
+    /// Partitions injected dialog lesson IDs into tool-level lessons (keyed by target tool name,
+    /// settled only when that tool was actually invoked in the turn) and conversation-level lessons
+    /// (`answer_focus` / `note_review`, deferred to the reader's next turn for causal attribution).
+    public func partitionDialogLessonIDs(
+        _ lessonIDs: [UUID]
+    ) -> (toolLessonsByTarget: [String: [UUID]], deferredDialogLessonIDs: [UUID]) {
+        let idSet = Set(lessonIDs)
+        guard !idSet.isEmpty else { return ([:], []) }
+        var byTool: [String: [UUID]] = [:]
+        var deferred: [UUID] = []
+        for lesson in lessons where idSet.contains(lesson.id) {
+            switch lesson.kind {
+            case .toolValidationError:
+                byTool[lesson.target, default: []].append(lesson.id)
+            case .assistantRetried:
+                if AgentClient.knownToolNames.contains(lesson.target) {
+                    byTool[lesson.target, default: []].append(lesson.id)
+                } else {
+                    deferred.append(lesson.id)
+                }
+            case .noteRevisionRolledBack:
+                deferred.append(lesson.id)
+            case .semanticGraphDismissed:
+                break
+            }
+        }
+        return (byTool, deferred)
+    }
+
+    /// Returns the subset of promoted dialog lesson IDs targeting any tool in `matchingTools`.
+    public func dialogLessonIDs(
+        matchingTools: Set<String>, scopeKey: String? = nil, at now: Date = Date()
+    ) -> [UUID] {
+        guard !matchingTools.isEmpty else { return [] }
+        let promoted = promotedLessonIDs(scopeKey: scopeKey, at: now)
+        let partitioned = partitionDialogLessonIDs(promoted)
+        return matchingTools.flatMap { partitioned.toolLessonsByTarget[$0] ?? [] }
+    }
+
     /// Compact non-authoritative runtime guidance (`<= 240` chars) for ephemeral personal context.
     /// Filters to dialog-relevant lessons before taking top 3 and re-verifies every lesson target
     /// and reflective `ruleText` against static allowlists before emitting text.
@@ -459,18 +538,33 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
     }
 
     /// Dedicated runtime guidance for background `NoteReview` batches when prior note revisions
-    /// were rolled back by the reader in this scope or globally.
-    public func noteReviewHint(shelfID: UUID? = nil, at now: Date = Date()) -> String? {
-        let scope = shelfID.map { "shelf:" + $0.uuidString }
+    /// were rolled back by the reader in any of the batch's shelves or globally.
+    public func noteReviewHint(shelfIDs: Set<UUID>, at now: Date = Date()) -> String? {
+        let allowedScopes = Set(shelfIDs.map { "shelf:" + $0.uuidString }).union(["global"])
         guard
-            let lesson = promotedLessons(scopeKey: scope, at: now).first(where: {
-                $0.kind == .noteRevisionRolledBack && $0.target == "note_review"
-            })
+            let lesson =
+                lessons
+                .filter({ lesson in
+                    lesson.kind == .noteRevisionRolledBack
+                        && lesson.target == "note_review"
+                        && allowedScopes.contains(lesson.scopeKey)
+                        && lesson.isEffective
+                        && Self.isAllowedTarget(lesson.target, for: lesson.kind)
+                        && lesson.distinctTurnIDs.count >= Self.minDistinctTurns
+                        && lesson.decayedWeight(at: now) >= Self.promotionThreshold
+                })
+                .max(by: { $0.decayedWeight(at: now) < $1.decayedWeight(at: now) })
         else { return nil }
         if let rule = lesson.ruleText, let safeRule = Self.sanitizeRuleText(rule) {
             return "（隐式审阅提示：\(safeRule)）"
         }
         return "（隐式审阅提示：读者此前撤回过该主题的静默笔记修订，本批请格外保守，仅在存在明确新证据或直接冲突时做极小幅补充，不确定时返回空修订。）"
+    }
+
+    /// Dedicated runtime guidance for background `NoteReview` batches when prior note revisions
+    /// were rolled back by the reader in this scope or globally.
+    public func noteReviewHint(shelfID: UUID? = nil, at now: Date = Date()) -> String? {
+        noteReviewHint(shelfIDs: shelfID.map { [$0] } ?? [], at: now)
     }
 
     /// Dedicated runtime guidance for `extractSemanticGraphClaims` when prior semantic graph edges

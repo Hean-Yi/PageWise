@@ -60,14 +60,15 @@ public enum AgentToolArguments: Sendable, Equatable {
             else { throw ReaderError.toolValidation(.schemaInvalid, "原文页码必须是一基正整数。") }
             return value.intValue
         }
-        func searchLimit() throws -> Int? {
+        func searchLimit(max cap: Int = 20) throws -> Int? {
             guard let raw = values["limit"] else { return nil }
+            let upperBound = min(limits.maxResults, cap)
             guard let count = raw as? NSNumber, CFGetTypeID(count) != CFBooleanGetTypeID(),
-                count.doubleValue >= 1, count.doubleValue <= Double(min(limits.maxResults, 20)),
+                count.doubleValue >= 1, count.doubleValue <= Double(upperBound),
                 count.doubleValue.rounded() == count.doubleValue
             else {
                 throw ReaderError.toolValidation(
-                    .schemaInvalid, "检索数量须为正整数，当前上限为 \(max(0, min(limits.maxResults, 20)))。")
+                    .schemaInvalid, "检索数量须为正整数，当前上限为 \(max(0, upperBound))。")
             }
             return count.intValue
         }
@@ -299,7 +300,7 @@ public enum AgentToolArguments: Sendable, Equatable {
             guard let scope = AcademicWebSearchScope(rawValue: raw) else {
                 throw ReaderError.toolValidation(.schemaInvalid, "外部学术来源仅支持 all、github 或 openreview。")
             }
-            return .searchWeb(try string("query", max: 512), scope: scope, limit: try searchLimit())
+            return .searchWeb(try string("query", max: 512), scope: scope, limit: try searchLimit(max: 10))
         case .recommendRelated:
             try keys(["limit"], required: [])
             return .recommendRelated(limit: try searchLimit())

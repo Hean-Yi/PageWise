@@ -164,3 +164,22 @@ private func searchTurn(_ payload: String) -> [AgentMessage] {
     #expect(assistant.reasoningContent?.contains("已压缩") == true)
     #expect((assistant.reasoningContent?.count ?? .max) < reasoning.count)
 }
+
+@Test func compactorPreservesSignedReasoningWithoutTruncating() throws {
+    let system = AgentMessage(role: "system", content: "rules")
+    let call = AgentToolCall(id: "call_sig", name: "search_library", arguments: "{}")
+    let reasoning = String(repeating: "签名推理链 ", count: 200)
+    let turn = [
+        AgentMessage(role: "user", content: "find"),
+        AgentMessage(
+            role: "assistant", toolCalls: [call], reasoningContent: reasoning, reasoningSignature: "sig_opaque_123"),
+        AgentMessage(role: "tool", content: compactableToolResult(), toolCallID: call.id),
+    ]
+    let followup = [AgentMessage(role: "user", content: "next")]
+    let full = try JSONEncoder().encode([system] + turn + followup).count
+    let fitted = try AgentContextCompactor.fit(
+        system: system, prior: [turn], current: followup, maxContextBytes: full - 500)
+    let assistant = try #require(fitted.prior.first?.dropFirst().first)
+    #expect(assistant.reasoningContent == reasoning)
+    #expect(assistant.reasoningSignature == "sig_opaque_123")
+}

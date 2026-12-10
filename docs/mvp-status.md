@@ -14,10 +14,13 @@
   - 验证：`KnowledgeGraphTests` 全部 11 项通过（含 200 篇/1,000 边大书库 PPR 基准 56 ms 与连续索引数组逐位确定性、跨书架隔离、语义层替换、FTS5 冷启动清理、SQLite 损坏自愈重建）。
 
 - **Agent Harness、自进化闭环与真实 API 端到端实测**
-  - 统一强类型工具校验错误 `ReaderError.toolValidation`（删除冗余 `AgentToolValidationError`），升级 `AgentProceduralMemory` 按 `AgentToolErrorKind` 生成精准提示，闭合 `NoteReview` 笔记回滚教训（`noteReviewHint`）与跨入口正向结果衰减；`AgentBatchDispatcher` 升级为写操作因果屏障并发调度；`ChatCompletionStream` 兼容单/多工具省略 `index`、重复 `tool_call.id`、帧内 429 重试与非流式 `<think>` 路由；书库助理支持 `DerivedIndexes/agent_sessions.json` 轻量派生持久化与重启后对话上下文续接。
+  - 统一强类型工具校验错误 `ReaderError.toolValidation`（删除冗余 `AgentToolValidationError`），`AgentClient.Tool.make` 强绑定 `AgentToolName` 枚举并统一 `search_web.limit`（`1...10`）；`AgentLoopRunner` 在 `answerOnly` 转换采用合法 `[assistant, user]` 双消息尾缀兼顾 100% KV Prefix Cache 与零 `[tool, user]` 协议违规，扩展 `extractResultIDs` 覆盖 `url`/`doi`/`arxiv_id` 消除 `search_web` 停滞误熔断，入口差量剥离已退役/变更的隐式经验防跨轮泄露；`AgentContextCompactor` 禁止截断带 `reasoningSignature` 的推理链，`ModelCapabilities` 对未知 `.other` 兼容网关保守关闭 `replaysReasoningInToolTurns`；`LibraryAgent` 将动态任务指令后置至用户消息保证跨轮 `system` 前缀 100% 静态稳定。
+  - 重构自进化闭环：通过因果分区（未调用工具零连坐）+ 延迟归因（对话级 Lesson 在下一轮用户重试/不满或正常推进时结算）根治有害规则无法退役的计数死锁；接入确定性工具反思器（`reflectToolValidationRule`）、NFKC+零宽剥离安全过滤（不误杀学术词）、`0.78` 平滑衰减与 `global`+书架双衰减；`NoteReviewCursor` 持久化 `confirmedAIRevisionIDs` 保证跨重启幂等并支持多书架联合 `noteReviewHint(shelfIDs:)`；`AssistantActions.startAsking` 消除双击竞态。
   - 修复论文助读 `search_library` 误删当前论文 FTS 索引及并发 `CancellationError` 静默吞答、`list_library` 未排除 `pendingImportIDs`、`shouldStopEarly` 早停轮次补齐 `assistant` 收尾并落盘、`prepare_import` 书架校验与 `search_web` 字节上限。
   - **相关检索、全文核对与多篇对比笔记链路升级**：`ArxivDOISearch`（DataCite）与 `ArxivClient`（arXiv Atom）均由纯标题严格与查询升级为「标题 + 摘要」相关性检索（`sortBy=relevance`）；`recommend_related` 补齐本地论文 `DOI / arXiv ID` 种子；`candidateCard` 向模型透传在线候选完整摘要（最多 1,200 字）；确立不设页数硬上限的「按目标章节路由」协议——找相关论文时参考本地种子论文摘要、Related Work 与文末 References 溯源前置经典并向外扩展近期成果（其余本地相关论文粗读第 1 页，在线候选读完摘要剔除噪声并提醒下载到本地后可全篇深读）；多篇对比/写笔记时跳过 Related Work，细读正文全篇主要章节（问题定义、核心方法、实验与结果、结论与局限，必要时再读附录）；`create_reading_note` 支持最多 12 处跨论文原文摘录、`AgentClient` 自动提升其 `maxOutputTokens` 至 8,192 防截断，并在保存后直接于对话区呈现完整对比笔记与回跳卡片。
-  - 验证：真实 DeepSeek API 隔离库实跑 `LiveHarnessMemorySleepTests` **全部 12 项通过**（覆盖 Harness 并发/权限/KV 前缀稳定、记忆生命周期与手改保护、MemorySleep 同义合并与 `superseded` 落库→二次 `reconcile` 稳定→`undo` 恢复、自进化闭环、免 Key GitHub 检索、多篇对比落笔记与跨论文深链、对话直驱批量导入、知识图谱语义抽取+探索、论文助读并发跨篇+重启追问、相关论文粗读脉络+多页深读对比落笔记、论文助读 `@` 对比+助读内记忆修订）；全链实测中累计捕获并根治了 `ReadingNoteIntent` 冒号截断、`prepare_import` 与 `lastResearchBrief` 竞态、`create_reading_note` 4,096 token 截断、自进化“AI 自我好评”衰减、`MemorySleep` `superseded` 签名/eligible 自毁、`AgentContextCompactor` 推理签名残留与双 `user` 序列等隐蔽缺陷。
+  - 验证：
+    - **真实 DeepSeek API（`deepseek-flash`）特化验收 3/3 全部通过（0 失误）**：`liveHarnessMultiRoundPermissionsAndConcurrentReadOnly`（15.7 s，6 轮并发只读与私密权限隔离 0 错）、`liveHarnessStaticSystemPrefixAndRecallZeroMistake`（29.5 s，8 轮请求 `systemIdentical=true`、`protocolViolation=false`、论文原页/笔记/书架隔离记忆 100% 精准召回且 0 幻觉引用）、`liveSelfImprovementDeferredRetirementAndZeroLeakage`（42.4 s，4 轮闭环验证延迟归因、2 轮重试自动退役、`leakedRetiredHint=false`、未调用对照工具 `uninvokedSuccess=0 / uninvokedFail=0`、`protocolViolation=false` 与零幻觉召回）。
+    - **定向自动化套件全绿**：`AgentHarnessTests`、`AgentContextCompactorTests`、`AgentTests`、`AgentTrajectoryEvalTests`、`SelfImprovementTests`、`LibraryAgentTests`、`NoteReview`、`MemorySleep` 全部通过（0 失败），`xcrun swift-format lint --strict` 零警告通过。
 
 - **阅读性能、交互流畅度与安全边界加固**
   - `PDFDisplayDocument.load` 全异步化（后台可取消构建 + `PDFCoordinator` 代次令牌与 80 ms 延迟加载态占位）；`ReaderModel.state` 阶段 1 热点解耦（纯翻页走 `@ObservationIgnored pendingWorkspaceUpdates` 缓冲、书架静置 60s 定时器短路、`PDFCoordinator` 按 `stateRevision` 做 $O(1)$ 批注短路）；`PDFCanvas` 增加 `Ink/` 键集缓存与 `dismantleNSView` 清理；修复书架封面→预览飞行坐标系偏移与 `PreviewFade` 主线程逐帧重绘卡顿；优化侧栏/双语分栏拖拽防重排。
@@ -28,7 +31,7 @@
 
 ### 回归验证与未覆盖边界
 - **自动化验证**：`xcrun swift-format lint --strict` 零警告通过；全量 `swift build --build-tests` 零警告通过；核心 Agent / 自进化 / Harness / MemorySleep / 知识图谱 / 存储备份 / 书目 / 双助理工作流套件 **217/217 项全部通过**（含新增的反思规则安全过滤与效用自淘汰、只读工具缓存与 `StreamUsage` 透传、`LibraryStore` 迁移前热备、`LibraryFTSIndex` 损坏自动重建、`KnowledgeGraphStore` 差量写与 TEXT 列校验、`BibTeX` `@string` 宏与变音符测试）；`ReaderSmoke` 离线端到端冒烟通过。
-- **未覆盖边界**：本次自进化与基建深化改造在无外部 API 凭证的沙箱环境完成，**尚未执行真实 API 端到端实测验收（`LiveHarnessMemorySleepTests`）**、沙箱外 WebKit/本地端口回环用例以及 Mac 实窗 Computer Use 视觉验收；0.7.0 DMG 打包待实窗验收后执行；iPadOS 与 iCloud 同步继续暂缓。
+- **未覆盖边界**：真实 DeepSeek API 特化自进化与 Harness 验收 3 项已全部通过（0 失误）；Mac 实窗 Computer Use 视觉验收与 0.7.0 DMG 打包待执行；iPadOS 与 iCloud 同步继续暂缓。
 
 ---
 

@@ -49,6 +49,7 @@ open class ReaderAgentBase {
         question: String,
         paperID: UUID?,
         shelfID: UUID?,
+        proceduralShelfID: UUID?,
         overrides: Set<ReaderPreference.Aspect>,
         scope: ResearchBrief.Scope?,
         includeMemory: Bool,
@@ -99,12 +100,13 @@ open class ReaderAgentBase {
         }
 
         let personalContext = reader.composePersonalContext(
-            style: preferences, effective: effectiveMemory, shelfID: shelfID,
+            style: preferences, effective: effectiveMemory, shelfID: proceduralShelfID,
             useMemory: useMemory && includeProceduralHints,
             memoryHeader: memoryHeader)
         let promotedLessonIDs: [UUID] =
             (useMemory && includeProceduralHints)
-            ? reader.proceduralProfile.promotedLessonIDs(scopeKey: shelfID.map { "shelf:" + $0.uuidString })
+            ? reader.proceduralProfile.promotedLessonIDs(
+                scopeKey: proceduralShelfID.map { "shelf:" + $0.uuidString })
             : []
         return PreparedPersonalContext(
             useMemory: useMemory, effective: effectiveMemory, preferences: preferences,
@@ -190,8 +192,20 @@ open class ReaderAgentBase {
         toolName: String, errorKind: AgentToolErrorKind?, shelfID: UUID?, turnID: UUID
     ) {
         if let errorKind, errorKind.isAgentAttributable {
-            reader.recordProceduralSignal(
-                .toolValidationError, shelfID: shelfID, target: toolName, errorKind: errorKind, turnID: turnID)
+            let scope = shelfID.map { "shelf:" + $0.uuidString } ?? "global"
+            if reader.proceduralProfile.hasActiveLesson(
+                .toolValidationError, scopeKey: scope, target: toolName, errorKind: errorKind,
+                includeGlobalFallback: false),
+                let reflectedRule = AgentProceduralProfile.reflectToolValidationRule(
+                    target: toolName, errorKind: errorKind)
+            {
+                reader.recordProceduralReflectedLesson(
+                    kind: .toolValidationError, shelfID: shelfID, target: toolName,
+                    errorKind: errorKind, ruleText: reflectedRule, turnID: turnID)
+            } else {
+                reader.recordProceduralSignal(
+                    .toolValidationError, shelfID: shelfID, target: toolName, errorKind: errorKind, turnID: turnID)
+            }
         } else if errorKind == nil {
             reader.recordProceduralPositiveOutcome(.toolValidationError, shelfID: shelfID, target: toolName)
         }
@@ -200,6 +214,35 @@ open class ReaderAgentBase {
     func reportProceduralInjectionOutcome(lessonIDs: [UUID], succeeded: Bool) {
         guard !lessonIDs.isEmpty else { return }
         reader.recordProceduralInjectionOutcome(lessonIDs: lessonIDs, succeeded: succeeded)
+    }
+
+    /// Settles tool-level injected lessons strictly for tools that were actually invoked in this
+    /// turn (preventing uninvoked tools from receiving unearned credit or collateral blame), and
+    /// returns conversation-level lesson IDs to defer until the reader's next turn.
+    func settleTurnToolProceduralOutcomes(
+        injectedLessonIDs: [UUID],
+        invokedTools: Set<String>,
+        failedTools: Set<String>
+    ) -> [UUID] {
+        guard !injectedLessonIDs.isEmpty else { return [] }
+        let partitioned = reader.proceduralProfile.partitionDialogLessonIDs(injectedLessonIDs)
+        var succeededIDs: [UUID] = []
+        var failedIDs: [UUID] = []
+        for (toolName, ids) in partitioned.toolLessonsByTarget {
+            guard invokedTools.contains(toolName) else { continue }
+            if failedTools.contains(toolName) {
+                failedIDs.append(contentsOf: ids)
+            } else {
+                succeededIDs.append(contentsOf: ids)
+            }
+        }
+        if !succeededIDs.isEmpty {
+            reportProceduralInjectionOutcome(lessonIDs: succeededIDs, succeeded: true)
+        }
+        if !failedIDs.isEmpty {
+            reportProceduralInjectionOutcome(lessonIDs: failedIDs, succeeded: false)
+        }
+        return partitioned.deferredDialogLessonIDs
     }
 
     static func shouldAttributeBatchViolation(
@@ -231,11 +274,12 @@ open class ReaderAgentBase {
     }
 
     /// Unified retry/satisfaction feedback shared by both `LibraryAgent` and `PaperAssistantAgent`:
-    /// - Explicit retry or repeating the exact same question (whether or not the previous turn errored,
-    ///   excluding transient/config errors) records a negative `.assistantRetried` signal and marks any
-    ///   injected procedural lessons from the previous turn as unhelpful.
-    /// - Moving to a distinct new question without correction/dissatisfaction cues (after a clean prior
-    ///   turn) decays `.assistantRetried` positively.
+    /// - Explicit retry, repeating the exact same question, or expressing dissatisfaction/correction
+    ///   (excluding transient/config errors) records a negative `.assistantRetried` signal and marks
+    ///   deferred conversation-level procedural lessons from the previous turn as unhelpful.
+    /// - Moving to a distinct new question without correction/dissatisfaction cues (after a clean
+    ///   prior turn) settles deferred conversation-level lessons as helpful and decays
+    ///   `.assistantRetried` positively.
     func evaluateTurnRetryFeedback(
         previousQuestion: String?,
         previousError: String?,
@@ -250,12 +294,14 @@ open class ReaderAgentBase {
         let normalizedCurr = currentQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedPrev.isEmpty, !normalizedCurr.isEmpty else { return }
         let isSameQuestion = normalizedPrev == normalizedCurr
-        if isExplicitRetry || isSameQuestion {
+        let isDissatisfied = Self.hasCorrectionOrDissatisfactionIntent(normalizedCurr)
+        if isExplicitRetry || isSameQuestion || isDissatisfied {
             if let previousError, Self.isTransientOrConfigError(previousError) { return }
             reader.recordProceduralSignal(
                 .assistantRetried, shelfID: shelfID, target: "answer_focus", turnID: turnID)
             reportProceduralInjectionOutcome(lessonIDs: previousInjectedLessonIDs, succeeded: false)
-        } else if previousError == nil, !Self.hasCorrectionOrDissatisfactionIntent(normalizedCurr) {
+        } else if previousError == nil {
+            reportProceduralInjectionOutcome(lessonIDs: previousInjectedLessonIDs, succeeded: true)
             reader.recordProceduralPositiveOutcome(
                 .assistantRetried, shelfID: shelfID, target: "answer_focus")
         }

@@ -57,17 +57,10 @@ public enum AgentLoopRunner {
         let baseInstructions =
             instructions
             + "\n工具预算为 \(max(0, limits.maxRounds)) 轮、\(max(0, limits.maxToolCalls)) 次调用。同轮多项分别计数。按本轮目标规划，只合并确有需要的独立调用。为结果卡或写笔记留出一轮。剩余两轮或两次时优先交付；预算用尽后另有一次只作答的机会，依据已有证据说明已知及待核实之处。"
-        var prior = Array(priorHistory.suffix(max(0, limits.maxHistoryTurns))).map { turn in
-            turn.map { message in
-                var clean = message
-                // Reasoning and local usage metadata belong only to the response that produced them.
-                // Keep prior message content byte-for-byte stable to preserve server KV Prompt Cache.
-                clean.reasoningContent = nil
-                clean.reasoningSignature = nil
-                clean.usage = nil
-                return clean
-            }
-        }
+        let activeProceduralHints = Self.extractProceduralHints(from: personalContext)
+        var prior = Self.preparePriorHistory(
+            Array(priorHistory.suffix(max(0, limits.maxHistoryTurns))),
+            activeProceduralHints: activeProceduralHints)
         var current = [AgentMessage(role: "user", content: userQuestion)]
         var roundBudgetNotes: [Int: String] = [:]
         var finalReason: String?
@@ -88,25 +81,35 @@ public enum AgentLoopRunner {
                 : "当前剩余 \(remainingRounds) 轮工具、\(remainingCalls) 次调用（含本轮）。"
             let system = AgentMessage(role: "system", content: baseInstructions)
             let toolNames = await availableTools()
-            var trailingBudget: AgentMessage?
+            var trailingMessages: [AgentMessage] = []
             if let lastTool = current.lastIndex(where: { $0.role == "tool" }) {
                 // Stamp each completed tool round once on its trailing `tool` payload so earlier
-                // prefixes stay immutable for KV Prompt Cache. If an answer-only transition occurs
-                // after the trailing `tool` was already stamped (e.g. overdraw or compaction),
-                // append a trailing status message instead of mutating the stamped prefix.
+                // prefixes stay immutable for KV Prompt Cache. When an answer-only transition occurs
+                // after the trailing `tool` was already stamped (e.g. overdraw or Phase 5 compaction),
+                // append a protocol-legal `[assistant, user]` tail instead of mutating the stamped
+                // prefix or emitting an illegal `[tool, user]` sequence.
                 if roundBudgetNotes[lastTool] == nil {
                     roundBudgetNotes[lastTool] = budget
                 } else if answerOnly {
-                    trailingBudget = AgentMessage(role: "user", content: "（系统状态）" + budget)
+                    trailingMessages = [
+                        AgentMessage(
+                            role: "assistant",
+                            content: "（系统记录：上批工具未执行，转为依据已有证据直接作答。）"),
+                        AgentMessage(role: "user", content: "（系统状态）" + budget),
+                    ]
                 }
             } else if answerOnly, finalReason != nil {
                 if let lastUser = current.lastIndex(where: { $0.role == "user" }), lastUser == current.count - 1 {
                     roundBudgetNotes[lastUser] = budget
                 } else {
-                    trailingBudget = AgentMessage(role: "user", content: "（系统状态）" + budget)
+                    trailingMessages = [AgentMessage(role: "user", content: "（系统状态）" + budget)]
                 }
             }
-            let budgetNoteBytes = roundBudgetNotes.values.reduce(0) { $0 + $1.utf8.count + 32 }
+            let trailingReserveBytes =
+                trailingMessages.count > 1
+                ? ((try? JSONEncoder().encode(Array(trailingMessages.dropLast())).count) ?? 0) + 16
+                : 0
+            let budgetNoteBytes = roundBudgetNotes.values.reduce(0) { $0 + $1.utf8.count + 96 }
             let capabilities = ModelCapabilities.resolve(settings)
             let toolReserve =
                 (answerOnly && !capabilities.keepsToolsWhenDisabled)
@@ -114,8 +117,8 @@ public enum AgentLoopRunner {
             // Only the tool definitions actually advertised are sent, so reserve their real size.
             let fitted = try AgentContextCompactor.fit(
                 system: system, prior: prior, current: current, maxContextBytes: limits.maxContextBytes,
-                reservedBytes: toolReserve + budgetNoteBytes,
-                personalContext: personalContext, trailing: trailingBudget)
+                reservedBytes: toolReserve + budgetNoteBytes + trailingReserveBytes,
+                personalContext: personalContext, trailing: trailingMessages.last)
             prior = fitted.prior
             current = fitted.current
             roundBudgetNotes = roundBudgetNotes.filter { $0.key < current.count }
@@ -123,14 +126,24 @@ public enum AgentLoopRunner {
                 finalReason = reason
                 continue toolLoop
             }
-            var currentWithNotes =
+            let baseCurrent =
                 fitted.includedPersonalContext
                 ? AgentContextCompactor.applyingPersonalContext(personalContext, to: current) : current
+            var currentWithNotes = baseCurrent
             for (index, note) in roundBudgetNotes where currentWithNotes.indices.contains(index) {
                 currentWithNotes[index].content = Self.attachingBudgetNote(note, to: currentWithNotes[index].content)
             }
-            var messages = [system] + prior.flatMap { $0 } + currentWithNotes
-            if let trailingBudget { messages.append(trailingBudget) }
+            var messages = [system] + prior.flatMap { $0 } + currentWithNotes + trailingMessages
+            if !roundBudgetNotes.isEmpty,
+                let encodedSize = try? JSONEncoder().encode(messages).count,
+                encodedSize + toolReserve > limits.maxContextBytes
+            {
+                // Re-encoding a tool JSON payload with `_system_budget` can expand escaped characters
+                // slightly beyond the reserved headroom. Drop the ephemeral stamps rather than failing
+                // `AgentClient`'s hard `maxContextBytes` check.
+                currentWithNotes = baseCurrent
+                messages = [system] + prior.flatMap { $0 } + currentWithNotes + trailingMessages
+            }
             if fitted.includedPersonalContext, !personalContext.isEmpty {
                 try await onPersonalContextIncluded()
             }
@@ -347,14 +360,45 @@ public enum AgentLoopRunner {
         }
     }
 
+    /// Prepares persisted prior turns for the next request while preserving cross-turn KV Prompt
+    /// Cache stability: always strips reasoning and local usage metadata, removes transient warning
+    /// stamps (`loop_warning`/`stall_warning`), and strips stale procedural hints only when they no
+    /// longer match the currently active hints in `personalContext`, leaving `_system_budget` intact.
+    private static func preparePriorHistory(
+        _ turns: [[AgentMessage]], activeProceduralHints: Set<String>
+    ) -> [[AgentMessage]] {
+        turns.map { turn in
+            turn.map { message in
+                var clean = message
+                clean.reasoningContent = nil
+                clean.reasoningSignature = nil
+                clean.usage = nil
+                if clean.role == "tool", let raw = clean.content {
+                    clean.content = strippingJSONKeys(transientWarningToolKeys, from: raw)
+                } else if clean.role == "user", let raw = clean.content, raw.contains("（隐式执行经验：") {
+                    let hints = extractProceduralHints(from: raw)
+                    if !hints.isEmpty, !hints.isSubset(of: activeProceduralHints) {
+                        clean.content = strippingProceduralHints(from: raw)
+                    }
+                }
+                return clean
+            }
+        }
+    }
+
     private static let transientToolKeys: [String] = ["_system_budget", "loop_warning", "stall_warning"]
+    private static let transientWarningToolKeys: [String] = ["loop_warning", "stall_warning"]
 
     private static func strippingTransientToolFields(from raw: String) -> String {
-        guard transientToolKeys.contains(where: { raw.contains($0) }),
+        strippingJSONKeys(transientToolKeys, from: raw)
+    }
+
+    private static func strippingJSONKeys(_ keys: [String], from raw: String) -> String {
+        guard keys.contains(where: { raw.contains($0) }),
             var object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
         else { return raw }
         var changed = false
-        for key in transientToolKeys where object.removeValue(forKey: key) != nil {
+        for key in keys where object.removeValue(forKey: key) != nil {
             changed = true
         }
         guard changed,
@@ -363,10 +407,23 @@ public enum AgentLoopRunner {
         return String(decoding: data, as: UTF8.self)
     }
 
+    private static let proceduralHintMatchRegex = try! NSRegularExpression(pattern: #"（隐式执行经验：[^）\n]*）"#)
     private static let transientProceduralHintRegex = try! NSRegularExpression(
         pattern: #"(?:\n|^)（隐式执行经验：[^）\n]*）(?=\n|$)"#)
     private static let transientSystemStatusRegex = try! NSRegularExpression(
         pattern: #"(?:\n|^)（系统状态）[^\n]*(?=\n|$)"#)
+
+    private static func extractProceduralHints(from text: String) -> Set<String> {
+        guard text.contains("（隐式执行经验：") else { return [] }
+        let matches = proceduralHintMatchRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        return Set(matches.compactMap { Range($0.range, in: text).map { String(text[$0]) } })
+    }
+
+    private static func strippingProceduralHints(from raw: String) -> String {
+        transientProceduralHintRegex.stringByReplacingMatches(
+            in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private static func strippingTransientUserHints(from raw: String) -> String {
         guard raw.contains("（隐式执行经验：") || raw.contains("（系统状态）") else { return raw }
@@ -434,7 +491,7 @@ public enum AgentLoopRunner {
         var ids = Set<String>()
         let rowKeys = [
             "paper_id", "candidate_id", "reading_note_id", "memory_id", "block_id", "result_id", "citation_id",
-            "node_id", "id",
+            "node_id", "id", "url", "doi", "arxiv_id",
         ]
         for message in toolMessages {
             guard let raw = message.content,

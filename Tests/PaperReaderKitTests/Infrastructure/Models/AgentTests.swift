@@ -26,7 +26,8 @@ private actor AgentWireTransport: HTTPTransport {
         #"{"choices":[{"message":{"role":"assistant","content":"已检索正文"},"finish_reason":"stop"}]}"#,
     ])
     let client = AgentClient(transport: transport)
-    let settings = agentSettings()
+    var settings = agentSettings()
+    settings.model = "deepseek-reasoner"
     var messages = [AgentMessage(role: "system", content: "rules"), AgentMessage(role: "user", content: "attention")]
     let first = try await client.respond(settings: settings, key: "test-only", messages: messages, limits: .init())
     let call = try #require(first.toolCalls?.first)
@@ -60,6 +61,17 @@ private actor AgentWireTransport: HTTPTransport {
     #expect((wireMessages[2]["tool_calls"] as? [[String: Any]])?.first?["id"] as? String == "call_1")
     #expect(wireMessages[3]["tool_call_id"] as? String == "call_1")
     #expect(requests[1].value(forHTTPHeaderField: "Authorization") == "Bearer test-only")
+
+    // Unknown OpenAI-compatible gateways (`.other`) conservatively strip `reasoning_content`.
+    let unknownTransport = AgentWireTransport([
+        #"{"choices":[{"message":{"role":"assistant","content":"已检索正文"},"finish_reason":"stop"}]}"#
+    ])
+    _ = try await AgentClient(transport: unknownTransport).respond(
+        settings: agentSettings(), key: "test-only", messages: messages, limits: .init())
+    let unknownBody = try #require(await unknownTransport.requests.first?.httpBody)
+    let unknownJSON = try #require(JSONSerialization.jsonObject(with: unknownBody) as? [String: Any])
+    let unknownWire = try #require(unknownJSON["messages"] as? [[String: Any]])
+    #expect(unknownWire[2]["reasoning_content"] == nil)
 }
 
 @Test func agentSendsOnlyTheToolSchemasAvailableDuringThisRound() async throws {

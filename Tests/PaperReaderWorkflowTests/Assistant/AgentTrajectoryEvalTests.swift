@@ -925,3 +925,221 @@ private func sseAnswer(_ text: String) throws -> String {
     #expect(sentBody.contains(paper2.id.uuidString))
     #expect(sentBody.contains("Refined Paper Title"))
 }
+
+@Test @MainActor func deferredProceduralAttributionRetiresHarmfulLessonAfterTwoRetriesAndIsolatesUninvokedTools()
+    async throws
+{
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    var settings = reader.modelSettings
+    settings.baseURL = ModelServicePreset.openAI.baseURL
+    settings.model = "gpt-5-mini"
+    try reader.saveSettings(settings, key: "test-only")
+
+    let paper = Paper(
+        title: "Self Improvement Study", digest: "self-imp", originalPath: "si.pdf", pageCount: 2,
+        blocks: [TextBlock(sourcePage: 0, text: "Causal attribution in procedural memory.")],
+        warnings: [], canReflow: true)
+    reader.state.papers = [paper]
+    #expect(await reader.save())
+
+    // Promote both a tool-level lesson (read_paper) and a conversation-level lesson (answer_focus).
+    reader.recordProceduralSignal(
+        .toolValidationError, target: "read_paper", errorKind: .unregisteredID, turnID: UUID())
+    reader.recordProceduralSignal(
+        .toolValidationError, target: "read_paper", errorKind: .unregisteredID, turnID: UUID())
+    reader.recordProceduralSignal(.assistantRetried, target: "answer_focus", turnID: UUID())
+    reader.recordProceduralSignal(.assistantRetried, target: "answer_focus", turnID: UUID())
+
+    let readLessonID = try #require(
+        reader.proceduralProfile.lessons.first { $0.kind == .toolValidationError && $0.target == "read_paper" }?.id)
+    let focusLessonID = try #require(
+        reader.proceduralProfile.lessons.first { $0.kind == .assistantRetried && $0.target == "answer_focus" }?.id)
+    #expect(reader.proceduralProfile.runtimeHint()?.contains("优先聚焦直接原文证据") == true)
+
+    let cassette = HTTPCassette(entries: [
+        .sse([try sseToolCall(id: "s1", name: "search_library", arguments: #"{"query":"Causal"}"#)]),
+        .sse([try sseAnswer("第一轮仅检索了书库，未调用 read_paper。")]),
+        .sse([try sseAnswer("第二轮重新回答。")]),
+        .sse([try sseAnswer("第三轮再次回答。")]),
+    ])
+    let agent = LibraryAgent(reader: reader, client: AgentClient(transport: CassetteTransport(cassette: cassette)))
+
+    // Turn 1: calls search_library only (never invokes read_paper).
+    agent.send("介绍一下 Self Improvement Study 的核心观点。")
+    for _ in 0..<200 where agent.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+
+    // Causal isolation: uninvoked read_paper gets 0 successes & 0 failures; dialog-level answer_focus is deferred.
+    let readAfterT1 = try #require(reader.proceduralProfile.lessons.first { $0.id == readLessonID })
+    #expect(readAfterT1.postInjectionSuccesses == 0)
+    #expect(readAfterT1.postInjectionFailures == 0)
+    let focusAfterT1 = try #require(reader.proceduralProfile.lessons.first { $0.id == focusLessonID })
+    #expect(focusAfterT1.postInjectionSuccesses == 0)
+    #expect(focusAfterT1.postInjectionFailures == 0)
+
+    // Turn 2: reader expresses dissatisfaction -> deferred answer_focus gets failure #1 (0 successes).
+    agent.send("回答不对，请重新回答。")
+    for _ in 0..<200 where agent.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+    let focusAfterT2 = try #require(reader.proceduralProfile.lessons.first { $0.id == focusLessonID })
+    #expect(focusAfterT2.postInjectionFailures == 1)
+    #expect(focusAfterT2.postInjectionSuccesses == 0)
+    #expect(focusAfterT2.isEffective)
+
+    // Turn 3: reader is still dissatisfied -> failure #2 -> isEffective == false -> immediately retired.
+    agent.send("还是不对，漏了重点。")
+    for _ in 0..<200 where agent.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(!reader.proceduralProfile.lessons.contains { $0.id == focusLessonID })
+    #expect(reader.proceduralProfile.runtimeHint()?.contains("优先聚焦直接原文证据") != true)
+    // Uninvoked read_paper lesson remains untouched.
+    let readAfterT3 = try #require(reader.proceduralProfile.lessons.first { $0.id == readLessonID })
+    #expect(readAfterT3.postInjectionSuccesses == 0)
+    #expect(readAfterT3.postInjectionFailures == 0)
+}
+
+@Test @MainActor func noteReviewCursorPersistsConfirmedAIRevisionsAcrossRestartAndMultiShelfBatchHitsHint()
+    async throws
+{
+    // 1) Legacy JSON without confirmedAIRevisionIDs decodes cleanly, and cap bounds at 256.
+    let legacyJSON = #"{"date":0,"processedIDs":[]}"#
+    let decodedLegacy = try JSONDecoder().decode(NoteReviewCursor.self, from: Data(legacyJSON.utf8))
+    #expect(decodedLegacy.confirmedAIRevisionIDs.isEmpty)
+    var boundedCursor = decodedLegacy
+    for _ in 0..<300 {
+        boundedCursor.markConfirmedAIRevision(UUID())
+    }
+    #expect(boundedCursor.confirmedAIRevisionIDs.count == NoteReviewCursor.maxConfirmedAIRevisionIDs)
+
+    // 2) Full NoteReviewSession restart idempotency + multi-shelf rollback hint delivery.
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let shelfA = try Shelf(name: "ShelfA")
+    let shelfB = try Shelf(name: "ShelfB")
+    let paperA = Paper(
+        title: "Paper A", digest: "nra", originalPath: "a.pdf", pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: "Alpha")], warnings: [], canReflow: true)
+    let paperB = Paper(
+        title: "Paper B", digest: "nrb", originalPath: "b.pdf", pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: "Beta")], warnings: [], canReflow: true)
+    let past = Date().addingTimeInterval(-3600)
+    var noteA = ReadingNote(paperID: paperA.id, contentVersion: "v1", anchors: [], markdown: "原始笔记 A")
+    noteA.createdAt = past
+    noteA.modifiedAt = past
+    _ = noteA.applyAIRevision("原始笔记 A（AI 补充 1）", at: past, sources: ChatSourceVersions())
+    _ = noteA.applyAIRevision("原始笔记 A（AI 补充 2）", at: past, sources: ChatSourceVersions())
+    var noteB = ReadingNote(paperID: paperB.id, contentVersion: "v1", anchors: [], markdown: "原始笔记 B")
+    noteB.createdAt = past
+    noteB.modifiedAt = past
+
+    let captureTransport = CassetteTransport(
+        cassette: HTTPCassette(entries: [
+            .json(
+                #"{"choices":[{"message":{"role":"assistant","content":"{\"revisions\":[]}"},"finish_reason":"stop"}]}"#
+            )
+        ]))
+    let reader1 = try ReaderModel(
+        root: root, client: ModelClient(transport: captureTransport), credentials: WorkflowCredentials())
+    await reader1.load()
+    var settings = reader1.modelSettings
+    settings.baseURL = ModelServicePreset.openAI.baseURL
+    settings.model = "gpt-5-mini"
+    try reader1.saveSettings(settings, key: "test-only")
+    reader1.state.shelves = [shelfA, shelfB]
+    reader1.state.papers = [paperA, paperB]
+    reader1.state.paperShelfIDs[paperA.id.uuidString] = shelfA.id
+    reader1.state.paperShelfIDs[paperB.id.uuidString] = shelfB.id
+    reader1.state.readingNotes = [noteA, noteB]
+    #expect(await reader1.save())
+
+    // Promote a rollback lesson on shelfA only (weight = 3.0 so 1 decay leaves 2.34 >= 1.8).
+    for _ in 0..<3 {
+        reader1.recordProceduralSignal(
+            .noteRevisionRolledBack, shelfID: shelfA.id, target: "note_review", turnID: UUID())
+    }
+    // Multi-shelf batch containing noteA (shelfA) and noteB (shelfB) MUST receive shelfA's rollback hint.
+    let multiInput = NoteReviewInput(targets: [
+        .init(
+            noteID: noteA.id, title: paperA.title, modifiedAt: noteA.modifiedAt,
+            markdown: noteA.markdown, relations: []),
+        .init(
+            noteID: noteB.id, title: paperB.title, modifiedAt: noteB.modifiedAt,
+            markdown: noteB.markdown, relations: []),
+    ])
+    _ = try await reader1.reviewNoteBatch(multiInput)
+    let reviewBody = try #require(await captureTransport.recordedBodies.first)
+    #expect(reviewBody.contains("隐式审阅提示"))
+
+    // Run 1 advances cursor past `past`; Run 2 confirms noteA's AI revision once and persists it to SQLite.
+    reader1.noteReview.reviewOverride = { _, _ in #"{"revisions":[]}"# }
+    reader1.noteReview.run(reader: reader1, automatic: false, withModel: true)
+    for _ in 0..<200 where reader1.noteReview.running { try await Task.sleep(for: .milliseconds(10)) }
+    reader1.noteReview.run(reader: reader1, automatic: false, withModel: true)
+    for _ in 0..<200 where reader1.noteReview.running { try await Task.sleep(for: .milliseconds(10)) }
+    // Wait briefly for queued derived profile writes to flush before simulating app restart.
+    try await Task.sleep(for: .milliseconds(80))
+    let weightAfterFirstConfirm = try #require(
+        reader1.proceduralProfile.lessons.first { $0.kind == .noteRevisionRolledBack }?.weight)
+    #expect(weightAfterFirstConfirm < 3.0)
+
+    // Simulate app restart with a fresh ReaderModel on the same root.
+    let reader2 = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader2.load()
+    reader2.noteReview.reviewOverride = { _, _ in #"{"revisions":[]}"# }
+    reader2.noteReview.run(reader: reader2, automatic: false, withModel: true)
+    for _ in 0..<200 where reader2.noteReview.running { try await Task.sleep(for: .milliseconds(10)) }
+    let weightAfterRestart = try #require(
+        reader2.proceduralProfile.lessons.first { $0.kind == .noteRevisionRolledBack }?.weight)
+    #expect(abs(weightAfterRestart - weightAfterFirstConfirm) < 0.01)
+}
+
+@Test @MainActor func libraryAgentKeepsSystemInstructionsStaticAcrossTaskTransitionsAndIsolatesProceduralShelf()
+    async throws
+{
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    var settings = reader.modelSettings
+    settings.baseURL = ModelServicePreset.openAI.baseURL
+    settings.model = "gpt-5-mini"
+    try reader.saveSettings(settings, key: "test-only")
+
+    let shelfA = try Shelf(name: "BackgroundShelf")
+    let paper = Paper(
+        title: "KV Cache Prefix Paper", digest: "kv-static", originalPath: "kv.pdf", pageCount: 4,
+        blocks: [TextBlock(sourcePage: 0, text: "Static system prompt preserves KV cache.")],
+        warnings: [], canReflow: true)
+    reader.state.shelves = [shelfA]
+    reader.state.papers = [paper]
+    reader.state.paperShelfIDs[paper.id.uuidString] = shelfA.id
+    #expect(await reader.save())
+
+    // Background selectedPaperID is on shelfA, while activeShelfID is nil (whole-library view).
+    reader.select(paper.id)
+    reader.activeShelfID = nil
+
+    let cassette = HTTPCassette(entries: [
+        .sse([try sseAnswer("第一轮回答完成。")]),
+        .sse([try sseAnswer("第二轮整理回答完成。")]),
+    ])
+    let transport = CassetteTransport(cassette: cassette)
+    let agent = LibraryAgent(reader: reader, client: AgentClient(transport: transport))
+
+    // Turn 1: normal library question.
+    agent.send("介绍一下书库里关于 KV cache 的论文。")
+    for _ in 0..<200 where agent.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+    // Turn 2: organization turn referencing selected paper (previously mutated `instructions` with paper_id).
+    agent.send("帮我整理一下书架并把这篇论文归类。")
+    for _ in 0..<200 where agent.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+
+    let requests = await transport.recordedMessages
+    #expect(requests.count == 2)
+    let system1 = requests[0].first { $0.role == "system" }?.content
+    let system2 = requests[1].first { $0.role == "system" }?.content
+    #expect(system1 != nil && system1 == system2)
+    #expect(system2?.contains(paper.id.uuidString) != true)
+    // Dynamic selected paper ID travels in the user message instead of mutating the system prompt.
+    let user2 = requests[1].last { $0.role == "user" }?.content ?? ""
+    #expect(user2.contains(paper.id.uuidString))
+}

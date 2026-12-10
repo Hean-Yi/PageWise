@@ -6,8 +6,44 @@ import PaperReaderKit
 /// plus the IDs sharing that timestamp, so the unprocessed tail is never skipped when more than
 /// one page of notes changed.
 struct NoteReviewCursor: Codable, Equatable, Sendable {
+    static let maxConfirmedAIRevisionIDs = 256
+
     var date: Date
     var processedIDs: Set<UUID> = []
+    var confirmedAIRevisionIDs: [UUID] = []
+
+    init(date: Date, processedIDs: Set<UUID> = [], confirmedAIRevisionIDs: [UUID] = []) {
+        self.date = date
+        self.processedIDs = processedIDs
+        self.confirmedAIRevisionIDs = Self.bounded(confirmedAIRevisionIDs)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case date, processedIDs, confirmedAIRevisionIDs
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        date = try container.decode(Date.self, forKey: .date)
+        processedIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .processedIDs) ?? []
+        let rawConfirmed = try container.decodeIfPresent([UUID].self, forKey: .confirmedAIRevisionIDs) ?? []
+        confirmedAIRevisionIDs = Self.bounded(rawConfirmed)
+    }
+
+    static func bounded(_ ids: [UUID]) -> [UUID] {
+        guard ids.count > maxConfirmedAIRevisionIDs else { return ids }
+        return Array(ids.suffix(maxConfirmedAIRevisionIDs))
+    }
+
+    @discardableResult
+    mutating func markConfirmedAIRevision(_ id: UUID) -> Bool {
+        guard !confirmedAIRevisionIDs.contains(id) else { return false }
+        confirmedAIRevisionIDs.append(id)
+        if confirmedAIRevisionIDs.count > Self.maxConfirmedAIRevisionIDs {
+            confirmedAIRevisionIDs.removeFirst(confirmedAIRevisionIDs.count - Self.maxConfirmedAIRevisionIDs)
+        }
+        return true
+    }
 
     static func stamp(_ note: ReadingNote) -> Date { max(note.modifiedAt, note.createdAt) }
 
@@ -22,7 +58,9 @@ struct NoteReviewCursor: Codable, Equatable, Sendable {
         if hasMore, let boundary = processed.map(\.modifiedAt).max() {
             let ids = Set(
                 processed.filter { abs($0.modifiedAt.timeIntervalSince(boundary)) <= 0.001 }.map(\.noteID))
-            return NoteReviewCursor(date: max(cursor.date, boundary), processedIDs: ids)
+            return NoteReviewCursor(
+                date: max(cursor.date, boundary), processedIDs: ids,
+                confirmedAIRevisionIDs: cursor.confirmedAIRevisionIDs)
         }
         // A complete pass advances to the run start. Notes stamped at that exact instant were
         // already included, so record their IDs too; otherwise the 1 ms equality window would
@@ -30,7 +68,9 @@ struct NoteReviewCursor: Codable, Equatable, Sendable {
         let completedAt = startedAt
         let sameInstant = Set(
             processed.filter { abs($0.modifiedAt.timeIntervalSince(completedAt)) <= 0.001 }.map(\.noteID))
-        return NoteReviewCursor(date: completedAt, processedIDs: sameInstant)
+        return NoteReviewCursor(
+            date: completedAt, processedIDs: sameInstant,
+            confirmedAIRevisionIDs: cursor.confirmedAIRevisionIDs)
     }
 }
 
@@ -70,7 +110,6 @@ final class NoteReviewSession {
     private var cursor: NoteReviewCursor
     private var gate = BackgroundMaintenanceGate()
     @ObservationIgnored private var evaluatedRelationWatermarks: [UUID: Date] = [:]
-    @ObservationIgnored private var confirmedAIRevisionIDs: Set<UUID> = []
     private static let pageSize = 8
     /// Test seam: production uses the configured model service.
     @ObservationIgnored var reviewOverride: (@MainActor (ReaderModel, NoteReviewInput) async throws -> String)?
@@ -159,7 +198,7 @@ final class NoteReviewSession {
             }
             do {
                 await self.restoreCursor()
-                self.recordSurvivedAIRevisions(reader: reader)
+                await self.recordSurvivedAIRevisions(reader: reader)
                 let page = try await self.reviewTargets(reader: reader, cursor: self.cursor)
                 guard !page.targets.isEmpty else {
                     self.nextCheck = Date().addingTimeInterval(self.interval)
@@ -189,27 +228,37 @@ final class NoteReviewSession {
         }
     }
 
-    private func advanceCursor(page: NoteReviewPage, startedAt: Date) async {
-        cursor = NoteReviewCursor.advanced(
-            cursor, processed: page.targets, startedAt: startedAt, hasMore: page.hasMore)
+    private func persistCursor() async {
         if let data = try? JSONEncoder().encode(cursor) {
             try? await store.saveNoteReviewCursor(data)
             UserDefaults.standard.set(data, forKey: defaultsKey + ".cursor")
         }
     }
 
+    private func advanceCursor(page: NoteReviewPage, startedAt: Date) async {
+        cursor = NoteReviewCursor.advanced(
+            cursor, processed: page.targets, startedAt: startedAt, hasMore: page.hasMore)
+        await persistCursor()
+    }
+
     /// Positive-decay feedback: when a previous silent AI note revision has survived intact (neither
     /// deleted nor rolled back) by the next review scan, decay any active `.noteRevisionRolledBack`
-    /// procedural penalty for that shelf.
-    private func recordSurvivedAIRevisions(reader: ReaderModel) {
+    /// procedural penalty for that shelf and persist the confirmed revision ID inside the cursor so
+    /// app restarts never replay historical positive decay.
+    private func recordSurvivedAIRevisions(reader: ReaderModel) async {
         let cutoff = cursor.date
+        var updated = false
         for note in reader.state.readingNotes where note.deletedAt == nil {
             guard let latest = note.revisions?.last, latest.author == .ai,
                 latest.modifiedAt <= cutoff,
-                confirmedAIRevisionIDs.insert(latest.id).inserted
+                cursor.markConfirmedAIRevision(latest.id)
             else { continue }
+            updated = true
             let shelfID = reader.state.paperShelfIDs[note.paperID.uuidString]
             reader.recordProceduralPositiveOutcome(.noteRevisionRolledBack, shelfID: shelfID, target: "note_review")
+        }
+        if updated {
+            await persistCursor()
         }
     }
 
@@ -440,15 +489,12 @@ extension ReaderModel {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let rawPayload = String(decoding: try encoder.encode(input), as: UTF8.self)
-        let batchShelfID: UUID? = {
-            let shelfIDs = Set(
-                input.targets.compactMap { target in
-                    state.readingNotes.first(where: { $0.id == target.noteID })
-                        .flatMap { state.paperShelfIDs[$0.paperID.uuidString] }
-                })
-            return shelfIDs.count == 1 ? shelfIDs.first : nil
-        }()
-        let reviewHint = proceduralProfile.noteReviewHint(shelfID: batchShelfID)
+        let batchShelfIDs = Set(
+            input.targets.compactMap { target in
+                state.readingNotes.first(where: { $0.id == target.noteID })
+                    .flatMap { state.paperShelfIDs[$0.paperID.uuidString] }
+            })
+        let reviewHint = proceduralProfile.noteReviewHint(shelfIDs: batchShelfIDs)
         let payload = reviewHint.map { rawPayload + "\n\n" + $0 } ?? rawPayload
         let requestedTokens = min(3_200, max(1_200, input.targets.count * 400))
         let maxTokens = ModelCapabilities.resolve(config).structuredOutputTokenLimit(requested: requestedTokens)

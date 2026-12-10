@@ -969,3 +969,235 @@ private func writeMultiPageLivePDF(pages: [String], to url: URL) throws {
     #expect(turn.answer.contains("4%") || turn.answer.contains("PagedAttention"))
     #expect(revised != nil)
 }
+
+private func hasIllegalToolToUserTransition(in messages: [AgentMessage]) -> Bool {
+    guard messages.count >= 2 else { return false }
+    for idx in 1..<messages.count {
+        if messages[idx - 1].role == "tool" && messages[idx].role == "user" {
+            return true
+        }
+    }
+    return false
+}
+
+/// Live Test 13: End-to-end deferred procedural attribution & utility self-retirement via real API.
+/// Verifies that a harmful `answer_focus` lesson is deferred (not immediately credited), auto-retires
+/// after 2 retries/dissatisfaction turns with zero leakage in subsequent requests (`priorHistory` +
+/// `current`), while an uninvoked tool lesson (`rename_shelf`) suffers zero collateral blame or credit.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func liveSelfImprovementDeferredRetirementAndZeroLeakage() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+    let paperText =
+        "FlashDecoding++ achieves 4.86x speedup over HuggingFace on Llama2-7B using Unified Max and Flat GEMM optimization."
+    let pdfURL = root.appendingPathComponent("flashdecoding_pp.pdf")
+    try writeLivePDF(text: paperText, to: pdfURL)
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+
+    let paper = Paper(
+        title: "FlashDecoding++: Faster Large Language Model Inference on GPUs",
+        digest: "live-fdpp-retire", originalPath: "flashdecoding_pp.pdf", pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: paperText)],
+        warnings: [], canReflow: true)
+    let memory = MemoryItem(
+        agentStatement: "评估推理加速方案时优先核对 Llama2-7B 实测倍速与算子优化细节",
+        sourceID: UUID(),
+        source: .reader(quote: "评估推理加速方案时优先核对 Llama2-7B 实测倍速与算子优化细节"))
+    reader.state.papers = [paper]
+    reader.state.memories = [memory]
+    _ = await reader.save()
+
+    // Pre-seed a promoted `answer_focus` lesson (weight = 2.25 across 2 distinct turns) and a
+    // promoted tool lesson (`rename_shelf`, not advertised on Q&A turns so guaranteed uninvoked).
+    let uninvokedTool = AgentToolName.renameShelf.rawValue
+    let focusTurn1 = UUID()
+    let focusTurn2 = UUID()
+    reader.recordProceduralSignal(.assistantRetried, target: "answer_focus", turnID: focusTurn1)
+    reader.recordProceduralSignal(.assistantRetried, target: "answer_focus", turnID: focusTurn1)
+    reader.recordProceduralSignal(.assistantRetried, target: "answer_focus", turnID: focusTurn2)
+    reader.recordProceduralSignal(
+        .toolValidationError, target: uninvokedTool, errorKind: .unregisteredID, turnID: UUID())
+    reader.recordProceduralSignal(
+        .toolValidationError, target: uninvokedTool, errorKind: .unregisteredID, turnID: UUID())
+
+    let focusLessonID = try #require(
+        reader.proceduralProfile.lessons.first { $0.kind == .assistantRetried && $0.target == "answer_focus" }?.id)
+    let uninvokedLessonID = try #require(
+        reader.proceduralProfile.lessons.first {
+            $0.kind == .toolValidationError && $0.target == uninvokedTool
+        }?.id)
+    #expect(reader.proceduralProfile.promotedLessons().contains { $0.id == focusLessonID })
+
+    let observer = LiveObservingAgentClient()
+    let agent = LibraryAgent(reader: reader, client: observer)
+    var allObservedRequests: [[AgentMessage]] = []
+
+    // Turn 1: initial question about the paper's core experimental findings.
+    let q1 = "请查找书库中 FlashDecoding++ 论文的核心实验结论和加速比，并用中文简明回答。"
+    agent.send(q1)
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let t1Requests = observer.recordedRequests.map(\.messages)
+    allObservedRequests.append(contentsOf: t1Requests)
+    let t1UserMessages = t1Requests.flatMap { $0 }.filter { $0.role == "user" }.compactMap(\.content)
+    #expect(t1UserMessages.contains { $0.contains("优先聚焦直接原文证据") })
+    #expect(agent.turns.last?.error == nil)
+
+    // Deferred attribution: after Turn 1 finishes, answer_focus has 0 successes and 0 failures.
+    let focusAfterT1 = try #require(reader.proceduralProfile.lessons.first { $0.id == focusLessonID })
+    #expect(focusAfterT1.postInjectionSuccesses == 0)
+    #expect(focusAfterT1.postInjectionFailures == 0)
+
+    // Turn 2: repeat exact same question -> triggers deferred failure #1.
+    observer.resetObservations()
+    agent.send(q1)
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    allObservedRequests.append(contentsOf: observer.recordedRequests.map(\.messages))
+    #expect(agent.turns.last?.error == nil)
+    let focusAfterT2 = try #require(reader.proceduralProfile.lessons.first { $0.id == focusLessonID })
+    #expect(focusAfterT2.postInjectionFailures == 1)
+    #expect(focusAfterT2.postInjectionSuccesses == 0)
+
+    // Turn 3: dissatisfaction/retry phrasing -> triggers deferred failure #2 -> auto-retires lesson.
+    observer.resetObservations()
+    agent.send("回答不对，漏了关键算子细节，请重新回答 FlashDecoding++ 在 Llama2-7B 上的加速方案。")
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    allObservedRequests.append(contentsOf: observer.recordedRequests.map(\.messages))
+    #expect(agent.turns.last?.error == nil)
+    #expect(!reader.proceduralProfile.promotedLessons().contains { $0.id == focusLessonID })
+    #expect(!reader.proceduralProfile.lessons.contains { $0.id == focusLessonID })
+
+    // Turn 4: fresh normal follow-up -> retired lesson must NOT appear anywhere in priorHistory + current.
+    observer.resetObservations()
+    agent.send("总结一下 FlashDecoding++ 用到的两个核心优化技术以及在 Llama2-7B 上的加速倍数。")
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let t4Requests = observer.recordedRequests.map(\.messages)
+    allObservedRequests.append(contentsOf: t4Requests)
+    let turn4 = try #require(agent.turns.last)
+
+    let t4AllContents = t4Requests.flatMap { $0 }.compactMap(\.content)
+    let leakedRetiredHint = t4AllContents.contains { $0.contains("优先聚焦直接原文证据") }
+    let uninvokedLesson = try #require(reader.proceduralProfile.lessons.first { $0.id == uninvokedLessonID })
+    let protocolViolation = allObservedRequests.contains { hasIllegalToolToUserTransition(in: $0) }
+
+    print(
+        "LIVE_SELF_IMPROVE_RETIRE",
+        "leakedRetiredHint=\(leakedRetiredHint)",
+        "uninvokedSuccess=\(uninvokedLesson.postInjectionSuccesses)",
+        "uninvokedFail=\(uninvokedLesson.postInjectionFailures)",
+        "protocolViolation=\(protocolViolation)",
+        "t4AnswerLen=\(turn4.answer.count)")
+
+    #expect(!leakedRetiredHint)
+    #expect(uninvokedLesson.postInjectionFailures == 0)
+    #expect(uninvokedLesson.postInjectionSuccesses == 0)
+    #expect(!protocolViolation)
+    #expect(turn4.error == nil)
+    #expect(!turn4.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    #expect(
+        turn4.answer.contains("4.86") || turn4.answer.contains("Unified Max") || turn4.answer.contains("Flat GEMM"))
+    #expect(!turn4.answer.contains("[未验证引用]"))
+}
+
+/// Live Test 14: End-to-end static system prompt KV prefix stability, protocol-legal message
+/// sequencing, and zero-mistake recall across paper text, personal notes, and shelf-isolated memory.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func liveHarnessStaticSystemPrefixAndRecallZeroMistake() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+    let textA =
+        "Speculative SpecInfer verifies 5 draft tokens in parallel via a token tree and cuts OPT-30B latency by 2.4x without changing output distribution."
+    let textB =
+        "ViT-PatchMerge compresses image patches by 35% for high-resolution segmentation on ADE20K."
+    try writeLivePDF(text: textA, to: root.appendingPathComponent("specinfer.pdf"))
+    try writeLivePDF(text: textB, to: root.appendingPathComponent("vit_patch.pdf"))
+
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    _ = try reader.saveSettings(config.modelSettings(), key: config.key)
+
+    let shelfInference = try Shelf(name: "推理加速")
+    let shelfVision = try Shelf(name: "多模态视觉")
+    let paperA = Paper(
+        title: "SpecInfer: Accelerating Generative LLM Serving with Speculative Inference",
+        digest: "live-specinfer", originalPath: "specinfer.pdf", pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: textA)], warnings: [], canReflow: true)
+    let paperB = Paper(
+        title: "ViT-PatchMerge for Dense Vision",
+        digest: "live-vit-pm", originalPath: "vit_patch.pdf", pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: textB)], warnings: [], canReflow: true)
+    let turnA = ChatTurn(paperID: paperA.id, question: "SpecInfer 无损约束", selection: "", answer: "ok", evidence: [])
+    let turnB = ChatTurn(paperID: paperB.id, question: "视觉分割压缩", selection: "", answer: "ok", evidence: [])
+    let noteA = ReadingNote(
+        paperID: paperA.id, contentVersion: "v1", anchors: [],
+        markdown: "个人笔记：SpecInfer 的关键价值在于 token tree 并行验证保持严格无损分布，适合高延迟敏感场景。")
+    let noteB = ReadingNote(
+        paperID: paperB.id, contentVersion: "v1", anchors: [],
+        markdown: "个人笔记：VISION_ONLY_NOTE_MARKER 仅关注 ADE20K 像素分割压缩率。")
+    let memoryA = MemoryItem(
+        text: "AI 整理（待核实）：评估投机解码加速方案时，必须核查是否保持严格无损输出分布约束。",
+        sourceID: turnA.id)
+    let memoryB = MemoryItem(
+        text: "AI 整理（待核实）：视觉书架专属约束——只评测 ADE20K 分割 mIoU。",
+        sourceID: turnB.id)
+
+    reader.state.shelves = [shelfInference, shelfVision]
+    reader.state.papers = [paperA, paperB]
+    reader.state.paperShelfIDs[paperA.id.uuidString] = shelfInference.id
+    reader.state.paperShelfIDs[paperB.id.uuidString] = shelfVision.id
+    reader.state.chats = [turnA, turnB]
+    reader.state.readingNotes = [noteA, noteB]
+    reader.state.memories = [memoryA, memoryB]
+    reader.activeShelfID = shelfInference.id
+    _ = await reader.save()
+
+    let observer = LiveObservingAgentClient()
+    let agent = LibraryAgent(reader: reader, client: observer)
+
+    // Turn 1: search paperA, read its page, and look up personal notes.
+    agent.send(
+        "请用 search_library 查找 SpecInfer 论文并调用 read_paper 读取第 1 页原文，同时用 search_reading_notes 检索我关于 SpecInfer 的个人笔记，总结关键数据与笔记观点。"
+    )
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let turn1 = try #require(agent.turns.last)
+    let turn1Requests = observer.recordedRequests
+    try observer.verifyPrefixStability()
+    let system1 = try #require(turn1Requests.first?.messages.first(where: { $0.role == "system" })?.content)
+
+    // Turn 2: follow up connecting the paper's conclusion with the shelf's research memory constraint.
+    agent.send("结合我之前关于投机解码评测约束的研究记忆，说明 SpecInfer 的实验结论是否满足该约束，并简明给出依据。")
+    for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+    let turn2 = try #require(agent.turns.last)
+    let allRequests = observer.recordedRequests
+    let turn2FirstRequest = try #require(allRequests.dropFirst(turn1Requests.count).first)
+    let system2 = try #require(turn2FirstRequest.messages.first(where: { $0.role == "system" })?.content)
+    let protocolViolation = allRequests.contains { hasIllegalToolToUserTransition(in: $0.messages) }
+
+    print(
+        "LIVE_HARNESS_STATIC_RECALL",
+        "totalRequests=\(allRequests.count)",
+        "systemIdentical=\(system1 == system2)",
+        "protocolViolation=\(protocolViolation)",
+        "t1Tools=\(turn1.activities.map(\.toolName))",
+        "t2AnswerLen=\(turn2.answer.count)")
+
+    #expect(system1 == system2)
+    #expect(!protocolViolation)
+    #expect(turn1.error == nil)
+    #expect(turn2.error == nil)
+    #expect(turn1.activities.contains { $0.toolName == "read_paper" && $0.status == .succeeded })
+    #expect(turn1.activities.contains { $0.toolName == "search_reading_notes" && $0.status == .succeeded })
+    #expect(turn1.answer.contains("2.4") || turn1.answer.contains("OPT-30B") || turn1.answer.contains("token tree"))
+    #expect(turn2.answer.contains("无损") || turn2.answer.contains("分布"))
+    #expect(!turn1.answer.contains("[未验证引用]"))
+    #expect(!turn2.answer.contains("[未验证引用]"))
+    #expect(!turn2.answer.contains("VISION_ONLY_NOTE_MARKER"))
+}
