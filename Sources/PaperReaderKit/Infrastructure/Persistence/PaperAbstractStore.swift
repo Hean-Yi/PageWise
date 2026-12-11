@@ -41,9 +41,7 @@ actor PaperAbstractStore {
 
     func record(
         for source: Source, paperID: UUID? = nil, extract: @escaping @Sendable () async throws -> PDFAbstractRecord
-    ) async throws
-        -> PDFAbstractRecord
-    {
+    ) async throws -> PDFAbstractRecord {
         try Task.checkCancellation()
         if let paperID, deletedPaperIDs.contains(paperID) { throw CancellationError() }
         let work: Task<PDFAbstractRecord, any Error>
@@ -75,9 +73,7 @@ actor PaperAbstractStore {
     private func persist(_ record: PDFAbstractRecord, for source: Source, at url: URL) {
         unsaved.removeAll { $0.source == source }
         do {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONCoding.encode(record).write(to: url, options: .atomic)
+            try JSONCoding.writeAtomic(record, to: url)
         } catch {
             // Keep a small working set when disk space or file protection temporarily prevents caching.
             unsaved.append((source, record))
@@ -87,9 +83,7 @@ actor PaperAbstractStore {
 
     private func read(at url: URL) throws -> PDFAbstractRecord? {
         do {
-            return try JSONCoding.decode(PDFAbstractRecord.self, from: Data(contentsOf: url))
-        } catch CocoaError.fileReadNoSuchFile {
-            return nil
+            return try JSONCoding.readIfPresent(PDFAbstractRecord.self, from: url)
         } catch is DecodingError {
             // This index is derived from the immutable source. A successful recognition safely replaces a damaged entry.
             return nil
@@ -97,21 +91,12 @@ actor PaperAbstractStore {
     }
 
     private func fileURL(for source: Source) -> URL {
-        let digest: String
-        let filename: String
-        switch source {
-        case .pdf(let hash):
-            digest = hash
-            filename = "pdf.json"
-        case .publication(let hash, let revision):
-            digest = hash
-            filename = "publication-" + hashComponent(revision) + ".json"
-        }
-        return directory.appendingPathComponent(hashComponent(digest), isDirectory: true).appendingPathComponent(
-            filename)
-    }
-
-    private func hashComponent(_ value: String) -> String {
-        SHA256.hex(value)
+        let filename =
+            switch source {
+            case .pdf: "pdf.json"
+            case .publication(_, let revision): "publication-" + SHA256.hex(revision) + ".json"
+            }
+        return directory.appendingPathComponent(SHA256.hex(source.digest), isDirectory: true)
+            .appendingPathComponent(filename)
     }
 }

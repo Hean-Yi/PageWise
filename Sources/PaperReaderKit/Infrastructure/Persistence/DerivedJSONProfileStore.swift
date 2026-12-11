@@ -9,24 +9,17 @@ struct DerivedJSONProfileStorage<Profile: Codable & Sendable> {
     private var cached: Profile?
 
     init(
-        root: URL,
-        fileName: String,
-        makeEmpty: @escaping () -> Profile,
-        onLoad: ((inout Profile) -> Void)? = nil
+        root: URL, fileName: String, makeEmpty: @escaping () -> Profile, onLoad: ((inout Profile) -> Void)? = nil
     ) {
         self.fileURL =
-            root
-            .appendingPathComponent("DerivedIndexes", isDirectory: true)
-            .appendingPathComponent(fileName)
+            root.appendingPathComponent("DerivedIndexes", isDirectory: true).appendingPathComponent(fileName)
         self.makeEmpty = makeEmpty
         self.onLoad = onLoad
     }
 
     mutating func load() -> Profile {
         if let cached { return cached }
-        guard let data = try? Data(contentsOf: fileURL),
-            var profile = try? JSONCoding.decode(Profile.self, from: data)
-        else {
+        guard var profile = try? JSONCoding.readIfPresent(Profile.self, from: fileURL) else {
             let empty = makeEmpty()
             cached = empty
             return empty
@@ -38,16 +31,13 @@ struct DerivedJSONProfileStorage<Profile: Codable & Sendable> {
 
     mutating func save(_ profile: Profile) {
         cached = profile
-        persist(profile)
+        try? JSONCoding.writeAtomic(profile, to: fileURL)
     }
 
     @discardableResult
     mutating func mutate(_ body: (inout Profile) -> Bool) -> Profile {
         var current = load()
-        if body(&current) {
-            cached = current
-            persist(current)
-        }
+        if body(&current) { save(current) }
         return current
     }
 
@@ -55,12 +45,19 @@ struct DerivedJSONProfileStorage<Profile: Codable & Sendable> {
         cached = makeEmpty()
         try? FileManager.default.removeItem(at: fileURL)
     }
+}
 
-    private func persist(_ profile: Profile) {
-        let dir = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let data = try? JSONCoding.encode(profile) {
-            try? data.write(to: fileURL, options: .atomic)
+extension JSONCoding {
+    static func writeAtomic<T: Encodable>(_ value: T, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try encode(value).write(to: url, options: .atomic)
+    }
+
+    static func readIfPresent<T: Decodable>(_ type: T.Type, from url: URL) throws -> T? {
+        do {
+            return try decode(type, from: Data(contentsOf: url))
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
         }
     }
 }

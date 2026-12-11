@@ -38,8 +38,7 @@ enum PaperDiscoveryRanking {
         }
         let result: [PaperCandidate] = order.compactMap { key in
             guard var versions = groups[key] else { return nil }
-            let preprints = versions.compactMap(\.linkedPreprint)
-            for preprint in preprints {
+            for preprint in versions.compactMap(\.linkedPreprint) {
                 let existing = versions.filter { $0.source == .arxiv }.compactMap(\.preprintID)
                 guard let id = preprint.preprintID, !existing.contains(id),
                     existing.isEmpty || ArxivClient.versionedIdentifier(preprint.id) != nil
@@ -50,8 +49,7 @@ enum PaperDiscoveryRanking {
                 versions.removeAll { $0.source == .arxiv && ArxivClient.versionedIdentifier($0.id) == nil }
             }
             // Prefer a usable full text, retaining the published and preprint choices on one card.
-            let primary = versions.firstIndex { $0.pdfURL != nil } ?? 0
-            var card = versions.remove(at: primary)
+            var card = versions.remove(at: versions.firstIndex { $0.pdfURL != nil } ?? 0)
             card.alternateVersions = versions
             return card
         }
@@ -62,19 +60,16 @@ enum PaperDiscoveryRanking {
         var exact: [PaperCandidate] = []
         var partial: [PaperCandidate] = []
         for card in result {
-            if ([card] + card.alternateVersions).contains(where: {
+            let matches = ([card] + card.alternateVersions).contains {
                 ArxivClient.normalized($0.title) == title || (doi != nil && $0.doi == doi)
-            }) {
-                exact.append(card)
-            } else {
-                partial.append(card)
             }
+            if matches { exact.append(card) } else { partial.append(card) }
         }
         return Array((exact + partial).prefix(limit))
     }
 
     private static func preprintKey(_ id: String) -> String {
-        "arxiv:" + id.replacingOccurrences(of: #"v[1-9][0-9]*$"#, with: "", options: .regularExpression).lowercased()
+        "arxiv:" + DiscoveryHTTP.stripArxivVersion(id).lowercased()
     }
 
     private static func versionKey(_ record: PaperCandidate) -> String {

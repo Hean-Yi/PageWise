@@ -27,30 +27,28 @@ actor ScholarlyIndexes {
     private let transport: any HTTPTransport
     private var retryAfter: [PaperSearchSource: Date] = [:]
     private var dblpVerificationUntil: Date?
-    private var cache: [URL: (expires: Date, records: [PaperCandidate])] = [:]
+    private var cache = BoundedTTLCache<URL, [PaperCandidate]>(limit: 64)
     private let sourceLock = KeyedAsyncLock<PaperSearchSource>()
 
     init(transport: any HTTPTransport = NetworkTransport()) { self.transport = transport }
 
     func crossref(_ query: String, limit: Int) async throws -> [PaperCandidate] {
         guard let (query, count) = try Self.parameters(query, limit: limit) else { return [] }
-        var components = URLComponents(string: "https://api.crossref.org/works")!
-        var items: [URLQueryItem] = [
-            .init(name: "rows", value: String(count)),
-            .init(name: "select", value: "DOI,title,author,issued,relation,license,link,abstract"),
+        var items = [
+            ("rows", String(count)), ("select", "DOI,title,author,issued,relation,license,link,abstract"),
         ]
         let exactDOI = PaperCandidate.queryDOI(query)
         if let doi = exactDOI {
-            items.append(.init(name: "filter", value: "doi:" + doi))
+            items.append(("filter", "doi:" + doi))
         } else {
-            items.append(.init(name: "query.bibliographic", value: query))
-            items.append(
-                .init(name: "filter", value: "type:journal-article,type:proceedings-article,type:posted-content"))
+            items.append(("query.bibliographic", query))
+            items.append(("filter", "type:journal-article,type:proceedings-article,type:posted-content"))
         }
-        components.queryItems = items
-        return try await records(components, source: .crossref, limit: count) { data in
-            let page = try JSONDecoder().decode(CrossrefPage.self, from: data)
-            return page.message.items.map { row in
+        return try await records(
+            DiscoveryHTTP.url("https://api.crossref.org/works", query: items, encodePlus: true),
+            source: .crossref, limit: count
+        ) { data in
+            try JSONCoding.decode(CrossrefPage.self, from: data).message.items.map { row in
                 guard let candidate = row.candidate, exactDOI == nil || candidate.doi == exactDOI else { return nil }
                 return candidate
             }
@@ -59,13 +57,13 @@ actor ScholarlyIndexes {
 
     func dblp(_ query: String, limit: Int) async throws -> [PaperCandidate] {
         guard let (query, count) = try Self.parameters(query, limit: limit) else { return [] }
-        var components = URLComponents(string: "https://dblp.org/search/publ/api")!
-        components.queryItems = [
-            .init(name: "q", value: query), .init(name: "format", value: "json"),
-            .init(name: "h", value: String(count)),
-        ]
-        return try await records(components, source: .dblp, limit: count) { data in
-            let hits = try JSONDecoder().decode(DBLPPage.self, from: data).result.hits
+        return try await records(
+            DiscoveryHTTP.url(
+                "https://dblp.org/search/publ/api",
+                query: [("q", query), ("format", "json"), ("h", String(count))], encodePlus: true),
+            source: .dblp, limit: count
+        ) { data in
+            let hits = try JSONCoding.decode(DBLPPage.self, from: data).result.hits
             guard let rows = hits.hit else {
                 guard hits.total == "0" else { throw Failure.unavailable(.dblp) }
                 return []
@@ -77,30 +75,28 @@ actor ScholarlyIndexes {
     func related(to seed: String, limit: Int) async throws -> [PaperCandidate] {
         guard limit > 0 else { return [] }
         guard let identifier = Self.recommendationID(seed) else { throw Failure.unknownSeed }
-        let pathCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~:"))
-        guard let encoded = identifier.addingPercentEncoding(withAllowedCharacters: pathCharacters) else {
-            throw Failure.invalidQuery
-        }
+        guard let encoded = DiscoveryHTTP.encodePathSegment(identifier) else { throw Failure.invalidQuery }
         var components = URLComponents(string: "https://api.semanticscholar.org")!
         components.percentEncodedPath = "/recommendations/v1/papers/forpaper/" + encoded
         components.queryItems = [
             .init(name: "limit", value: String(min(limit, 40))),
             .init(name: "fields", value: "title,authors,year,externalIds,openAccessPdf,abstract"),
         ]
-        return try await records(components, source: .semanticScholar, limit: limit) { data in
-            try JSONDecoder().decode(ScholarRecommendations.self, from: data).recommendedPapers.map(\.candidate)
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return try await records(components.url, source: .semanticScholar, limit: limit) { data in
+            try JSONCoding.decode(ScholarRecommendations.self, from: data).recommendedPapers.map(\.candidate)
         }
     }
 
     func relatedByTitle(_ title: String, limit: Int) async throws -> [PaperCandidate] {
         guard let (title, count) = try Self.parameters(title, limit: limit) else { return [] }
-        var components = URLComponents(string: "https://api.semanticscholar.org/graph/v1/paper/search")!
-        components.queryItems = [
-            .init(name: "query", value: title), .init(name: "limit", value: "10"),
-            .init(name: "fields", value: "title"),
-        ]
-        let results = try await records(components, source: .semanticScholar, limit: 10) { data in
-            try JSONDecoder().decode(ScholarSearchPage.self, from: data).data.map(\.candidate)
+        let results = try await records(
+            DiscoveryHTTP.url(
+                "https://api.semanticscholar.org/graph/v1/paper/search",
+                query: [("query", title), ("limit", "10"), ("fields", "title")], encodePlus: true),
+            source: .semanticScholar, limit: 10
+        ) { data in
+            try JSONCoding.decode(ScholarSearchPage.self, from: data).data.map(\.candidate)
         }
         let normalizedTitle = ArxivClient.normalized(title)
         let matches = results.filter { ArxivClient.normalized($0.title) == normalizedTitle }
@@ -110,7 +106,7 @@ actor ScholarlyIndexes {
     }
 
     private static func parameters(_ input: String, limit: Int) throws -> (String, Int)? {
-        let query = input.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let query = DiscoveryHTTP.collapseWhitespace(input)
         guard !query.isEmpty, limit > 0 else { return nil }
         guard query.utf8.count <= 4_096 else { throw Failure.invalidQuery }
         return (query, min(limit, 40))
@@ -125,54 +121,40 @@ actor ScholarlyIndexes {
             arxiv = String(landing.path.dropFirst(5))
         }
         if let id = PaperCandidate.arxivIdentifier(arxiv) {
-            return "ARXIV:" + id.replacingOccurrences(of: #"v[1-9][0-9]*$"#, with: "", options: .regularExpression)
+            return "ARXIV:" + DiscoveryHTTP.stripArxivVersion(id)
         }
-        let scholarID: String
-        if let landing, landing.host == "www.semanticscholar.org", landing.path.hasPrefix("/paper/") {
-            scholarID = String(landing.path.dropFirst(7))
-        } else {
-            scholarID = value
-        }
+        let scholarID =
+            if let landing, landing.host == "www.semanticscholar.org", landing.path.hasPrefix("/paper/") {
+                String(landing.path.dropFirst(7))
+            } else { value }
         guard scholarID.range(of: #"^[a-fA-F0-9]{40}$"#, options: .regularExpression) != nil else { return nil }
         return scholarID.lowercased()
     }
 
-    static func metadataRequest(_ url: URL, timeout: TimeInterval) -> URLRequest {
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("PageWise (+https://github.com/Hean-Yi/PageWise)", forHTTPHeaderField: "User-Agent")
-        return request
-    }
-
     private func records(
-        _ components: URLComponents, source: PaperSearchSource, limit: Int,
-        decode: (Data) throws -> [PaperCandidate?]
+        _ url: URL?, source: PaperSearchSource, limit: Int, decode: (Data) throws -> [PaperCandidate?]
     ) async throws -> [PaperCandidate] {
         try Task.checkCancellation()
-        var components = components
-        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-        guard let url = components.url else { throw Failure.invalidQuery }
-        if let entry = cache[url], entry.expires > Date() { return entry.records }
-        try await acquire(source)
-        defer { release(source) }
+        guard let url else { throw Failure.invalidQuery }
+        if let cached = cache.value(for: url) { return cached }
+        try await sourceLock.acquire(source)
+        defer { sourceLock.release(source) }
         try Task.checkCancellation()
-        if let entry = cache[url], entry.expires > Date() { return entry.records }
+        if let cached = cache.value(for: url) { return cached }
         if let until = retryAfter[source], until > Date() { throw Failure.rateLimited(source, until) }
         if source == .dblp, let until = dblpVerificationUntil, until > Date() { throw Failure.browserVerification }
 
-        let request = Self.metadataRequest(url, timeout: 12)
         let data: Data
         let response: HTTPURLResponse
         do {
-            (data, response) = try await transport.data(for: request)
+            (data, response) = try await transport.data(for: DiscoveryHTTP.request(url, timeout: 12))
         } catch {
-            try Task.checkCancellation()
-            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            try DiscoveryHTTP.rethrowIfCancelled(error)
             throw Failure.unavailable(source)
         }
         try Task.checkCancellation()
         guard response.url == url else { throw Failure.unavailable(source) }
-        let retry = ArxivMetadataRequests.retryDate(response.value(forHTTPHeaderField: "Retry-After"))
+        let retry = DiscoveryHTTP.retryDate(response.value(forHTTPHeaderField: "Retry-After"))
         if response.statusCode == 429 || (response.statusCode == 503 && retry != nil) {
             let until = max(retryAfter[source] ?? .distantPast, retry ?? Date().addingTimeInterval(60))
             retryAfter[source] = until
@@ -187,17 +169,206 @@ actor ScholarlyIndexes {
         }
         guard response.statusCode == 200 else { throw Failure.http(source, response.statusCode) }
         guard data.count <= 3_000_000, let rows = try? decode(data) else { throw Failure.unavailable(source) }
-        var seen = Set<String>()
-        let records = Array(rows.compactMap { $0?.verified }.filter { seen.insert($0.id).inserted }.prefix(limit))
+        let records = DiscoveryHTTP.deduplicate(rows.compactMap { $0?.verified }, limit: limit)
         guard rows.isEmpty || !records.isEmpty else { throw Failure.unavailable(source) }
-        if cache.count >= 64, let oldest = cache.min(by: { $0.value.expires < $1.value.expires }) {
-            cache.removeValue(forKey: oldest.key)
-        }
-        cache[url] = (Date().addingTimeInterval(600), records)
+        cache.insert(records, for: url)
         return records
     }
+}
 
-    // One active metadata request per service, with independently cancellable waiters.
-    private func acquire(_ source: PaperSearchSource) async throws { try await sourceLock.acquire(source) }
-    private func release(_ source: PaperSearchSource) { sourceLock.release(source) }
+/// Read only explicit preprint identifiers and official landing pages from an index's relationship metadata.
+private func indexedArxivID(_ raw: String) -> String? {
+    let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = value.lowercased()
+    let prefix = "10.48550/arxiv."
+    if lower.hasPrefix(prefix) { return PaperCandidate.arxivIdentifier(String(value.dropFirst(prefix.count))) }
+    if lower.hasPrefix("arxiv:") { return PaperCandidate.arxivIdentifier(String(value.dropFirst(6))) }
+    if let url = DiscoveryHTTP.cleanURL(value, schemes: ["http", "https"]) {
+        if url.host == "arxiv.org", url.path.hasPrefix("/abs/") {
+            return PaperCandidate.arxivIdentifier(String(url.path.dropFirst(5)))
+        }
+        if url.host == "doi.org", url.path.lowercased().hasPrefix("/" + prefix) {
+            return PaperCandidate.arxivIdentifier(String(url.path.dropFirst(1 + prefix.count)))
+        }
+    }
+    return PaperCandidate.arxivIdentifier(value)
+}
+
+private struct CrossrefPage: Decodable {
+    let message: Message
+    struct Message: Decodable { let items: [Record] }
+
+    struct Record: Decodable {
+        struct Author: Decodable {
+            let given, family, name: String?
+            var displayName: String? {
+                if let name, !name.isEmpty { return name }
+                let pieces = [given, family].compactMap { $0 }.filter { !$0.isEmpty }
+                return pieces.isEmpty ? nil : pieces.joined(separator: " ")
+            }
+        }
+        struct Issued: Decodable {
+            let parts: [[Int?]]?
+            enum CodingKeys: String, CodingKey { case parts = "date-parts" }
+        }
+        struct Relation: Decodable { let id: String? }
+        struct License: Decodable {
+            struct Start: Decodable { let timestamp: Double? }
+            let url, version: String?
+            let start: Start?
+            enum CodingKeys: String, CodingKey {
+                case url = "URL"
+                case version = "content-version"
+                case start
+            }
+
+            var coversPublishedVersion: Bool {
+                guard version == "vor", let timestamp = start?.timestamp,
+                    Date(timeIntervalSince1970: timestamp / 1000) <= Date(),
+                    let url = url.flatMap({ DiscoveryHTTP.cleanURL($0, schemes: ["http", "https"], allowQuery: true) }),
+                    ["creativecommons.org", "www.creativecommons.org"].contains(url.host),
+                    url.path.range(
+                        of:
+                            #"^/(?:licenses/by(?:-nc)?(?:-sa|-nd)?/(?:[1-4]\.0|2\.5)(?:/[a-z]{2})?|publicdomain/zero/1\.0)/?$"#,
+                        options: .regularExpression) != nil
+                else { return false }
+                return true
+            }
+        }
+        struct FullTextLink: Decodable {
+            let url, contentType, version: String?
+            enum CodingKeys: String, CodingKey {
+                case url = "URL"
+                case contentType = "content-type"
+                case version = "content-version"
+            }
+        }
+
+        let doi, abstract: String?
+        let title: [String]?
+        let author: [Author]?
+        let issued: Issued?
+        let relation: [String: [Relation]]?
+        let license: [License]?
+        let link: [FullTextLink]?
+        enum CodingKeys: String, CodingKey {
+            case doi = "DOI"
+            case title, author, issued, relation, license, link, abstract
+        }
+
+        var candidate: PaperCandidate? {
+            guard let doi = doi.flatMap(PaperCandidate.normalizedDOI), let title = title?.first else { return nil }
+            let arxivID =
+                indexedArxivID(doi)
+                ?? DiscoveryHTTP.singleUnique(
+                    (relation?["has-preprint"] ?? []).compactMap { $0.id.flatMap(indexedArxivID) })
+            let year = issued?.parts?.first?.first.flatMap { $0 }
+            var paper = PaperCandidate(
+                id: "https://doi.org/" + doi, title: DiscoveryHTTP.collapseWhitespace(title),
+                authors: (author ?? []).compactMap(\.displayName).joined(separator: ", "),
+                year: year.map(String.init) ?? "", source: .crossref, doi: doi, relatedArxivID: arxivID,
+                abstract: abstract)
+            if license?.contains(where: \.coversPublishedVersion) == true {
+                for link in link ?? [] where link.version == "vor" && link.contentType == "application/pdf" {
+                    paper.pdfURL = link.url.flatMap(URL.init(string:))
+                    if let checked = OpenAccessPDFDownloader.verifiedURL(for: paper) {
+                        paper.pdfURL = checked
+                        return paper
+                    }
+                }
+                paper.pdfURL = nil
+            }
+            return paper
+        }
+    }
+}
+
+// DBLP serializes one author or edition as an object/string, several as an array.
+private struct OneOrMany<Element: Decodable>: Decodable {
+    let values: [Element]
+    init(from decoder: any Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        values = try (try? value.decode([Element].self)) ?? [value.decode(Element.self)]
+    }
+}
+
+private struct DBLPPage: Decodable {
+    let result: Result
+    struct Result: Decodable { let hits: Hits }
+    struct Hits: Decodable {
+        let total: String?
+        let hit: [Hit]?
+        enum CodingKeys: String, CodingKey {
+            case total = "@total"
+            case hit
+        }
+    }
+    struct Hit: Decodable { let info: Record? }
+
+    struct Record: Decodable {
+        struct Author: Decodable {
+            let name: String
+            enum CodingKeys: String, CodingKey { case text }
+            init(from decoder: any Decoder) throws {
+                name =
+                    try (try? decoder.singleValueContainer().decode(String.self))
+                    ?? decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .text)
+            }
+        }
+        struct Authors: Decodable { fileprivate let author: OneOrMany<Author>? }
+
+        let title, key, year, doi: String?
+        let authors: Authors?
+        private let ee: OneOrMany<String>?
+
+        var candidate: PaperCandidate? {
+            guard let title else { return nil }
+            let editions = ee?.values ?? []
+            let editionDOIs = editions.compactMap { edition -> String? in
+                guard let url = PaperCandidate.publicationURL(edition), url.host == "doi.org" else { return nil }
+                return PaperCandidate.normalizedDOI(String(url.path.dropFirst()))
+            }
+            let doi = doi.flatMap(PaperCandidate.normalizedDOI) ?? DiscoveryHTTP.singleUnique(editionDOIs)
+            guard let id = doi.map({ "https://doi.org/" + $0 }) ?? key.map({ "https://dblp.org/rec/" + $0 }) else {
+                return nil
+            }
+            let arxivID = doi.flatMap(indexedArxivID) ?? DiscoveryHTTP.singleUnique(editions.compactMap(indexedArxivID))
+            return PaperCandidate(
+                id: id, title: title, authors: (authors?.author?.values ?? []).map(\.name).joined(separator: ", "),
+                year: year ?? "", source: .dblp, doi: doi, relatedArxivID: arxivID)
+        }
+    }
+}
+
+private struct ScholarSearchPage: Decodable { let data: [ScholarRecord] }
+private struct ScholarRecommendations: Decodable { let recommendedPapers: [ScholarRecord] }
+
+struct ScholarRecord: Decodable {
+    struct Author: Decodable { let name: String? }
+    struct ExternalIDs: Decodable {
+        let doi, arxiv: String?
+        enum CodingKeys: String, CodingKey {
+            case doi = "DOI"
+            case arxiv = "ArXiv"
+        }
+    }
+    struct OpenPDF: Decodable { let url: String? }
+
+    let paperId, title, abstract: String?
+    let authors: [Author]?
+    let year: Int?
+    let externalIds: ExternalIDs?
+    let openAccessPdf: OpenPDF?
+
+    var candidate: PaperCandidate? {
+        guard let title, let paperId, paperId.range(of: #"^[0-9a-fA-F]{40}$"#, options: .regularExpression) != nil
+        else { return nil }
+        let doi = externalIds?.doi.flatMap(PaperCandidate.normalizedDOI)
+        let arxivID = externalIds?.arxiv.flatMap(indexedArxivID) ?? doi.flatMap(indexedArxivID)
+        return PaperCandidate(
+            id: doi.map { "https://doi.org/" + $0 } ?? "https://www.semanticscholar.org/paper/" + paperId.lowercased(),
+            title: title, authors: (authors ?? []).compactMap(\.name).joined(separator: ", "),
+            year: year.map(String.init) ?? "", pdfURL: openAccessPdf?.url.flatMap(URL.init(string:)),
+            source: .semanticScholar, doi: doi, relatedArxivID: arxivID, abstract: abstract)
+    }
 }

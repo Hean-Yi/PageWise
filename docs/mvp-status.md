@@ -33,6 +33,12 @@
   - **PDF 解析、OCR 缓存、并发翻译与无损去冗余**：`PDFSentenceExtractor` 与 `PDFCaptionRegionDetector` 共享单次 `selectionsByLine()` 行几何；`PDFScannedPageOCR` 增加 128 页有界内存 LRU 与可选磁盘缓存；`PDFDocumentTranslationQueue` 在当前页独占优先后对后台页启用 3 路有界并发；合并 `LibraryAgentTools`/`AgentSharedTools`/`ReadingNoteMemoryIndex`/`Retriever`/`CloseReading*`/`AIReflow*`/PDF Navigation 中的重复样板并清理死代码。
   - **验证**：`PDFDocumentTranslationQueue|PDFSentenceExtractor` **37/37**（1.73 s）与阶段 1–3 全模块综合回归套件 **181/181**（1.70 s）合计 **218/218 全绿通过**；`xcrun swift-format lint --strict` 零警告；真实 `deepseek-flash` API 复跑 `liveHarnessStaticSystemPrefixAndRecallZeroMistake`（13.0 s，`systemIdentical=true`，`protocolViolation=false`）与 `liveSelfImprovementDeferredRetirementAndZeroLeakage`（52.2 s，`leakedRetiredHint=false`，`uninvokedSuccess=0 / uninvokedFail=0`）**2/2 全部 0 失误通过**。
 
+- **波次 1 无损架构收敛与代码瘦身（零功能/UI 变更）**
+  - **WebKit 画布与脚本桥接（`Platform/HTML/`）**：20 文件收敛为 14 文件（净减 6 文件、**-878 LOC / -20.2%**），新增 `WebCanvasSupport` 统一 5 处 `WKWebView` 配置、消息注册/注销、导航拦截与 HTML 文档壳，合并 `PDFSentenceScripts`、`HTMLNotesScript` 与 `HTMLNoteStyle` 重复模板（12 段内嵌 JS 经 JavaScriptCore 语法校验全过）；WebKit 专项回归 **11/11 通过**（1.08 s）。
+  - **双 Agent 编排底座收敛**：将 `LibraryAgent` 与 `AssistantActions` 重复的 `AgentLoopRunner` 回调装配、流式节流、有效记忆召回与记忆/笔记校验下沉至 `ReaderAgentBase.runAgentLoop` / `recallEffectiveMemory`，6 文件净削减 **-434 LOC**。
+  - **DesignSystem / Discovery / 文件型持久化去冗余**：`DesignSystem/` 26 文件按主题合并为 7 文件（净减 19 文件、-223 LOC）；`Discovery/` 抽出共享 `BoundedTTLCache` 与 `DiscoveryHTTP`（12→9 文件、-99 LOC）；文件型持久化统一复用 `JSONCoding.writeAtomic` / `readIfPresent`（-42 LOC）。
+  - **波次 1 汇总**：`Sources/` 由 63,039 LOC 降至 **61,363 LOC**（精确净削减 **-1,676 LOC**、净减 **28 个碎片文件**）；`xcrun swift-format lint --strict` 零警告；Discovery / Agent / Memory / Persistence 回归 **221/221 通过**（2.55 s）+ WebKit 回归 **11/11 通过**（1.08 s）。
+
 - **全仓最小化冗余代码治理**
   - **全仓最小化冗余代码治理与双入口 Harness 整合**：将「最小化冗余代码（单一事实来源）」正式写入 `AGENTS.md` 与 `docs/engineering.md`；统一 `SQLitePersistentHandle`、`KeyedAsyncLock`、`ModelHTTPPolicy`、`DerivedJSONProfileStorage`、`SHA256.hex`、`ReaderClipboard`、`FlowLayout`、`BackgroundMaintenanceGate`、`BibTeXActions.citationMenuItems`、`buildGraphExplorationPayload`、`AssistantSharedViews`、`AgentToolCall.deduplicateIDs` 与 `encodeBoundedToolJSON`；引入 `AgentToolName` 收口全部 27 个工具元数据与中文展示名，并抽象公共基类 `ReaderAgentBase` 将 `LibraryAgent` 与 `PaperAssistantAgent` 整合为两个专职子类，同步清理全仓零调用死代码。
 

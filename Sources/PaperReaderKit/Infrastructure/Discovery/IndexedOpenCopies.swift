@@ -12,10 +12,7 @@ actor IndexedOpenCopies {
     private struct OpenAlexWork: Decodable {
         struct Location: Decodable {
             let isOpen: Bool?
-            let pdfURL: String?
-            let landingPage: String?
-            let doi: String?
-            let version: String?
+            let pdfURL, landingPage, doi, version: String?
             enum CodingKeys: String, CodingKey {
                 case isOpen = "is_oa"
                 case pdfURL = "pdf_url"
@@ -53,9 +50,8 @@ actor IndexedOpenCopies {
             try Task.checkCancellation()
             guard let request = request(for: candidate, index: index) else { continue }
             do {
-                let copies = try await locations(for: candidate, at: index, request: request)
                 var tries = 0
-                for copy in copies {
+                for copy in try await locations(for: candidate, at: index, request: request) {
                     var result = candidate
                     result.pdfURL = copy.url
                     result.indexedCopy = copy
@@ -74,10 +70,10 @@ actor IndexedOpenCopies {
                 incomplete = true
             }
         }
-        if incomplete {
-            throw ReaderError.message("部分全文服务暂时无法访问，可重试或从出版页获取 PDF。")
-        }
-        throw ReaderError.message("公开索引暂未提供这篇论文可核验的开放 PDF，可查看来源页或导入已有文件。")
+        throw ReaderError.message(
+            incomplete
+                ? "部分全文服务暂时无法访问，可重试或从出版页获取 PDF。"
+                : "公开索引暂未提供这篇论文可核验的开放 PDF，可查看来源页或导入已有文件。")
     }
 
     private func checkCancellation(_ error: Error) throws {
@@ -106,12 +102,11 @@ actor IndexedOpenCopies {
         }
         var parts = URLComponents(string: base)!
         // Treat reserved characters in the identifier as data, not URL query or path syntax.
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~:"))
-        guard let encoded = identifier.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        guard let encoded = DiscoveryHTTP.encodePathSegment(identifier) else { return nil }
         parts.percentEncodedPath += encoded
         parts.queryItems = [fields]
         guard let url = parts.url else { return nil }
-        return ScholarlyIndexes.metadataRequest(url, timeout: 8)
+        return DiscoveryHTTP.request(url, timeout: 8)
     }
 
     private func locations(for candidate: PaperCandidate, at index: Index, request: URLRequest) async throws
@@ -123,13 +118,14 @@ actor IndexedOpenCopies {
         guard response.url == request.url else { throw URLError(.badServerResponse) }
         if response.statusCode == 404 { return [] }
         if response.statusCode == 429 || response.statusCode == 503 {
-            let retry = ArxivMetadataRequests.retryDate(response.value(forHTTPHeaderField: "Retry-After"))
-            retryAfter[index] = retry ?? Date().addingTimeInterval(60)
+            retryAfter[index] =
+                DiscoveryHTTP.retryDate(response.value(forHTTPHeaderField: "Retry-After"))
+                ?? Date().addingTimeInterval(60)
         }
         guard response.statusCode == 200, data.count <= 1_000_000 else { throw URLError(.badServerResponse) }
         switch index {
         case .openAlex:
-            let work = try JSONDecoder().decode(OpenAlexWork.self, from: data)
+            let work = try JSONCoding.decode(OpenAlexWork.self, from: data)
             guard let doi = work.doi.flatMap(PaperCandidate.queryDOI), doi == candidate.doi else {
                 throw URLError(.cannotParseResponse)
             }
@@ -147,7 +143,7 @@ actor IndexedOpenCopies {
                 }
             }
         case .semanticScholar:
-            let work = try JSONDecoder().decode(ScholarRecord.self, from: data)
+            let work = try JSONCoding.decode(ScholarRecord.self, from: data)
             if let doi = candidate.doi {
                 guard work.externalIds?.doi.flatMap(PaperCandidate.normalizedDOI) == doi else {
                     throw URLError(.cannotParseResponse)

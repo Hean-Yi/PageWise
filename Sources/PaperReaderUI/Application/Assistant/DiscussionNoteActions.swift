@@ -50,9 +50,9 @@ struct AnchoredNoteInsertion {
             }
             if mark.htmlTarget != nil {
                 guard !overlaps.contains(where: { $0.htmlTarget == nil && $0.textRange != nil }) else { continue }
-                let covering = overlaps.filter { $0.htmlTarget == mark.htmlTarget }
                 additions += AnnotationRangeEditor.applying(
-                    covering, to: [mark], color: .yellow, style: .highlight, removing: true)
+                    overlaps.filter { $0.htmlTarget == mark.htmlTarget },
+                    to: [mark], color: .yellow, style: .highlight, removing: true)
             } else if let uncovered = mark.uncoveredPDFHighlight(against: overlaps) {
                 additions.append(uncovered)
             }
@@ -62,12 +62,15 @@ struct AnchoredNoteInsertion {
 }
 
 extension ReaderModel {
+    private func paper(for scope: DiscussionNoteScope) -> Paper? {
+        scope.paperID == selectedPaperID ? paper : state.papers.first { $0.id == scope.paperID }
+    }
+
     func discussionNoteScope(for paperID: UUID) throws -> DiscussionNoteScope {
         guard let document = state.papers.first(where: { $0.id == paperID }), !pendingImportIDs.contains(paperID)
         else { throw ReaderError.message("这篇论文已不在本地书库。") }
         let active = selectedPaperID == paperID
-        let reading = active ? (paper ?? document) : document
-        let artifact = reading.htmlReading
+        let artifact = (active ? (paper ?? document) : document).htmlReading
         let selection =
             active && usesHTMLReading
             ? htmlSelection.map {
@@ -89,11 +92,10 @@ extension ReaderModel {
         }
         return DiscussionNoteScope(
             paperID: paperID, lastDeletion: lastPaperDeletion[paperID], digest: document.digest,
-            originalPath: document.originalPath,
-            pageCount: document.pageCount,
-            htmlReading: artifact, prefersHTML: active ? usesHTMLReading : artifact != nil,
-            selectedPaperID: selectedPaperID, retainedID: active ? retainedReadingID : nil,
-            readingMode: active ? mode : nil, selection: selection, pdfSelection: ranges, pdfSelectedText: selected)
+            originalPath: document.originalPath, pageCount: document.pageCount, htmlReading: artifact,
+            prefersHTML: active ? usesHTMLReading : artifact != nil, selectedPaperID: selectedPaperID,
+            retainedID: active ? retainedReadingID : nil, readingMode: active ? mode : nil,
+            selection: selection, pdfSelection: ranges, pdfSelectedText: selected)
     }
 
     func validateDiscussionScope(_ scope: DiscussionNoteScope, usesHTMLAnchor: Bool = false) throws {
@@ -105,24 +107,18 @@ extension ReaderModel {
         if scope.prefersHTML || usesHTMLAnchor, scope.htmlReading?.sections.first != nil {
             _ = try currentHTML(for: scope)
         }
-        if let modeAtRequest = scope.readingMode {
-            guard mode == modeAtRequest && retainedReadingID == scope.retainedID else {
-                throw ReaderError.message("阅读版本已切换，请在该版本重新记笔记。")
-            }
+        if let modeAtRequest = scope.readingMode, mode != modeAtRequest || retainedReadingID != scope.retainedID {
+            throw ReaderError.message("阅读版本已切换，请在该版本重新记笔记。")
         }
     }
 
     private func currentHTML(for scope: DiscussionNoteScope) throws -> HTMLReadingArtifact {
-        let reading = scope.paperID == selectedPaperID ? paper : state.papers.first { $0.id == scope.paperID }
-        guard let original = scope.htmlReading, let current = reading?.htmlReading,
+        guard let original = scope.htmlReading, let current = paper(for: scope)?.htmlReading,
             !original.sections.isEmpty,
             original.readingNoteVersion(digest: scope.digest) == current.readingNoteVersion(digest: scope.digest),
             current.sections.starts(
                 with: original.sections,
-                by: { current, captured in
-                    current.id == captured.id && current.blockIDs == captured.blockIDs
-                        && current.sourcePage == captured.sourcePage
-                })
+                by: { $0.id == $1.id && $0.blockIDs == $1.blockIDs && $0.sourcePage == $1.sourcePage })
         else { throw ReaderError.message("原文版式已变化，请在要标记的版本重新记笔记。") }
         return current
     }
@@ -152,44 +148,53 @@ extension ReaderModel {
             throw ReaderError.message("跨论文引用须选择书库中的阅读笔记。")
         }
         let sources = try Self.sourcesMatchingInstruction(instruction, proposed: proposed, scope: scope)
-        if ReadingNoteIntent.requestsDocumentSummary(instruction) {
+        let isSummary = ReadingNoteIntent.requestsDocumentSummary(instruction)
+        let version: String
+        let anchors: [NoteAnchor]
+        let text: String
+        let noteCitations: [LocalPassageCitation]
+        let highlights: [Highlight]
+        if isSummary {
             var references = citations
             var links: [String] = []
-            var version: String?
+            var firstVersion: String?
             for (evidence, quote) in sources {
                 guard evidence.paperID == scope.paperID, evidence.readingNoteID == nil else {
                     throw ReaderError.message("全文总结需要来自这篇论文的依据。")
                 }
                 let source = try await makeLocalPassageCitation(evidence: evidence, quote: quote)
-                version = version ?? source.contentVersion
+                firstVersion = firstVersion ?? source.contentVersion
                 if !references.contains(source) {
                     references.append(source)
-                    links.append(source.markdown(label: "原文依据 " + String(links.count + 1)))
+                    links.append(source.markdown(label: "原文依据 \(links.count + 1)"))
                 }
             }
-            let text = ([body] + links).joined(separator: "\n\n")
-            try await validateNoteCitations(references, markdown: text, documentEnd: true)
-            try validateDiscussionScope(scope)
-            var note = ReadingNote(
-                id: requestID, paperID: scope.paperID, contentVersion: version ?? closeReadingVersion(for: scope),
-                anchors: [], markdown: text)
-            note.backgroundSources = scope.backgroundSources
-            note.placement = .documentEnd
-            note.citations = references
-            return AnchoredNoteInsertion(note: note, highlights: [], scope: scope)
+            (version, anchors, text, noteCitations, highlights) = (
+                firstVersion ?? closeReadingVersion(for: scope), [],
+                ([body] + links).joined(separator: "\n\n"), references, []
+            )
+        } else {
+            let located = try await verifiedDiscussionLocation(in: scope, sources: sources)
+            let marks = located.highlights.map { original in
+                var mark = original
+                if let dimension { mark.color = dimension.color }
+                return mark
+            }
+            (version, anchors, text, noteCitations, highlights) = (
+                located.version, located.anchors, body, citations, marks
+            )
         }
-        let (version, anchors, marks) = try await verifiedDiscussionLocation(in: scope, sources: sources)
-        try await validateNoteCitations(citations, markdown: body)
+        try await validateNoteCitations(noteCitations, markdown: text, documentEnd: isSummary)
         try validateDiscussionScope(scope)
         var note = ReadingNote(
-            id: requestID, paperID: scope.paperID, contentVersion: version, anchors: anchors, markdown: body)
-        note.citations = citations.isEmpty ? nil : citations
+            id: requestID, paperID: scope.paperID, contentVersion: version, anchors: anchors, markdown: text)
         note.backgroundSources = scope.backgroundSources
-        note.dimension = dimension
-        let highlights = marks.map { original in
-            var mark = original
-            if let dimension { mark.color = dimension.color }
-            return mark
+        if isSummary {
+            note.placement = .documentEnd
+            note.citations = noteCitations
+        } else {
+            note.citations = noteCitations.isEmpty ? nil : noteCitations
+            note.dimension = dimension
         }
         return AnchoredNoteInsertion(note: note, highlights: highlights, scope: scope)
     }
@@ -197,17 +202,12 @@ extension ReaderModel {
     func verifiedDiscussionLocation(in scope: DiscussionNoteScope, sources: [DiscussionNoteSource]) async throws
         -> (version: String, anchors: [NoteAnchor], highlights: [Highlight])
     {
-        let document = scope.paperID == selectedPaperID ? paper : state.papers.first { $0.id == scope.paperID }
         let published = Set(scope.htmlReading?.sections.flatMap(\.blockIDs) ?? [])
-        let located = await Self.linkPublishedSources(sources, scope: scope, document: document, published: published)
+        let located = Self.linkPublishedSources(
+            sources, scope: scope, document: paper(for: scope), published: published)
         let html =
             located.contains { $0.evidence.sourcePage == nil }
-            || (scope.prefersHTML
-                && located.allSatisfy {
-                    $0.evidence.blockID.map(published.contains) == true
-                })
-        var anchors: [NoteAnchor] = []
-        var marks: [Highlight] = []
+            || (scope.prefersHTML && located.allSatisfy { $0.evidence.blockID.map(published.contains) == true })
         let artifact = html ? try currentHTML(for: scope) : nil
         let version: String
         if html {
@@ -218,13 +218,13 @@ extension ReaderModel {
         } else {
             version = scope.digest + ":original-0"
         }
+        var anchors: [NoteAnchor] = []
+        var marks: [Highlight] = []
         let pdf = PDFReadingNoteLocator()
         for (evidence, quote) in located {
             try Task.checkCancellation()
             guard evidence.paperID == scope.paperID, evidence.notePath == nil, evidence.readingNoteID == nil,
-                !quote.isEmpty,
-                quote.utf8.count <= 12_000,
-                Self.containsDiscussionQuote(quote, in: evidence.text)
+                !quote.isEmpty, quote.utf8.count <= 12_000, Self.containsDiscussionQuote(quote, in: evidence.text)
             else { throw ReaderError.message("引文与这篇论文提供的证据不符，请选择原句。") }
             if let artifact {
                 guard evidence.blockID.map(published.contains) ?? true else {
@@ -262,8 +262,7 @@ extension ReaderModel {
             }
         }
         try Task.checkCancellation()
-        try validateDiscussionScope(scope)
-        if html { _ = try currentHTML(for: scope) }
+        try validateDiscussionScope(scope, usesHTMLAnchor: html)
         return (version, anchors, marks)
     }
 
@@ -275,8 +274,7 @@ extension ReaderModel {
         guard !requested.isEmpty else { return proposed }
         return try requested.map { quote in
             let matches = proposed.map(\.evidence).filter {
-                $0.paperID == scope.paperID && $0.notePath == nil
-                    && Self.containsDiscussionQuote(quote, in: $0.text)
+                $0.paperID == scope.paperID && $0.notePath == nil && Self.containsDiscussionQuote(quote, in: $0.text)
             }
             let selected = matches.filter { source in
                 if let page = source.sourcePage,
@@ -302,9 +300,7 @@ extension ReaderModel {
 
     private nonisolated static func linkPublishedSources(
         _ sources: [DiscussionNoteSource], scope: DiscussionNoteScope, document: Paper?, published: Set<UUID>
-    ) async -> [DiscussionNoteSource] {
-        // read_paper can return a physical PDF page for a TeX paper without a page-to-block index.
-        // Keep the note in the open edition when its published source identifies a unique block.
+    ) -> [DiscussionNoteSource] {
         guard scope.prefersHTML else { return sources }
         return sources.map { source in
             var evidence = source.evidence
@@ -320,10 +316,8 @@ extension ReaderModel {
     }
 
     private nonisolated static func containsDiscussionQuote(_ quote: String, in source: String) -> Bool {
-        func normalized(_ value: String) -> String {
-            value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        }
         if !quote.isEmpty, source.contains(quote) { return true }
+        let normalized = { (value: String) in value.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
         let text = normalized(quote)
         return !text.isEmpty && normalized(source).contains(text)
     }
@@ -334,9 +328,7 @@ extension ReaderModel {
         try Task.checkCancellation()
         guard note.isDocumentSummary || !note.anchors.isEmpty,
             !note.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            throw ReaderError.message("没有可保存的笔记正文或原文位置。")
-        }
+        else { throw ReaderError.message("没有可保存的笔记正文或原文位置。") }
         let insertion = AnchoredNoteInsertion(note: note, highlights: highlights, scope: scope)
         if let existing = try insertion.existing(in: state.readingNotes) { return existing }
         guard await save(cancellable: true, insertingNote: insertion) else {

@@ -1,5 +1,4 @@
 import Foundation
-import PDFKit
 
 /// Resolves publisher records to retrievable open copies. Metadata and PDF actions use separate checks.
 public struct OpenAccessPDFDownloader: Sendable {
@@ -13,10 +12,9 @@ public struct OpenAccessPDFDownloader: Sendable {
         let indexed = candidate.indexedCopy?.candidateID == candidate.id && candidate.indexedCopy?.url == url
         // A DOI lookup can locate copies that weren't in the original bibliographic record.
         guard indexed || [.crossref, .semanticScholar].contains(candidate.source),
-            url.scheme == "https",
-            let host = url.host?.lowercased(), url.port == nil, url.user == nil, url.password == nil,
-            url.fragment == nil, url.absoluteString.utf8.count <= 2_048, !url.pathComponents.contains(".."),
-            !url.pathComponents.contains("."), !url.path.contains("\\"), !url.path.contains("//")
+            url.absoluteString.utf8.count <= 2_048,
+            DiscoveryHTTP.cleanURL(url.absoluteString, allowQuery: true) != nil,
+            let host = url.host?.lowercased(), !url.path.contains("\\"), !url.path.contains("//")
         else { return nil }
         let path = (url.path.removingPercentEncoding ?? url.path).lowercased()
         if indexed, let doi = candidate.doi,
@@ -70,8 +68,7 @@ public struct OpenAccessPDFDownloader: Sendable {
                     options: .regularExpression) != nil
             else { return nil }
         case "www.frontiersin.org":
-            guard url.path.hasPrefix("/journals/") || url.path.hasPrefix("/articles/"),
-                url.path.hasSuffix("/pdf")
+            guard url.path.hasPrefix("/journals/") || url.path.hasPrefix("/articles/"), url.path.hasSuffix("/pdf")
             else { return nil }
         default: return nil
         }
@@ -103,23 +100,15 @@ public struct OpenAccessPDFDownloader: Sendable {
             throw ReaderError.message("未取得可验证的开放全文地址，可查看出版页。")
         }
         try Task.checkCancellation()
-        var request = URLRequest(url: pdf, timeoutInterval: 20)
-        request.setValue("application/pdf", forHTTPHeaderField: "Accept")
+        let request = DiscoveryHTTP.request(pdf, accept: "application/pdf", userAgent: nil, timeout: 20)
         let (file, response) = try await transport.downloadFile(for: request, maximumBytes: 50_000_000)
         defer { try? FileManager.default.removeItem(at: file) }
         try Task.checkCancellation()
         guard response.statusCode == 200, response.url == pdf else {
             throw ReaderError.message("此开放全文暂时无法直接下载，可查看出版页。")
         }
-        let reader = try FileHandle(forReadingFrom: file)
-        defer { try? reader.close() }
-        guard try reader.read(upToCount: 1_024)?.range(of: Data("%PDF-".utf8)) != nil,
-            let document = PDFDocument(url: file), !document.isLocked, document.pageCount > 0
-        else {
-            throw ReaderError.message("来源未返回可阅读的 PDF，可查看出版页。")
-        }
-        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
-        try FileManager.default.moveItem(at: file, to: target)
+        let target = try DiscoveryHTTP.moveVerifiedPDF(
+            from: file, verifyDocument: true, invalidMessage: "来源未返回可阅读的 PDF，可查看出版页。")
         return DownloadedPublication(pdfURL: target, candidate: verified, sourceNotice: verified.indexedCopy?.notice)
     }
 }

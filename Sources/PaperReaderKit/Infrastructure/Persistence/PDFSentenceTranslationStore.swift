@@ -10,7 +10,7 @@ public actor PDFSentenceTranslationStore {
         // Present only after a complete queue page, never after an ad-hoc selection.
         var fullPageKeys: [String: [String: String]]?
         mutating func markComplete(edition: String, keys: [String: String]) {
-            if fullPageKeys == nil { fullPageKeys = [:] }
+            fullPageKeys = fullPageKeys ?? [:]
             fullPageKeys?[edition] = keys
         }
     }
@@ -29,9 +29,7 @@ public actor PDFSentenceTranslationStore {
     }
 
     func hasSavedPage(documentHash: String, among pages: Range<Int>) -> Bool {
-        pages.contains { index in
-            (try? read(pageURL(documentHash: documentHash, page: index)).recent.isEmpty) == false
-        }
+        pages.contains { (try? read(pageURL(documentHash: documentHash, page: $0)).recent.isEmpty) == false }
     }
 
     /// Opens an existing translation without credentials. Prefer the configured edition, then the latest saved one.
@@ -39,12 +37,12 @@ public actor PDFSentenceTranslationStore {
         -> [String: String]
     {
         guard let first = sentences.first else { return [:] }
-        let url = pageURL(documentHash: documentHash, page: first.pageIndex)
-        let page = try read(url)
+        let page = try read(pageURL(documentHash: documentHash, page: first.pageIndex))
         let keys = try sourceKeys(sentences)
         let preferred = settings.flatMap { try? revision(for: $0) }
         for revision in [preferred].compactMap({ $0 }) + page.recent {
-            let result = values(keys: keys, from: page.revisions[revision] ?? [:])
+            let stored = page.revisions[revision] ?? [:]
+            let result = keys.compactMapValues { stored[$0] }
             if !result.isEmpty { return result }
         }
         return [:]
@@ -53,8 +51,7 @@ public actor PDFSentenceTranslationStore {
     @discardableResult
     public func translate(
         documentHash: String, sentences: [PDFSourceSentence], settings: ModelSettings, client: ModelClient,
-        key: @Sendable () async throws -> String,
-        onUpdate: @Sendable ([String: String]) async -> Void = { _ in }
+        key: @Sendable () async throws -> String, onUpdate: @Sendable ([String: String]) async -> Void = { _ in }
     ) async throws -> [String: String] {
         guard let first = sentences.first else { return [:] }
         return try await translate(
@@ -66,7 +63,8 @@ public actor PDFSentenceTranslationStore {
         let page = try read(pageURL(documentHash: documentHash, page: pageIndex))
         let edition = try revision(for: settings)
         guard let keys = page.fullPageKeys?[PDFSentenceExtractor.translationLayoutVersion + edition] else { return nil }
-        let result = values(keys: keys, from: page.revisions[edition] ?? [:])
+        let stored = page.revisions[edition] ?? [:]
+        let result = keys.compactMapValues { stored[$0] }
         return result.count == keys.count ? result : nil
     }
 
@@ -81,19 +79,19 @@ public actor PDFSentenceTranslationStore {
         let layoutEdition = PDFSentenceExtractor.translationLayoutVersion + revision
         let keys = try sourceKeys(sentences)
         let generation = deletionGenerations[documentHash]
-        try await acquire(url)
-        defer { release(url) }
+        try await pageLock.acquire(url)
+        defer { pageLock.release(url) }
         try Task.checkCancellation()
 
         guard deletionGenerations[documentHash] == generation else { throw CancellationError() }
         var page = try read(url)
         var stored = page.revisions[revision] ?? [:]
-        var result = values(keys: keys, from: stored)
+        var result = keys.compactMapValues { stored[$0] }
         let missing = sentences.filter { result[$0.id] == nil }
         guard !missing.isEmpty else {
             if entirePage, page.fullPageKeys?[layoutEdition] != keys {
                 page.markComplete(edition: layoutEdition, keys: keys)
-                try save(page, to: url)
+                try JSONCoding.writeAtomic(page, to: url)
             }
             await onUpdate(result)
             return result
@@ -107,8 +105,8 @@ public actor PDFSentenceTranslationStore {
         // After a complete first pass allow at most one corrective request for this page action.
         // Transport failures still pause immediately; individual bad sentences do not hide their neighbors.
         for corrective in [false, true] {
-            let batches = batches(for: eligible.filter { result[$0.id] == nil })
-            for batch in batches.prefix(corrective ? 1 : batches.count) {
+            let pendingBatches = batches(for: eligible.filter { result[$0.id] == nil })
+            for batch in pendingBatches.prefix(corrective ? 1 : pendingBatches.count) {
                 try Task.checkCancellation()
                 let translations = try await client.translatePDFBatch(
                     batch, settings: settings, key: credential, corrective: corrective)
@@ -124,10 +122,8 @@ public actor PDFSentenceTranslationStore {
                 page.revisions[revision] = stored
                 page.recent.removeAll { $0 == revision }
                 page.recent.insert(revision, at: 0)
-                if entirePage, result.count == keys.count {
-                    page.markComplete(edition: layoutEdition, keys: keys)
-                }
-                try save(page, to: url)
+                if entirePage, result.count == keys.count { page.markComplete(edition: layoutEdition, keys: keys) }
+                try JSONCoding.writeAtomic(page, to: url)
                 await onUpdate(result)
             }
         }
@@ -138,9 +134,6 @@ public actor PDFSentenceTranslationStore {
         }
         return result
     }
-
-    private func acquire(_ url: URL) async throws { try await pageLock.acquire(url) }
-    private func release(_ url: URL) { pageLock.release(url) }
 
     private func batches(for sentences: [PDFSourceSentence]) -> [[PDFSourceSentence]] {
         var result: [[PDFSourceSentence]] = []
@@ -164,16 +157,13 @@ public actor PDFSentenceTranslationStore {
 
     private func revision(for settings: ModelSettings) throws -> String {
         let normalized = try settings.normalized()
-        return digest(
-            Data("pdf-sentence-v2\nzh-Hans\n\(normalized.baseURL)\n\(normalized.model)\n\(normalized.temperature)".utf8)
-        )
+        return SHA256.hex(
+            "pdf-sentence-v2\nzh-Hans\n\(normalized.baseURL)\n\(normalized.model)\n\(normalized.temperature)")
     }
 
     private func sourceKeys(_ sentences: [PDFSourceSentence]) throws -> [String: String] {
         struct Signature: Encodable {
-            let id: String
-            let paragraph: String
-            let text: String
+            let id, paragraph, text: String
             let rects: [[Double]]
         }
         var keys: [String: String] = [:]
@@ -184,32 +174,18 @@ public actor PDFSentenceTranslationStore {
             // The same source sentence can move to a new display paragraph as layout detection improves.
             let signature = Signature(
                 id: sentence.id, paragraph: sentence.paragraphID, text: sentence.text, rects: sentence.rects)
-            keys[sentence.id] = digest(try JSONCoding.encodeSorted(signature))
+            keys[sentence.id] = SHA256.hex(try JSONCoding.encodeSorted(signature))
         }
         return keys
     }
 
-    private func values(keys: [String: String], from stored: [String: String]) -> [String: String] {
-        keys.compactMapValues { stored[$0] }
-    }
-
     private func pageURL(documentHash: String, page: Int) -> URL {
-        directory.appendingPathComponent(digest(Data(documentHash.utf8)), isDirectory: true)
+        directory.appendingPathComponent(SHA256.hex(documentHash), isDirectory: true)
             .appendingPathComponent("p\(page).json")
     }
 
-    private func digest(_ data: Data) -> String {
-        SHA256.hex(data)
-    }
-
-    private func save(_ page: Page, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONCoding.encode(page).write(to: url, options: .atomic)
-    }
-
     private func read(_ url: URL) throws -> Page {
-        guard FileManager.default.fileExists(atPath: url.path) else { return Page() }
-        let page = try JSONCoding.decode(Page.self, from: Data(contentsOf: url))
+        guard let page = try JSONCoding.readIfPresent(Page.self, from: url) else { return Page() }
         guard page.schema == 1 else { throw ReaderError.message("本机译文版本较新，请使用兼容的应用版本阅读。") }
         return page
     }

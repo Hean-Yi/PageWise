@@ -76,7 +76,7 @@ DesignSystem ──▶ SwiftUI
 | `Infrastructure/Discovery/{FederatedPaperDiscovery,ScholarlyIndexes,ArxivClient,OpenAccessPDFDownloader,AcademicWebSearch}` | 多源并发检索、DOI/标题去重、相关推荐、开放全文下载与免 Key GitHub/OpenReview 学术 Web 扩展 |
 | `Infrastructure/TeX` & `Infrastructure/HTML` | 有界静态 TeX/HTML 净化、图片与 KaTeX MathML 本地化、增量只追加 HTML 发布（`HTMLReadingStore`） |
 | `Infrastructure/Models/{AIReflowStream,AIReflowRecovery,ChatCompletionStream,NetworkTransport}` | 流式结构计划/译文校验、有界恢复与 SSE 解码 |
-| `UI/Platform/HTML/{HTMLCanvas,PDFSentenceTextCanvas,HTMLNoteBridge,HTMLNotesScript,HTMLNoteLayoutScript}` | WebKit 连续阅读、按语言独立选区、批注浮层、图片预览与页边笔记卡片 |
+| `UI/Platform/HTML/{WebCanvasSupport,HTMLCanvas,PDFSentenceTextCanvas,PDFSentenceScripts,HTMLNoteBridge,HTMLNotesScript}` | WebKit 统一底座（`WebCanvasSupport`）、连续阅读、按语言独立选区、批注浮层、图片预览与页边笔记卡片 |
 | `UI/Platform/PDF/PDFCanvas` | 原版 PDF 渲染、高亮叠加、选文浮层与 iPad Pencil 笔迹 |
 
 - 笔记编辑器前端资源由 `scripts/note-editor` 构建；页边卡片使用文档坐标随正文滚动，动画不改变正文几何布局。

@@ -53,14 +53,6 @@ enum AgentSourceTarget: Hashable {
 }
 
 extension LibraryAgent {
-    private static let jsonEncoder = JSONEncoder()
-
-    private static let memoryGatedToolNames: Set<String> = Set(
-        [
-            AgentToolName.researchOverview, .searchReadingNotes, .proposeResearchQuestion,
-            .proposeMemory, .reviseMemory, .forgetMemory,
-        ].map(\.rawValue))
-
     private var clampedResultLimit: Int { min(max(0, limits.maxResults), 20) }
 
     private func isToolAllowed(_ name: String) -> Bool {
@@ -84,12 +76,6 @@ extension LibraryAgent {
         return card
     }
 
-    private func rememberMemoryItems(_ items: [MemoryItem]) {
-        var versions = ChatSourceVersions()
-        for item in items { versions.include(item) }
-        remember(versions)
-    }
-
     private func resolveTurnNote(resultID: UUID, in turn: AgentTurn) -> (note: ReadingNote, excerpt: String)? {
         guard let card = turn.cards.first(where: { $0.id == resultID && $0.kind == .evidence }),
             let noteID = card.readingNoteID, let paperID = card.paperID,
@@ -100,9 +86,7 @@ extension LibraryAgent {
     }
 
     private func recordSearchSignals(for cardID: UUID, lexical: Bool?, semantic: Bool?) {
-        if lexical != nil || semantic != nil {
-            cardSearchSignals[cardID] = (lexical, semantic)
-        }
+        if lexical != nil || semantic != nil { cardSearchSignals[cardID] = (lexical, semantic) }
     }
 
     private func executeMemoryMutation(
@@ -153,7 +137,7 @@ extension LibraryAgent {
                     throw ReaderError.message("偏好发生变化，请重新查看。")
                 }
                 try check(epoch)
-                rememberMemoryItems(change.insertions)
+                remember(ChatSourceVersions(memories: change.insertions))
             }
             return AgentToolOutcome(content: #"{"ok":true}"#, message: "回答偏好已保存。")
         case .researchOverview(let query, let scope):
@@ -189,7 +173,7 @@ extension LibraryAgent {
                 throw ReaderError.message("来源已变化或保存失败，此次未记录新问题。")
             }
             try check(epoch)
-            rememberMemoryItems([proposal.item])
+            remember(ChatSourceVersions(memories: [proposal.item]))
             onSubject("待核实的研究问题")
             var record = AgentCard(kind: .navigation, title: "待查研究问题")
             record.researchMemoryID = proposal.item.id
@@ -211,7 +195,7 @@ extension LibraryAgent {
                 throw ReaderError.message("来源已变化或保存失败，此次未记录新记忆。")
             }
             try check(epoch)
-            rememberMemoryItems([proposal.item])
+            remember(ChatSourceVersions(memories: [proposal.item]))
             onSubject("待核实的研究记忆")
             return AgentToolOutcome(content: AgentMemoryToolExecutor.proposeReceipt(item: proposal.item))
         case .reviseMemory(let memoryID, let statement, let expectedRevision):
@@ -220,8 +204,7 @@ extension LibraryAgent {
                 question: activeTurn?.question ?? "", canMutate: activeTurn != nil && isToolAllowed(toolName))
             return try await executeMemoryMutation(
                 mutation, epoch: epoch, rememberIfUnrecalled: true,
-                failureMessage: "来源已变化或保存失败，此次未修改记忆。", subject: "研究记忆已静默修订",
-                onSubject: onSubject)
+                failureMessage: "来源已变化或保存失败，此次未修改记忆。", subject: "研究记忆已静默修订", onSubject: onSubject)
         case .forgetMemory(let memoryID, let expectedRevision):
             let mutation = try sharedPrepareForgetMemory(
                 memoryID: memoryID, expectedRevision: expectedRevision,
@@ -229,8 +212,7 @@ extension LibraryAgent {
                 recalledIDs: recalledSources?.memoryIDs ?? [])
             return try await executeMemoryMutation(
                 mutation, epoch: epoch, rememberIfUnrecalled: false,
-                failureMessage: "来源已变化或保存失败，此次未删除记忆。", subject: "研究记忆已静默删除",
-                onSubject: onSubject)
+                failureMessage: "来源已变化或保存失败，此次未删除记忆。", subject: "研究记忆已静默删除", onSubject: onSubject)
         case .library(let operation):
             guard toolName == AgentToolName.listLibrary.rawValue || organization.contains(toolName),
                 isToolAllowed(toolName)
@@ -471,8 +453,7 @@ extension LibraryAgent {
             guard useMemory, let registered = card(reference.passage.resultID), registered.kind == .evidence,
                 registered.readingNoteID != nil, let evidence = self.evidence(for: registered)
             else {
-                throw ReaderError.message(
-                    "请先用 \(AgentToolName.searchReadingNotes.rawValue) 检索书库笔记，再引用笔记中的文字。")
+                throw ReaderError.message("请先用 \(AgentToolName.searchReadingNotes.rawValue) 检索书库笔记，再引用笔记中的文字。")
             }
             return NoteLinkRequest(evidence: evidence, quote: reference.passage.quote, label: reference.label)
         }
@@ -564,9 +545,7 @@ extension LibraryAgent {
     func registeredPaper(_ id: String, page: Int?) throws -> Paper {
         guard let uuid = UUID(uuidString: id), paperRegistry.contains(uuid),
             let paper = reader.state.papers.first(where: { $0.id == uuid })
-        else {
-            throw ReaderError.toolValidation(.unregisteredID, "论文ID不属于本次会话已检索的资料。")
-        }
+        else { throw ReaderError.toolValidation(.unregisteredID, "论文ID不属于本次会话已检索的资料。") }
         if let page, !(1...paper.pageCount).contains(page) {
             throw ReaderError.toolValidation(.schemaInvalid, "原文页码超出这篇论文的范围。")
         }
@@ -584,14 +563,10 @@ extension LibraryAgent {
         func registeredCard(_ candidate: PaperCandidate) -> AgentCard {
             let id = candidateIDs[candidate.id] ?? ids[candidate.id] ?? UUID().uuidString
             ids[candidate.id] = id
-            let best: PaperCandidate
-            if !candidate.canDownload, let known = candidates[id],
-                known.canDownload || (!candidate.canAttemptDownload && known.canAttemptDownload)
-            {
-                best = known
-            } else {
-                best = candidate
-            }
+            let best =
+                if !candidate.canDownload, let known = candidates[id],
+                    known.canDownload || (!candidate.canAttemptDownload && known.canAttemptDownload)
+                { known } else { candidate }
             var card = candidateCard(best, id: id)
             card.searchQuery = query
             records[card.id] = best
@@ -605,12 +580,11 @@ extension LibraryAgent {
             var record = ToolRecord(card: card)
             if !versions.isEmpty {
                 record.versions = versions.map { version in
-                    var item: [String: String] = [:]
-                    item["source"] = version.sourceName
-                    item["year"] = version.year
-                    item["candidate_id"] = version.canAttemptDownload ? version.candidateID : nil
-                    item["import_status"] = version.toolImportStatus
-                    return item
+                    [
+                        "source": version.sourceName, "year": version.year,
+                        "candidate_id": version.canAttemptDownload ? version.candidateID : nil,
+                        "import_status": version.toolImportStatus,
+                    ].compactMapValues { $0 }
                 }
             }
             return (record, card)
@@ -663,7 +637,7 @@ extension LibraryAgent {
         let bounded = try encodeBoundedToolJSON(
             items: pairs, initialTruncated: truncated, maxBytes: limits.maxToolResultBytes
         ) { kept, isTruncated in
-            try Self.jsonEncoder.encode(
+            try Self.snakeCaseEncoder.encode(
                 ToolPayload(ok: true, results: kept.map(\.0), truncated: isTruncated, message: message))
         }
         let cards = bounded.kept.map(\.1)
@@ -679,7 +653,7 @@ extension LibraryAgent {
         let payload = ToolPayload(
             ok: false, results: [], truncated: false, message: message, canRefineQuery: canRefineQuery,
             seedTitle: seedTitle.map { String($0.prefix(300)) })
-        let data = try jsonEncoder.encode(payload)
+        let data = try snakeCaseEncoder.encode(payload)
         guard data.count <= maxBytes else { throw ReaderError.message("工具结果超过长度上限。") }
         return String(decoding: data, as: UTF8.self)
     }
@@ -706,12 +680,6 @@ private struct ToolPayload: Encodable {
     var canRefineQuery: Bool?
     var seedTitle: String?
     let dataOnly = true
-    enum CodingKeys: String, CodingKey {
-        case ok, results, truncated, message
-        case dataOnly = "data_only"
-        case canRefineQuery = "can_refine_query"
-        case seedTitle = "seed_title"
-    }
 }
 
 extension AgentCard {
@@ -726,20 +694,12 @@ extension AgentCard {
 
 private struct ToolRecord: Encodable {
     var resultID: UUID
-    var paperID: String?
-    var candidateID: String?
+    var paperID, candidateID, blockID, text, sourceURL, importStatus, source, authors, year: String?
     var readingNoteID: UUID?
     var title: String
-    var authors: String?
-    var year: String?
-    var sourcePage: Int?
-    var pageCount: Int?
-    var blockID: String?
-    var text: String?
-    var sourceURL: String?
-    var importStatus: String?
-    var source: String?
+    var sourcePage, pageCount: Int?
     var versions: [[String: String]]?
+
     init(card: AgentCard, pageCount: Int? = nil) {
         resultID = card.id
         authors = card.authors
@@ -756,18 +716,6 @@ private struct ToolRecord: Encodable {
         sourceURL = card.sourceURL?.absoluteString
         importStatus = card.toolImportStatus
     }
-    enum CodingKeys: String, CodingKey {
-        case title, text, authors, year, source, versions
-        case resultID = "result_id"
-        case paperID = "paper_id"
-        case candidateID = "candidate_id"
-        case readingNoteID = "reading_note_id"
-        case sourcePage = "source_page"
-        case pageCount = "page_count"
-        case blockID = "block_id"
-        case sourceURL = "source_url"
-        case importStatus = "import_status"
-    }
 }
 
 extension LibraryAgent {
@@ -781,13 +729,8 @@ extension LibraryAgent {
         }
 
         let memoryID: UUID
-        let revision: String
-        let paperID: UUID?
-        let sourceTurnID: UUID?
-        let sourceNoteID: UUID?
-        let origin: String
-        let status: String
-        let text: String
+        let revision, origin, status, text: String
+        let paperID, sourceTurnID, sourceNoteID: UUID?
     }
 
     private struct MemoryOverview: Encodable {
@@ -806,11 +749,11 @@ extension LibraryAgent {
     }
 
     private func researchOverview(
-        query: String?, scope: ResearchBrief.Scope, epoch: UUID,
-        onSubject: @MainActor (String) -> Void
+        query: String?, scope: ResearchBrief.Scope, epoch: UUID, onSubject: @MainActor (String) -> Void
     ) async throws -> AgentToolOutcome {
         let scopePaperID: UUID?
         let scopeShelfID: UUID?
+        var overviewState = reader.state
         switch scope {
         case .library:
             (scopePaperID, scopeShelfID) = (nil, reader.activeShelfID)
@@ -819,11 +762,13 @@ extension LibraryAgent {
                 throw ReaderError.message("这篇论文已不在书库中。")
             }
             (scopePaperID, scopeShelfID) = (id, reader.activeShelfID)
+            overviewState.papers = overviewState.papers.filter { $0.id == id }
         case .shelf(let id):
             guard reader.state.shelves.contains(where: { $0.id == id }) else {
                 throw ReaderError.message("这个书架已不在书库中。")
             }
             (scopePaperID, scopeShelfID) = (nil, id)
+            overviewState.papers = overviewState.papers.filter { reader.state.paperShelfIDs[$0.id.uuidString] == id }
         }
         var records: [RecalledMemory] = []
         var entries: [EffectiveResearchMemory.Entry] = []
@@ -831,19 +776,13 @@ extension LibraryAgent {
         let brief = try await reader.researchBrief(matching: query, limit: min(4, limits.maxResults), scope: scope)
         try check(epoch)
         if let query {
-            let found = try await reader.researchMemory.relevant(
-                to: query, paperID: scopePaperID, shelfID: scopeShelfID, scope: scope, state: reader.state,
-                excluding: reader.pendingImportIDs,
-                lexicalWeight: reader.implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: scopeShelfID),
-                semanticWeight: reader.implicitFeedbackProfile.semanticWeightMultiplier(shelfID: scopeShelfID))
-            try check(epoch)
-            let effective = try await reader.effectiveSleepMemory(
-                question: query, paperID: scopePaperID, recalled: found, scope: scope)
+            let effective = try await recallEffectiveMemory(
+                question: query, paperID: scopePaperID, shelfID: scopeShelfID, scope: scope,
+                excluding: reader.pendingImportIDs, beforeSleepValidation: { try self.check(epoch) })
             try check(epoch)
             entries = effective.entries
             let origins = ResearchMemoryOrigins(state: reader.state, excluding: reader.pendingImportIDs)
-            var versions = ChatSourceVersions()
-            for source in effective.sources { versions.include(source) }
+            var versions = ChatSourceVersions(memories: effective.sources)
             for memory in effective.originals.prefix(max(0, limits.maxResults)) {
                 guard let origin = origins.resolve(memory) else { continue }
                 let paperID: UUID? = if case .paper(let id) = origin { id } else { nil }
@@ -856,11 +795,11 @@ extension LibraryAgent {
                     }
                 records.append(
                     .init(
-                        memoryID: memory.id, revision: memory.revisionFingerprint, paperID: paperID,
-                        sourceTurnID: ["library_reader", "paper_discussion"].contains(source) ? memory.sourceID : nil,
-                        sourceNoteID: source == "personal_note_hypothesis" ? memory.sourceID : nil, origin: source,
+                        memoryID: memory.id, revision: memory.revisionFingerprint, origin: source,
                         status: memory.userEdited ? "user_edited" : "ai_unverified",
-                        text: String(memory.text.prefix(400))))
+                        text: String(memory.text.prefix(400)), paperID: paperID,
+                        sourceTurnID: ["library_reader", "paper_discussion"].contains(source) ? memory.sourceID : nil,
+                        sourceNoteID: source == "personal_note_hypothesis" ? memory.sourceID : nil))
             }
             guard versions.isCurrent(in: reader.state, excluding: reader.pendingImportIDs) else {
                 throw ReaderError.message("长期记忆刚刚更新，请重新检索。")
@@ -872,14 +811,6 @@ extension LibraryAgent {
         }
         guard reader.isResearchBriefCurrent(brief) else {
             throw ReaderError.message("研究简报的来源刚刚更新，请重新检索。")
-        }
-        var overviewState = reader.state
-        switch scope {
-        case .library: break
-        case .paper(let id):
-            overviewState.papers = overviewState.papers.filter { $0.id == id }
-        case .shelf(let id):
-            overviewState.papers = overviewState.papers.filter { reader.state.paperShelfIDs[$0.id.uuidString] == id }
         }
         let overview = ResearchOverview(state: overviewState, excluding: reader.pendingImportIDs)
         var topics = brief.topics

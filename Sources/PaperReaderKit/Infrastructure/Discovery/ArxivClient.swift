@@ -26,8 +26,7 @@ extension PaperDiscovery {
         throw ReaderError.message("此服务不支持相关论文推荐。")
     }
     public func search(_ query: String, limit: Int) async throws -> [PaperCandidate] {
-        guard limit > 0 else { return [] }
-        return Array(try await search(query).prefix(limit))
+        limit > 0 ? Array(try await search(query).prefix(limit)) : []
     }
     public func structuredContent(_ candidate: PaperCandidate) async throws -> [TextBlock]? { nil }
     public func downloadPublication(_ candidate: PaperCandidate) async throws -> DownloadedPublication {
@@ -51,9 +50,8 @@ public struct DownloadedPublication: Sendable {
 public actor ArxivClient: PaperDiscovery {
     private let transport: any HTTPTransport
     private let metadataRequests: ArxivMetadataRequests
-    public init() {
-        self.init(transport: NetworkTransport(), metadataRequests: .shared)
-    }
+
+    public init() { self.init(transport: NetworkTransport(), metadataRequests: .shared) }
     public init(transport: any HTTPTransport) {
         self.init(transport: transport, metadataRequests: ArxivMetadataRequests())
     }
@@ -61,6 +59,7 @@ public actor ArxivClient: PaperDiscovery {
         self.transport = transport
         self.metadataRequests = metadataRequests
     }
+
     public func downloadPublication(_ candidate: PaperCandidate) async throws -> DownloadedPublication {
         guard let candidate = Self.verified(candidate) else { throw ReaderError.message("论文下载来源无效。") }
         // Search normally returns a version. Resolve older unversioned candidates before either download.
@@ -69,14 +68,13 @@ public actor ArxivClient: PaperDiscovery {
             pinned = candidate
         } else {
             let identifier = String(URL(string: candidate.id)!.path.dropFirst(5))
-            var components = URLComponents(string: "https://export.arxiv.org/api/query")!
-            components.queryItems = [.init(name: "id_list", value: identifier)]
+            guard let url = DiscoveryHTTP.url("https://export.arxiv.org/api/query", query: [("id_list", identifier)])
+            else { throw ArxivQueryError.invalidQuery }
             do {
-                let results = try await metadata(components)
+                let results = try await metadataRequests.results(for: url, using: transport, searchKey: nil, limit: 40)
                 guard results.count == 1, let result = results.first,
                     let resolved = Self.versionedIdentifier(result.id),
-                    resolved.replacingOccurrences(of: #"v[1-9][0-9]*$"#, with: "", options: .regularExpression)
-                        == identifier
+                    DiscoveryHTTP.stripArxivVersion(resolved) == identifier
                 else { throw ReaderError.message("无法确认论文版本，请重新查找。") }
                 pinned = result
             } catch let error as ArxivQueryError where error.allowsMetadataFallback {
@@ -92,21 +90,18 @@ public actor ArxivClient: PaperDiscovery {
                 for: URLRequest(url: sourceURL), maximumBytes: 50_000_000)
             defer { try? FileManager.default.removeItem(at: file) }
             try Task.checkCancellation()
-            guard response.statusCode == 200, Self.trustedOrigin(response.url),
-                response.url?.path == sourceURL.path
+            guard response.statusCode == 200, Self.trustedOrigin(response.url), response.url?.path == sourceURL.path
             else { throw ReaderError.message("此版本没有可用的 TeX 源码包。") }
             // The mapping retains the downloaded bytes after unlink, until import finishes or fails.
             let data = try Data(contentsOf: file, options: .alwaysMapped)
-            guard TeXArchive.looksLikeSource(data)
-            else { throw ReaderError.message("此版本没有可用的 TeX 源码包。") }
+            guard TeXArchive.looksLikeSource(data) else { throw ReaderError.message("此版本没有可用的 TeX 源码包。") }
             archive = data
         } catch {
-            try Task.checkCancellation()
-            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            try DiscoveryHTTP.rethrowIfCancelled(error)
             notice = "TeX 源码包未能获取；重排时将尝试同版本 HTML；原版 PDF 仍可阅读。"
         }
-        let pdf = try await download(pinned)
-        return DownloadedPublication(pdfURL: pdf, candidate: pinned, texArchive: archive, sourceNotice: notice)
+        return DownloadedPublication(
+            pdfURL: try await download(pinned), candidate: pinned, texArchive: archive, sourceNotice: notice)
     }
 
     public static func versionedIdentifier(_ id: String) -> String? {
@@ -119,6 +114,7 @@ public actor ArxivClient: PaperDiscovery {
         else { return nil }
         return value
     }
+
     public func structuredContent(_ candidate: PaperCandidate) async throws -> [TextBlock]? {
         guard let candidate = Self.verified(candidate), let source = URL(string: candidate.id),
             source.path.range(of: #"v[1-9][0-9]*$"#, options: .regularExpression) != nil,
@@ -129,37 +125,28 @@ public actor ArxivClient: PaperDiscovery {
         guard response.statusCode == 200, response.url == url else { return nil }
         return try await HTMLPaperParser(transport: transport).parse(data, at: url)
     }
-    public func search(_ query: String) async throws -> [PaperCandidate] {
-        try await search(query, limit: 8)
-    }
+
+    public func search(_ query: String) async throws -> [PaperCandidate] { try await search(query, limit: 8) }
 
     public func search(_ query: String, limit: Int) async throws -> [PaperCandidate] {
         let limit = min(limit, 40)
         guard limit > 0 else { return [] }
-        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return [] }
-        let words = clean.split { !$0.isLetter && !$0.isNumber }.prefix(16)
+        let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split { !$0.isLetter && !$0.isNumber }.prefix(16)
         guard !words.isEmpty else { return [] }
         guard words.reduce(0, { $0 + $1.utf8.count }) <= 4_096 else { throw ArxivQueryError.invalidQuery }
         let searchQuery = words.map { "all:\"\($0)\"" }.joined(separator: " AND ")
-        var components = URLComponents(string: "https://export.arxiv.org/api/query")!
-        components.queryItems = [
-            .init(name: "search_query", value: searchQuery),
-            .init(name: "sortBy", value: "relevance"),
-            .init(name: "sortOrder", value: "descending"),
-            .init(name: "max_results", value: String(limit)),
-        ]
-        guard let url = components.url else { throw ArxivQueryError.invalidQuery }
+        guard
+            let url = DiscoveryHTTP.url(
+                "https://export.arxiv.org/api/query",
+                query: [
+                    ("search_query", searchQuery), ("sortBy", "relevance"), ("sortOrder", "descending"),
+                    ("max_results", String(limit)),
+                ])
+        else { throw ArxivQueryError.invalidQuery }
         return try await metadataRequests.results(
             for: url, using: transport, searchKey: searchQuery.lowercased(), limit: limit,
             doiQuery: words.joined(separator: " "))
-    }
-
-    private func metadata(_ components: URLComponents) async throws
-        -> [PaperCandidate]
-    {
-        guard let url = components.url else { throw ArxivQueryError.invalidQuery }
-        return try await metadataRequests.results(for: url, using: transport, searchKey: nil, limit: 40)
     }
 
     static func parseMetadata(_ data: Data) throws -> [PaperCandidate] {
@@ -175,6 +162,7 @@ public actor ArxivClient: PaperDiscovery {
         }
         return delegate.results
     }
+
     public func download(_ candidate: PaperCandidate) async throws -> URL {
         guard let candidate = Self.verified(candidate), let pdfURL = candidate.pdfURL else {
             throw ReaderError.message("论文下载来源无效。")
@@ -183,20 +171,11 @@ public actor ArxivClient: PaperDiscovery {
         let (file, response) = try await transport.downloadFile(for: URLRequest(url: pdfURL), maximumBytes: 50_000_000)
         defer { try? FileManager.default.removeItem(at: file) }
         try Task.checkCancellation()
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        guard response.statusCode == 200, Self.trustedOrigin(response.url), response.url?.path == pdfURL.path,
-            let prefix = try handle.read(upToCount: 1_024), prefix.range(of: Data("%PDF-".utf8)) != nil
-        else { throw ReaderError.message("全文下载失败或不是有效 PDF，可手动导入。") }
-        let target = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pdf")
-        do {
-            try FileManager.default.moveItem(at: file, to: target)
-            try Task.checkCancellation()
-            return target
-        } catch {
-            try? FileManager.default.removeItem(at: target)
-            throw error
+        guard response.statusCode == 200, Self.trustedOrigin(response.url), response.url?.path == pdfURL.path else {
+            throw ReaderError.message("全文下载失败或不是有效 PDF，可手动导入。")
         }
+        return try DiscoveryHTTP.moveVerifiedPDF(
+            from: file, verifyDocument: false, invalidMessage: "全文下载失败或不是有效 PDF，可手动导入。")
     }
 
     /// Only arXiv IDs and matching PDF paths can become import capabilities.
@@ -223,6 +202,7 @@ public actor ArxivClient: PaperDiscovery {
         else { return false }
         return true
     }
+
     public static func normalized(_ title: String) -> String {
         title.lowercased().filter { $0.isLetter || $0.isNumber }
     }
@@ -239,6 +219,7 @@ private final class FeedParser: NSObject, XMLParserDelegate {
     private var inEntry = false
     private var pdf: String?
     private var authors: [String] = []
+
     func parser(
         _ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?,
         attributes attributeDict: [String: String] = [:]
@@ -262,9 +243,11 @@ private final class FeedParser: NSObject, XMLParserDelegate {
             pdf = attributeDict["href"]
         }
     }
+
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if inEntry || current == "totalResults" { fields[current, default: ""] += string }
     }
+
     func parser(
         _ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?
     ) {
@@ -284,19 +267,18 @@ private final class FeedParser: NSObject, XMLParserDelegate {
                 return
             }
             guard let rawTitle = fields["title"], let rawPDF = pdf, var components = URLComponents(string: rawPDF),
-                ["http", "https"].contains(components.scheme ?? ""),
-                ["http", "https"].contains(source.scheme ?? "")
+                ["http", "https"].contains(components.scheme ?? ""), ["http", "https"].contains(source.scheme ?? "")
             else { return }
             components.scheme = "https"
             source.scheme = "https"
             guard let url = components.url, let sourceURL = source.url else { return }
-            let title = rawTitle.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             let candidate = PaperCandidate(
-                id: sourceURL.absoluteString, title: title, authors: authors.joined(separator: ", "),
+                id: sourceURL.absoluteString, title: DiscoveryHTTP.collapseWhitespace(rawTitle),
+                authors: authors.joined(separator: ", "),
                 year: String((fields["published"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(4)),
                 pdfURL: url, doi: fields["arxiv:doi"].flatMap(PaperCandidate.normalizedDOI), abstract: fields["summary"]
             )
-            if let candidate = ArxivClient.verified(candidate) { results.append(candidate) }
+            if let verified = ArxivClient.verified(candidate) { results.append(verified) }
         }
         current = ""
     }

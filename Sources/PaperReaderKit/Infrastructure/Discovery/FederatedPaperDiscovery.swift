@@ -13,9 +13,7 @@ public struct FederatedPaperDiscovery: PaperDiscovery {
     private let openAccess: IndexedOpenCopies
     private let sourceTimeout: Duration
 
-    public init() {
-        self.init(arxiv: ArxivClient(), transport: NetworkTransport())
-    }
+    public init() { self.init(arxiv: ArxivClient(), transport: NetworkTransport()) }
 
     init(arxiv: any PaperDiscovery, transport: any HTTPTransport, sourceTimeout: Duration = .seconds(12)) {
         self.arxiv = arxiv
@@ -24,9 +22,7 @@ public struct FederatedPaperDiscovery: PaperDiscovery {
         self.sourceTimeout = sourceTimeout
     }
 
-    public func search(_ query: String) async throws -> [PaperCandidate] {
-        try await search(query, limit: 8)
-    }
+    public func search(_ query: String) async throws -> [PaperCandidate] { try await search(query, limit: 8) }
 
     public func search(_ query: String, limit: Int) async throws -> [PaperCandidate] {
         try await discover(query, scope: .all, limit: limit).candidates
@@ -45,10 +41,8 @@ public struct FederatedPaperDiscovery: PaperDiscovery {
         let limit = min(40, limit)
         guard query.utf8.count <= 4_096 else { throw ReaderError.message("检索词过长，请缩短后重试。") }
         guard !query.isEmpty, limit > 0 else { return .init(candidates: []) }
+        if scope == .arxiv { return .init(candidates: try await arxiv.search(query, limit: limit)) }
 
-        if scope == .arxiv {
-            return .init(candidates: try await arxiv.search(query, limit: limit))
-        }
         return try await withThrowingTaskGroup(of: Response.self) { group in
             for source in scope.sources {
                 group.addTask {
@@ -56,17 +50,13 @@ public struct FederatedPaperDiscovery: PaperDiscovery {
                         let records = try await lookup(query, source: source, limit: limit, bounded: scope == .all)
                         return .hits(source, records)
                     } catch {
-                        try Task.checkCancellation()
-                        if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                            throw CancellationError()
-                        }
+                        try DiscoveryHTTP.rethrowIfCancelled(error)
                         return .unavailable(
                             source, error.localizedDescription,
                             canRefine: (error as? ArxivQueryError)?.canRefineQuery == true)
                     }
                 }
             }
-
             var hits: [PaperSearchSource: [PaperCandidate]] = [:]
             var failures: [PaperSearchSource: String] = [:]
             var canRefine = false
@@ -101,9 +91,9 @@ public struct FederatedPaperDiscovery: PaperDiscovery {
     {
         let search: @Sendable () async throws -> [PaperCandidate] = {
             switch source {
-            case .arxiv: return try await arxiv.search(query, limit: limit)
-            case .crossref: return try await indexes.crossref(query, limit: limit)
-            case .dblp: return try await indexes.dblp(query, limit: limit)
+            case .arxiv: try await arxiv.search(query, limit: limit)
+            case .crossref: try await indexes.crossref(query, limit: limit)
+            case .dblp: try await indexes.dblp(query, limit: limit)
             case .semanticScholar: throw ReaderError.message("相关论文推荐需要一篇起始论文。")
             }
         }
@@ -124,19 +114,19 @@ public struct FederatedPaperDiscovery: PaperDiscovery {
         let limit = min(40, limit)
         guard limit > 0 else { return [] }
         do {
-            let records: [PaperCandidate]
-            if let seed = sourceID.flatMap(ScholarlyIndexes.recommendationID) {
-                records = try await indexes.related(to: seed, limit: limit)
-            } else {
-                records = try await indexes.relatedByTitle(title, limit: limit)
-            }
+            let records =
+                if let seed = sourceID.flatMap(ScholarlyIndexes.recommendationID) {
+                    try await indexes.related(to: seed, limit: limit)
+                } else {
+                    try await indexes.relatedByTitle(title, limit: limit)
+                }
             return PaperDiscoveryRanking.merge([records], query: nil, limit: limit)
         } catch let error as ScholarlyIndexes.Failure {
-            let refine: Bool
-            switch error {
-            case .invalidQuery, .ambiguousTitle, .unknownSeed: refine = true
-            default: refine = false
-            }
+            let refine =
+                switch error {
+                case .invalidQuery, .ambiguousTitle, .unknownSeed: true
+                default: false
+                }
             throw FederatedSearchError(errorDescription: error.localizedDescription, canRefineQuery: refine)
         }
     }
@@ -151,7 +141,6 @@ public struct FederatedPaperDiscovery: PaperDiscovery {
     }
 
     public func structuredContent(_ candidate: PaperCandidate) async throws -> [TextBlock]? {
-        guard candidate.source == .arxiv else { return nil }
-        return try await arxiv.structuredContent(candidate)
+        candidate.source == .arxiv ? try await arxiv.structuredContent(candidate) : nil
     }
 }

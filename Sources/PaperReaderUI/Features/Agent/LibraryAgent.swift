@@ -61,8 +61,7 @@ public final class LibraryAgent: ReaderAgentBase {
 
     public func restorePersistedTurnsIfEmpty() {
         guard turns.isEmpty, let data = try? Data(contentsOf: sessionFileURL),
-            let saved = try? JSONDecoder().decode([PersistedTurn].self, from: data),
-            !saved.isEmpty
+            let saved = try? JSONDecoder().decode([PersistedTurn].self, from: data), !saved.isEmpty
         else { return }
         let recent = Array(saved.suffix(20))
         turns = recent.map { item in
@@ -71,37 +70,31 @@ public final class LibraryAgent: ReaderAgentBase {
             turn.answer = item.answer
             return turn
         }
-        // Rebuild plain user/assistant history pairs (without provider-specific tool signatures)
-        // so follow-up questions after an app restart retain conversational context.
-        history = recent.suffix(max(0, limits.maxHistoryTurns)).map { item in
-            [
-                AgentMessage(role: "user", content: item.question),
-                AgentMessage(role: "assistant", content: item.answer),
-            ]
+        history = recent.suffix(max(0, limits.maxHistoryTurns)).map {
+            [AgentMessage(role: "user", content: $0.question), AgentMessage(role: "assistant", content: $0.answer)]
         }
         historySettings = reader.modelSettings
     }
 
     private func persistCompletedTurns() {
-        let completed: [PersistedTurn] = turns.suffix(20).compactMap { turn -> PersistedTurn? in
-            let answer = turn.answer.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !answer.isEmpty, turn.error == nil, !turn.isCancelled,
+        let completed: [PersistedTurn] = turns.suffix(20).compactMap { turn in
+            guard !turn.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                turn.error == nil, !turn.isCancelled,
                 ReaderPreference.permitsRecall(turn.question),
                 ResearchMemory.permitsConversationHistory(for: turn.question)
             else { return nil }
             return PersistedTurn(id: turn.id, question: turn.question, answer: turn.answer)
         }
-        let dir = sessionFileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: sessionFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if completed.isEmpty {
             try? FileManager.default.removeItem(at: sessionFileURL)
-        } else if let data = try? JSONEncoder().encode(completed) {
+        } else if let data = try? Self.jsonEncoder.encode(completed) {
             try? data.write(to: sessionFileURL, options: .atomic)
         }
     }
 
     var followUpCard: AgentCard? { followUpCardID.flatMap { card($0) } }
-
     var activeTurn: AgentTurn? { turns.last.flatMap { $0.id == activeTurnID ? $0 : nil } }
 
     var pendingClarificationTurnID: UUID? {
@@ -119,18 +112,11 @@ public final class LibraryAgent: ReaderAgentBase {
     }
 
     func clearFollowUp() { followUpCardID = nil }
-
-    func markPendingRetry(for turnID: UUID) {
-        pendingRetryTurnID = turnID
-    }
+    func markPendingRetry(for turnID: UUID) { pendingRetryTurnID = turnID }
 
     public func togglePinnedPaper(_ id: UUID) {
         guard !isRunning, reader.state.papers.contains(where: { $0.id == id }) else { return }
-        if let index = pinnedPaperIDs.firstIndex(of: id) {
-            pinnedPaperIDs.remove(at: index)
-        } else if pinnedPaperIDs.count < 6 {
-            pinnedPaperIDs.append(id)
-        }
+        Self.togglePinnedID(id, in: &pinnedPaperIDs, limit: 6)
     }
 
     public func clearPinnedPapers() { pinnedPaperIDs.removeAll() }
@@ -139,8 +125,7 @@ public final class LibraryAgent: ReaderAgentBase {
         for turn in turns.reversed() {
             for result in turn.presentedResults {
                 guard let root = turn.cards.first(where: { $0.id == result.id }) else { continue }
-                if root.id == id { return card(id) }
-                if root.alternateVersionIDs.contains(id) { return card(id) }
+                if root.id == id || root.alternateVersionIDs.contains(id) { return card(id) }
             }
         }
         return nil
@@ -171,8 +156,7 @@ public final class LibraryAgent: ReaderAgentBase {
 
     static func permitsAutoImport(in question: String?) -> Bool {
         guard let question, !question.isEmpty else { return false }
-        return autoImportIntentRegex.firstMatch(
-            in: question, range: NSRange(question.startIndex..., in: question)) != nil
+        return autoImportIntentRegex.hasMatch(in: question)
     }
 
     public func send(_ question: String, referencing cardID: UUID? = nil) {
@@ -182,13 +166,12 @@ public final class LibraryAgent: ReaderAgentBase {
     private func send(_ question: String, referencing cardID: UUID?, respondsToClarification: Bool) {
         let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isRunning, !question.isEmpty else { return }
+        let permitsRecall = ReaderPreference.permitsRecall(question)
         var reference = cardID.flatMap { presentedCard($0) }
-        if !ReaderPreference.permitsRecall(question),
-            reference?.readingNoteID != nil || reference?.researchMemoryID != nil
-        {
+        if !permitsRecall, reference?.readingNoteID != nil || reference?.researchMemoryID != nil {
             reference = nil
         }
-        if cardID != nil && reference == nil && ReaderPreference.permitsRecall(question) { return }
+        if cardID != nil && reference == nil && permitsRecall { return }
         if reference?.kind == .onlineCandidate, let paperID = reference?.paperID { paperRegistry.insert(paperID) }
         if let id = reference?.readingNoteID, let paperID = reference?.paperID {
             guard let note = reader.referencedReadingNote(id: id, paperID: paperID, includeArchived: false),
@@ -203,7 +186,7 @@ public final class LibraryAgent: ReaderAgentBase {
         }
         let staleSources = forgetStaleSourceContext()
         let clarificationID =
-            ReaderPreference.permitsRecall(question) && !staleSources && cardID == nil && respondsToClarification
+            permitsRecall && !staleSources && cardID == nil && respondsToClarification
             ? pendingClarificationTurnID : nil
         let previous = clarificationID == nil ? nil : turns.last
         let clarification = previous?.clarification
@@ -221,9 +204,7 @@ public final class LibraryAgent: ReaderAgentBase {
         turn.referencedCardID = cardID
         turn.referencedCardTitle = reference?.displayTitle
         if let clarificationID { updateTurn(clarificationID) { $0.clarification?.reply = question } }
-        let scopeShelfID =
-            reference?.paperID.flatMap { reader.state.shelfID(for: $0) }
-            ?? reader.activeShelfID
+        let scopeShelfID = reference?.paperID.flatMap { reader.state.shelfID(for: $0) } ?? reader.activeShelfID
         let explicitRetryTurn = pendingRetryTurnID.flatMap { id in turns.first { $0.id == id } }
         let isExplicitRetry = pendingRetryTurnID != nil
         pendingRetryTurnID = nil
@@ -231,13 +212,9 @@ public final class LibraryAgent: ReaderAgentBase {
         lastInjectedLessonIDs = []
         if let comparedTurn = explicitRetryTurn ?? turns.last {
             evaluateTurnRetryFeedback(
-                previousQuestion: comparedTurn.question,
-                previousError: comparedTurn.error,
-                currentQuestion: question,
-                isExplicitRetry: isExplicitRetry,
-                shelfID: scopeShelfID,
-                turnID: turn.id,
-                previousInjectedLessonIDs: previousInjectedLessonIDs)
+                previousQuestion: comparedTurn.question, previousError: comparedTurn.error,
+                currentQuestion: question, isExplicitRetry: isExplicitRetry,
+                shelfID: scopeShelfID, turnID: turn.id, previousInjectedLessonIDs: previousInjectedLessonIDs)
         }
         turns.append(turn)
         followUpCardID = nil
@@ -260,29 +237,14 @@ public final class LibraryAgent: ReaderAgentBase {
         isRunning = true
         activeTurnID = turn.id
         let currentEpoch = epoch
-        let request: AgentNoteRequest?
-        if wantsNote {
-            let target = reference?.paperID ?? reader.selectedPaperID
-            request = AgentNoteRequest(
-                id: turn.id, instruction: question, openedPaper: reader.selectedPaperID, target: target,
-                scope: target.flatMap { try? reader.discussionNoteScope(for: $0) })
-        } else {
-            request = nil
-        }
-        let seed: AgentRecommendationSeed?
-        if let reference, reference.kind == .onlineCandidate {
-            seed = .init(title: reference.title, sourceID: reference.sourceURL?.absoluteString)
-        } else if let paper = reference?.paperID.flatMap({ id in reader.state.papers.first { $0.id == id } })
-            ?? (reader.selectedSection == "library" ? reader.paper : nil)
-        {
-            paperRegistry.insert(paper.id)
-            let seedID =
-                paper.bibliographic?.doi ?? paper.bibliographic?.arxivID ?? paper.sourceURL
-                ?? paper.onlineSource?.candidateID
-            seed = .init(title: paper.title, sourceID: seedID)
-        } else {
-            seed = nil
-        }
+        let noteTarget = reference?.paperID ?? reader.selectedPaperID
+        let request: AgentNoteRequest? =
+            wantsNote
+            ? AgentNoteRequest(
+                id: turn.id, instruction: question, openedPaper: reader.selectedPaperID, target: noteTarget,
+                scope: noteTarget.flatMap { try? reader.discussionNoteScope(for: $0) })
+            : nil
+        let seed = resolveRecommendationSeed(reference: reference)
         runTask = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -310,26 +272,39 @@ public final class LibraryAgent: ReaderAgentBase {
         }
     }
 
+    private func resolveRecommendationSeed(reference: AgentCard?) -> AgentRecommendationSeed? {
+        if let reference, reference.kind == .onlineCandidate {
+            return .init(title: reference.title, sourceID: reference.sourceURL?.absoluteString)
+        }
+        guard
+            let paper = reference?.paperID.flatMap({ id in reader.state.papers.first { $0.id == id } })
+                ?? (reader.selectedSection == "library" ? reader.paper : nil)
+        else { return nil }
+        paperRegistry.insert(paper.id)
+        let seedID =
+            paper.bibliographic?.doi ?? paper.bibliographic?.arxivID ?? paper.sourceURL
+            ?? paper.onlineSource?.candidateID
+        return .init(title: paper.title, sourceID: seedID)
+    }
+
     private static func userMessage(
         _ question: String, reference: AgentCard?, pinnedPapers: [Paper] = [], previous: AgentTurn?
     ) throws -> String {
-        var result = question
-        result += Self.formatPinnedPapersSection(
-            papers: pinnedPapers,
-            header: "读者通过 @ 显式选定对比或参考的本地论文（已登记 paper_id，可直接调用 read_paper 核对原页）：")
+        let result =
+            question
+            + Self.formatPinnedPapersSection(
+                papers: pinnedPapers,
+                header: "读者通过 @ 显式选定对比或参考的本地论文（已登记 paper_id，可直接调用 read_paper 核对原页）：")
         if let reference {
-            var record = [
+            let record: [String: String] = [
                 "result_id": reference.id.uuidString, "title": String(reference.title.prefix(300)),
-                "excerpt": String(reference.excerpt.prefix(1400)),
-            ]
-            record["paper_id"] = reference.paperID?.uuidString
-            record["candidate_id"] = reference.canAttemptDownload ? reference.candidateID : nil
-            record["import_status"] = reference.toolImportStatus
-            record["source"] = reference.sourceName
-            record["source_page"] = reference.sourcePage.map(String.init)
-            record["block_id"] = reference.blockID?.uuidString
-            record["reading_note_id"] = reference.readingNoteID?.uuidString
-            let data = try JSONEncoder().encode(record)
+                "excerpt": String(reference.excerpt.prefix(1400)), "paper_id": reference.paperID?.uuidString,
+                "candidate_id": reference.canAttemptDownload ? reference.candidateID : nil,
+                "import_status": reference.toolImportStatus, "source": reference.sourceName,
+                "source_page": reference.sourcePage.map(String.init), "block_id": reference.blockID?.uuidString,
+                "reading_note_id": reference.readingNoteID?.uuidString,
+            ].compactMapValues { $0 }
+            let data = try Self.jsonEncoder.encode(record)
             return result + "\n\n读者选中的结果（资料）：\n" + String(decoding: data, as: UTF8.self)
         }
         if let previous, let clarification = previous.clarification {
@@ -396,9 +371,7 @@ public final class LibraryAgent: ReaderAgentBase {
     public func open(cardID: UUID) -> Bool {
         guard let card = card(cardID), canOpen(card), let id = card.paperID else { return false }
         let opened: Bool
-        if let noteID = card.readingNoteID,
-            let note = reader.referencedReadingNote(id: noteID, paperID: id)
-        {
+        if let noteID = card.readingNoteID, let note = reader.referencedReadingNote(id: noteID, paperID: id) {
             if reader.selectedPaperID != id { reader.select(id) }
             reader.openReadingNote(note)
             opened = reader.requestedReadingNote == noteID
@@ -415,37 +388,28 @@ public final class LibraryAgent: ReaderAgentBase {
         return opened
     }
 
-    private func pruneHistory(referencingIDs ids: Set<UUID>) {
-        guard !ids.isEmpty, !history.isEmpty else { return }
-        let tokens = ids.map(\.uuidString)
-        history.removeAll { turn in
-            turn.contains { message in
-                if let content = message.content, tokens.contains(where: { content.contains($0) }) {
-                    return true
-                }
-                if let calls = message.toolCalls,
-                    calls.contains(where: { call in tokens.contains(where: { call.function.arguments.contains($0) }) })
-                {
-                    return true
-                }
-                return false
-            }
-        }
+    private func pruneHistory(where shouldRemove: (AgentMessage) -> Bool) {
+        guard !history.isEmpty else { return }
+        history.removeAll { $0.contains(where: shouldRemove) }
     }
 
-    private func appendContextChangeNote(_ note: String) {
-        if !pendingContextChangeNotes.contains(note) {
-            pendingContextChangeNotes.append(note)
+    private func pruneHistory(referencingIDs ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let tokens = ids.map(\.uuidString)
+        pruneHistory { message in
+            (message.content.map { content in tokens.contains { content.contains($0) } } ?? false)
+                || (message.toolCalls?.contains { call in tokens.contains { call.function.arguments.contains($0) } }
+                    ?? false)
         }
     }
 
     private func pruneHistory(matchingTools toolNames: Set<String>) {
-        guard !toolNames.isEmpty, !history.isEmpty else { return }
-        history.removeAll { turn in
-            turn.contains { message in
-                message.toolCalls?.contains { toolNames.contains($0.function.name) } == true
-            }
-        }
+        guard !toolNames.isEmpty else { return }
+        pruneHistory { $0.toolCalls?.contains { toolNames.contains($0.function.name) } == true }
+    }
+
+    private func appendContextChangeNote(_ note: String) {
+        if !pendingContextChangeNotes.contains(note) { pendingContextChangeNotes.append(note) }
     }
 
     private func forgetStaleSourceContext() -> Bool {
@@ -454,34 +418,20 @@ public final class LibraryAgent: ReaderAgentBase {
             !versions.isCurrent(in: reader.state, excluding: reader.pendingImportIDs)
                 || !reader.canReplayResearchMemory(versions)
         {
-            // Safety invariant: deleted or edited memories/notes must never be replayed to the model.
-            let staleIDs = versions.memoryIDs.union(versions.noteIDs)
-            pruneHistory(referencingIDs: staleIDs)
-            pruneHistory(matchingTools: [
-                AgentToolName.researchOverview.rawValue,
-                AgentToolName.searchReadingNotes.rawValue,
-                AgentToolName.proposeMemory.rawValue,
-                AgentToolName.proposeResearchQuestion.rawValue,
-                AgentToolName.reviseMemory.rawValue,
-                AgentToolName.forgetMemory.rawValue,
-            ])
-            let staleMemoryPrefixes = ["个人研究背景（仅供参考）：", "可用研究记忆 ID"]
-            history.removeAll { turn in
-                turn.contains { message in
-                    guard message.role == "user", let content = message.content else { return false }
-                    return staleMemoryPrefixes.contains { content.contains($0) }
-                }
+            pruneHistory(referencingIDs: versions.memoryIDs.union(versions.noteIDs))
+            pruneHistory(matchingTools: Self.memoryGatedToolNames)
+            let prefixes = ["个人研究背景（仅供参考）：", "可用研究记忆 ID"]
+            pruneHistory { message in
+                message.role == "user"
+                    && (message.content.map { content in prefixes.contains { content.contains($0) } } ?? false)
             }
-            self.recalledSources = nil
+            recalledSources = nil
             lastResearchBrief = nil
             appendContextChangeNote("部分已引用的研究记忆或笔记刚刚更新，涉及旧记录的结论请以最新检索为准。")
             stale = true
         }
         if let lastResearchBrief, !reader.isResearchBriefCurrent(lastResearchBrief) {
-            pruneHistory(matchingTools: [
-                AgentToolName.researchOverview.rawValue,
-                AgentToolName.listLibrary.rawValue,
-            ])
+            pruneHistory(matchingTools: [AgentToolName.researchOverview.rawValue, AgentToolName.listLibrary.rawValue])
             self.lastResearchBrief = nil
             appendContextChangeNote("书库结构或研究概览已更新，如需最新书架与馆藏统计请重新查询。")
             stale = true
@@ -505,12 +455,6 @@ public final class LibraryAgent: ReaderAgentBase {
         if recalledSources == nil { recalledSources = versions } else { recalledSources?.include(versions) }
     }
 
-    private func remember(_ note: ReadingNote) {
-        var versions = ChatSourceVersions()
-        versions.include(note)
-        remember(versions)
-    }
-
     private func checkSourceContext() throws {
         let paperID = activeTurn?.referencedCardID.flatMap { card($0)?.paperID } ?? reader.selectedPaperID
         if forgetStaleSourceContext() || !reader.preferenceScopeIsCurrent(recalledSources, paperID: paperID) {
@@ -522,9 +466,8 @@ public final class LibraryAgent: ReaderAgentBase {
         guard let id = card.paperID, reader.state.papers.contains(where: { $0.id == id }),
             card.sourcePage != nil || card.blockID != nil || card.readingNoteID != nil
         else { return nil }
-        if let id = card.readingNoteID {
-            guard let paperID = card.paperID,
-                let note = reader.referencedReadingNote(id: id, paperID: paperID, includeArchived: false),
+        if let noteID = card.readingNoteID {
+            guard let note = reader.referencedReadingNote(id: noteID, paperID: id, includeArchived: false),
                 note.modifiedAt == card.noteModifiedAt
             else { return nil }
         }
@@ -564,6 +507,42 @@ public final class LibraryAgent: ReaderAgentBase {
         }
     }
 
+    private func buildTurnDirectives(
+        ownQuestion: String, reference: AgentCard?, organization: Set<String>, noteRequest: AgentNoteRequest?
+    ) -> [String] {
+        var directives: [String] = []
+        if !ReaderPreference.declaredClauses(in: ownQuestion).isEmpty {
+            directives.append("读者明确表达长期回答偏好时，可用 remember_preference 原样引用本轮声明，随后继续回答；本轮任务与工具权限仍由当前请求决定。")
+        }
+        if !organization.isEmpty {
+            directives.append(
+                "整理时用 list_library 分页查看书架与论文，按 next_offset 取齐再归类。同名或范围不明时先 ask_user。已登记目标可直接复用，新书架用 create_shelf，按目标书架批量 move_papers；从书架移出用 unfiled。删论文用 prepare_delete_paper 展示待确认卡，读者在窗口确认后才会永久删除。移除书架保留其中全部论文。本地文件用 prepare_local_import 打开文件选择卡。"
+            )
+            if let id = reference == nil ? reader.paper?.id : reference?.paperID,
+                reader.state.papers.contains(where: { $0.id == id })
+            {
+                paperRegistry.insert(id)
+                directives.append("读者选中的本地论文 paper_id 为 \(id.uuidString)。")
+            }
+        }
+        if let request = noteRequest {
+            if CloseReadingIntent.isRequested(request.instruction) {
+                directives.append("这是全文精读请求。单独调用 close_read_paper，使用已登记的目标论文 ID。")
+            } else {
+                directives.append(
+                    "读者已委托写笔记。先充分核对原文，再单独调用 create_reading_note，用结构化 Markdown 整理讨论，严格区分论文原文事实与综合推断。单篇笔记在 sources 中给出 1–8 处已登记摘录；多篇对比笔记在 sources 中给出最多 12 处摘录，覆盖主论文及每一篇参与对比的论文，每处 quote 逐字引自对应 result_id 的原文。多篇对比写笔记时不限定阅读页数，应完整核对每篇论文的正文主要内容：跳过 Related Work（相关工作）节，通过 search_library 或并行 read_paper 细读引言/问题定义、核心方法、实验设置与结果、最后总结与局限，关键公式或实验细节在正文缺失时必要时再读附录（禁止只读第 1 页就匆忙写表或大面积填「原文未提及」）。笔记应包含：核心结论与演进脉络、结构化对比矩阵表、分维度深度剖析（标明论文标题与页码）、跨论文分歧与可延续研究问题。引用既有笔记时用 search_reading_notes 取回 result_id 和逐字摘录，写入 citations，在 markdown 对应位置标上 {{cite:1}} 等。"
+                )
+            }
+            if let id = request.target, let doc = reader.state.papers.first(where: { $0.id == id }) {
+                paperRegistry.insert(id)
+                let firstPage = reader.selectedPaperID == id && reader.mode == "original" ? reader.visiblePage + 1 : 1
+                directives.append(
+                    "本轮目标论文的登记 paper_id 为 \(id.uuidString)，共有 \(doc.pageCount) 个 PDF 原页，可从第 \(firstPage) 页核对。")
+            }
+        }
+        return directives
+    }
+
     private func run(
         _ question: String, turnID: UUID, epoch: UUID, noteRequest: AgentNoteRequest?, reference: AgentCard?,
         seed: AgentRecommendationSeed?, organization: Set<String>
@@ -587,9 +566,6 @@ public final class LibraryAgent: ReaderAgentBase {
             updateTurn(turnID) { $0.answer = localReply }
             return
         }
-        // A private turn temporarily detaches the replay buffer. Its completion or cancellation
-        // must not erase the reader’s earlier conversation or inject this exchange into later turns.
-        // `reset()` advances the session, while `cancel()` leaves it intact so cancellation restores.
         let detached = useMemory ? nil : (history, historySettings, recalledSources, lastResearchBrief)
         let session = sessionID
         defer {
@@ -599,24 +575,17 @@ public final class LibraryAgent: ReaderAgentBase {
             }
         }
         let overrides = reader.overriddenPreferences(for: ownQuestion, paperID: paperID)
-        if !useMemory || !reader.preferenceScopeIsCurrent(recalledSources, paperID: paperID)
+        let resetBrief =
+            !useMemory || !reader.preferenceScopeIsCurrent(recalledSources, paperID: paperID)
             || reader.historyUsesOverrides(recalledSources, aspects: overrides)
-        {
-            recalledSources = nil
-            lastResearchBrief = nil
-            history.removeAll()
-        }
+        if resetBrief { lastResearchBrief = nil }
         let settings = reader.modelSettings
         let key = try await reader.modelKey(for: settings)
         guard !key.isEmpty, !settings.model.isEmpty else { throw ReaderError.message("请先在设置中填写模型名称并保存 API Key。") }
-        // Tool transcripts may contain provider- and model-specific signed continuations.
-        if historySettings?.baseURL != settings.baseURL || historySettings?.model != settings.model
+        let settingsChanged =
+            historySettings?.baseURL != settings.baseURL || historySettings?.model != settings.model
             || historySettings?.credentialID != settings.credentialID
-        {
-            history.removeAll()
-            recalledSources = nil
-        }
-        if recalledSources?.permitsHistory == false {
+        if resetBrief || settingsChanged || recalledSources?.permitsHistory == false {
             history.removeAll()
             recalledSources = nil
         }
@@ -626,13 +595,12 @@ public final class LibraryAgent: ReaderAgentBase {
                 let note = reader.referencedReadingNote(id: id, paperID: paperID, includeArchived: false),
                 note.modifiedAt == version
             else { throw ReaderError.message("这条阅读笔记刚刚更新，请重新提问。") }
-            remember(note)
+            remember(ChatSourceVersions(note: note))
         }
         historySettings = settings
         updateTurn(turnID) { $0.suppliedPreferences = ChatSourceVersions() }
         let shelfID = paperID.flatMap { reader.state.paperShelfIDs[$0.uuidString] } ?? reader.activeShelfID
-        let proceduralShelfID =
-            reference?.paperID.flatMap { reader.state.shelfID(for: $0) } ?? reader.activeShelfID
+        let proceduralShelfID = reference?.paperID.flatMap { reader.state.shelfID(for: $0) } ?? reader.activeShelfID
         let shouldRecallMemory =
             organization.isEmpty
             && reader.state.memories.contains(where: { !$0.deleted && !$0.isResponsePreference })
@@ -642,216 +610,113 @@ public final class LibraryAgent: ReaderAgentBase {
             overrides: overrides, scope: nil, includeMemory: shouldRecallMemory,
             includeProceduralHints: organization.isEmpty, filterLiveMemories: false,
             memoryHeader: "个人研究背景（仅供参考）：\n")
-        let versions = prepared.versions
         var personalContext = prepared.personalContext
         if !pendingContextChangeNotes.isEmpty {
-            let changeNotice = "（上下文增量变更：" + pendingContextChangeNotes.joined(separator: "；") + "）"
+            let notice = "（上下文增量变更：" + pendingContextChangeNotes.joined(separator: "；") + "）"
             pendingContextChangeNotes.removeAll()
-            personalContext = personalContext.isEmpty ? changeNotice : personalContext + "\n" + changeNotice
+            personalContext = personalContext.isEmpty ? notice : personalContext + "\n" + notice
         }
-        // Keep `Self.instructions` byte-for-byte static across turns to protect server-side KV
-        // Prefix Cache; dynamic per-turn directives and paper IDs travel with the user message.
-        var turnDirectives: [String] = []
-        if !ReaderPreference.declaredClauses(in: ownQuestion).isEmpty {
-            turnDirectives.append("读者明确表达长期回答偏好时，可用 remember_preference 原样引用本轮声明，随后继续回答；本轮任务与工具权限仍由当前请求决定。")
-        }
-        if !organization.isEmpty {
-            turnDirectives.append(
-                "整理时用 list_library 分页查看书架与论文，按 next_offset 取齐再归类。同名或范围不明时先 ask_user。已登记目标可直接复用，新书架用 create_shelf，按目标书架批量 move_papers；从书架移出用 unfiled。删论文用 prepare_delete_paper 展示待确认卡，读者在窗口确认后才会永久删除。移除书架保留其中全部论文。本地文件用 prepare_local_import 打开文件选择卡。"
-            )
-            if let id = reference == nil ? reader.paper?.id : reference?.paperID,
-                reader.state.papers.contains(where: { $0.id == id })
-            {
-                paperRegistry.insert(id)
-                turnDirectives.append("读者选中的本地论文 paper_id 为 \(id.uuidString)。")
-            }
-        }
-        if let request = noteRequest {
-            if CloseReadingIntent.isRequested(request.instruction) {
-                turnDirectives.append("这是全文精读请求。单独调用 close_read_paper，使用已登记的目标论文 ID。")
-            } else {
-                turnDirectives.append(
-                    "读者已委托写笔记。先充分核对原文，再单独调用 create_reading_note，用结构化 Markdown 整理讨论，严格区分论文原文事实与综合推断。单篇笔记在 sources 中给出 1–8 处已登记摘录；多篇对比笔记在 sources 中给出最多 12 处摘录，覆盖主论文及每一篇参与对比的论文，每处 quote 逐字引自对应 result_id 的原文。多篇对比写笔记时不限定阅读页数，应完整核对每篇论文的正文主要内容：跳过 Related Work（相关工作）节，通过 search_library 或并行 read_paper 细读引言/问题定义、核心方法、实验设置与结果、最后总结与局限，关键公式或实验细节在正文缺失时必要时再读附录（禁止只读第 1 页就匆忙写表或大面积填「原文未提及」）。笔记应包含：核心结论与演进脉络、结构化对比矩阵表、分维度深度剖析（标明论文标题与页码）、跨论文分歧与可延续研究问题。引用既有笔记时用 search_reading_notes 取回 result_id 和逐字摘录，写入 citations，在 markdown 对应位置标上 {{cite:1}} 等。"
-                )
-            }
-            if let id = request.target, let doc = reader.state.papers.first(where: { $0.id == id }) {
-                paperRegistry.insert(id)
-                let firstPage = reader.selectedPaperID == id && reader.mode == "original" ? reader.visiblePage + 1 : 1
-                turnDirectives.append(
-                    "本轮目标论文的登记 paper_id 为 \(id.uuidString)，共有 \(doc.pageCount) 个 PDF 原页，可从第 \(firstPage) 页核对。")
-            }
-        }
+        let turnDirectives = buildTurnDirectives(
+            ownQuestion: ownQuestion, reference: reference, organization: organization, noteRequest: noteRequest)
         let effectiveQuestion =
             turnDirectives.isEmpty
-            ? question
-            : question + "\n\n（本轮任务上下文：\n" + turnDirectives.joined(separator: "\n") + "）"
+            ? question : question + "\n\n（本轮任务上下文：\n" + turnDirectives.joined(separator: "\n") + "）"
         var explicitlyPresented = false
-        var didIncludePersonalContext = false
-        var didRecordRecall = false
-        var injectedLessonIDs: [UUID] = []
-        var invokedTools: Set<String> = []
-        var failedTools: Set<String> = []
-        var textCadence = AssistantDraftCadence()
-        var reasoningCadence = AssistantDraftCadence()
         var currentRoundThoughtIndex: Int?
-        let capturedVersions = versions
-        let capturedPersonalContext = personalContext
-        let recalledMemoryIDs = versions.memoryIDs
-        // Freeze the tool catalog for the entire turn so `tools` JSON remains byte-for-byte
-        // identical across tool rounds (preserving server-side KV Prompt Cache). Runtime guards
-        // in `execute(...)` continue to enforce registered IDs, cards and per-call preconditions.
-        let turnTools = self.availableToolNames(
-            for: noteRequest, canRecommend: seed != nil, organization: organization)
-        do {
-            try await AgentLoopRunner.run(
-                client: client, settings: settings, key: key, limits: limits,
-                instructions: Self.instructions, userQuestion: effectiveQuestion, personalContext: personalContext,
-                priorHistory: history,
-                availableTools: { turnTools },
-                beforeRequest: { @MainActor in
-                    try self.check(epoch)
-                    try self.checkSourceContext()
-                    textCadence = AssistantDraftCadence()
-                    reasoningCadence = AssistantDraftCadence()
-                    currentRoundThoughtIndex = nil
-                },
-                onPersonalContextIncluded: { @MainActor in
-                    guard !capturedPersonalContext.isEmpty else { return }
-                    if !didIncludePersonalContext {
-                        didIncludePersonalContext = true
-                        self.remember(capturedVersions)
-                        self.updateTurn(turnID) { $0.suppliedPreferences = capturedVersions }
-                        injectedLessonIDs = prepared.promotedLessonIDs
+        let capturedVersions = prepared.versions
+        let turnTools = availableToolNames(for: noteRequest, canRecommend: seed != nil, organization: organization)
+        lastInjectedLessonIDs = try await runAgentLoop(
+            client: client, settings: settings, key: key, limits: limits,
+            instructions: Self.instructions, userQuestion: effectiveQuestion,
+            personalContext: personalContext, promotedLessonIDs: prepared.promotedLessonIDs,
+            recalledMemoryIDs: { capturedVersions.memoryIDs }, priorHistory: history,
+            availableTools: { turnTools },
+            validateContext: {
+                try self.check(epoch)
+                try self.checkSourceContext()
+            },
+            onRoundStart: { currentRoundThoughtIndex = nil },
+            onFirstPersonalContext: {
+                self.remember(capturedVersions)
+                self.updateTurn(turnID) { $0.suppliedPreferences = capturedVersions }
+            },
+            onDraftText: { text in
+                if noteRequest == nil { try self.receiveDraft(text, turnID: turnID, epoch: epoch) }
+            },
+            onDraftReasoning: { thought in
+                guard self.epoch == epoch, self.activeTurnID == turnID else { return }
+                self.updateTurn(turnID) {
+                    currentRoundThoughtIndex = $0.upsertStreamingThinking(thought, at: currentRoundThoughtIndex)
+                }
+            },
+            onBudgetExceeded: {
+                try? self.check(epoch)
+                self.updateTurn(turnID) { $0.answer = "" }
+            },
+            onAssistantResponse: { response, isToolRound in
+                try self.check(epoch)
+                try self.checkSourceContext()
+                self.updateTurn(turnID) { turn in
+                    turn.finalizeProcess(response, thinkingIndex: currentRoundThoughtIndex, toolRound: isToolRound)
+                    if isToolRound, !turn.answer.isEmpty { turn.answer = "" }
+                }
+            },
+            executeBatch: { calls, currentMessages, loopState in
+                try await self.executeToolBatch(
+                    calls, currentMessages: currentMessages, turnID: turnID, epoch: epoch,
+                    noteRequest: noteRequest, seed: seed, organization: organization,
+                    proceduralShelfID: proceduralShelfID, explicitlyPresented: &explicitlyPresented,
+                    loopState: &loopState)
+            },
+            onCheckpoint: { current, prior, system in
+                try self.retainCompletedHistory(current, after: prior, system: system, epoch: epoch)
+            },
+            onFinalAnswer: { rawText, system, current, prior in
+                let turnEvidence: [Evidence] =
+                    (self.turns.first { $0.id == turnID }?.cards ?? []).enumerated().compactMap { idx, card in
+                        guard !card.excerpt.isEmpty else { return nil }
+                        return Evidence(
+                            id: "S\(idx + 1)", title: card.title, text: card.excerpt, paperID: card.paperID,
+                            blockID: card.blockID, sourcePage: card.sourcePage.map { $0 - 1 },
+                            readingNoteID: card.readingNoteID)
                     }
-                    try self.checkSourceContext()
-                    if !didRecordRecall, !recalledMemoryIDs.isEmpty {
-                        didRecordRecall = true
-                        self.reader.recordMemoryRecall(recalledMemoryIDs)
+                let text = Self.sanitizeAssistantAnswer(rawText, evidence: turnEvidence)
+                self.updateTurn(turnID) { turn in
+                    if let status = Self.finalReceiptStatus(for: turn, noteRequest: noteRequest) {
+                        turn.answer = Self.mergedReceiptAnswer(status: status, modelText: text)
+                    } else if turn.answer != text {
+                        turn.answer = text
                     }
-                },
-                onPartialText: { text in
-                    try Task.checkCancellation()
-                    guard textCadence.shouldPublish(text) else { return }
-                    if noteRequest == nil {
-                        try self.receiveDraft(text, turnID: turnID, epoch: epoch)
-                    }
-                },
-                onPartialReasoning: { thought in
-                    try Task.checkCancellation()
-                    guard reasoningCadence.shouldPublish(thought) else { return }
-                    guard self.epoch == epoch, self.activeTurnID == turnID else { return }
-                    self.updateTurn(turnID) { turn in
-                        currentRoundThoughtIndex = turn.upsertStreamingThinking(
-                            thought, at: currentRoundThoughtIndex)
-                    }
-                },
-                onBudgetExceeded: { @MainActor in
-                    try? self.check(epoch)
-                    self.updateTurn(turnID) { $0.answer = "" }
-                },
-                onUsage: { @MainActor usage in
-                    self.recordStreamUsage(usage)
-                },
-                onAssistantResponse: { @MainActor response, isToolRound in
-                    try self.check(epoch)
-                    try self.checkSourceContext()
-                    self.updateTurn(turnID) { turn in
-                        turn.finalizeProcess(
-                            response, thinkingIndex: currentRoundThoughtIndex, toolRound: isToolRound)
-                        if isToolRound, !turn.answer.isEmpty { turn.answer = "" }
-                    }
-                },
-                executeBatch: { @MainActor calls, currentMessages in
-                    try await self.executeToolBatch(
-                        calls, currentMessages: currentMessages, turnID: turnID, epoch: epoch,
-                        noteRequest: noteRequest, seed: seed, organization: organization,
-                        proceduralShelfID: proceduralShelfID, explicitlyPresented: &explicitlyPresented,
-                        invokedTools: &invokedTools, failedTools: &failedTools)
-                },
-                onCheckpoint: { @MainActor current, prior, system in
-                    try self.retainCompletedHistory(current, after: prior, system: system, epoch: epoch)
-                },
-                onFinalAnswer: { @MainActor response, system, current, prior in
-                    guard let rawText = response.content?.trimmingCharacters(in: .whitespacesAndNewlines),
-                        !rawText.isEmpty
-                    else {
-                        throw ReaderError.message("模型没有返回完整回答。")
-                    }
-                    let turnEvidence: [Evidence] =
-                        (self.turns.first { $0.id == turnID }?.cards ?? []).enumerated().compactMap { idx, card in
-                            guard !card.excerpt.isEmpty else { return nil }
-                            return Evidence(
-                                id: "S\(idx + 1)", title: card.title, text: card.excerpt,
-                                paperID: card.paperID, blockID: card.blockID,
-                                sourcePage: card.sourcePage.map { $0 - 1 }, readingNoteID: card.readingNoteID)
-                        }
-                    let text = Self.sanitizeAssistantAnswer(rawText, evidence: turnEvidence)
-                    self.updateTurn(turnID) { turn in
-                        let savedQuestion = turn.cards.contains { $0.researchMemoryID != nil }
-                        let savedNote = turn.presentedResults.contains { $0.purpose == .readingNote }
-                        if ResearchQuestionProposal.isWriteRequest(turn.question), savedQuestion {
-                            let status =
-                                if noteRequest == nil {
-                                    "待查研究问题已保存。"
-                                } else if savedNote {
-                                    "待查研究问题和原文笔记均已保存。"
-                                } else {
-                                    "待查研究问题已保存。原文笔记尚需一段可核对的出处。"
-                                }
-                            turn.answer = Self.mergedReceiptAnswer(status: status, modelText: text)
-                        } else if ResearchQuestionProposal.isWriteRequest(turn.question), savedNote {
-                            turn.answer = Self.mergedReceiptAnswer(
-                                status: "已保存原文笔记。待查研究问题尚未保存。", modelText: text)
-                        } else if savedNote {
-                            turn.answer = Self.mergedReceiptAnswer(status: "已保存原文笔记。", modelText: text)
-                        } else if let noteRequest, CloseReadingIntent.isRequested(noteRequest.instruction) {
-                            turn.answer = Self.mergedReceiptAnswer(
-                                status: "尚未生成精读。请指定书库中的目标论文，或在论文助读里点「AI 精读」。", modelText: text)
-                        } else if noteRequest != nil {
-                            turn.answer = Self.mergedReceiptAnswer(
-                                status: "尚未保存笔记。请指定一段可核对的原文，或选中要标记的句子再试。", modelText: text)
-                        } else if turn.answer != text {
-                            turn.answer = text
-                        }
-                    }
-                    var updated = current
-                    updated.append(AgentMessage(role: "assistant", content: self.turns.last?.answer))
-                    try self.retainCompletedHistory(updated, after: prior, system: system, epoch: epoch)
-                    if useMemory {
-                        self.persistCompletedTurns()
-                    }
-                })
-        } catch {
-            if !(error is CancellationError),
-                !Self.isTransientOrConfigError(Self.safeUserError(error, fallback: ""))
-            {
-                let deferred = settleTurnToolProceduralOutcomes(
-                    injectedLessonIDs: injectedLessonIDs,
-                    invokedTools: invokedTools,
-                    failedTools: failedTools)
-                reportProceduralInjectionOutcome(lessonIDs: deferred, succeeded: false)
-            }
-            throw error
-        }
-        lastInjectedLessonIDs = settleTurnToolProceduralOutcomes(
-            injectedLessonIDs: injectedLessonIDs,
-            invokedTools: invokedTools,
-            failedTools: failedTools)
-        // When a round stops early (e.g. `ask_user`, `create_reading_note`, memory write), close the
-        // checkpointed tool sequence with an assistant turn so strict OpenAI/Anthropic/Gemini gateways
-        // never reject `[..., tool, user]` on the next turn, and persist the completed turn.
+                }
+                var updated = current
+                updated.append(AgentMessage(role: "assistant", content: self.turns.last?.answer))
+                try self.retainCompletedHistory(updated, after: prior, system: system, epoch: epoch)
+                if useMemory { self.persistCompletedTurns() }
+            })
         if let lastIndex = history.indices.last, history[lastIndex].last?.role == "tool" {
-            let fallbackText =
-                turns.last?.answer.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let closing =
-                fallbackText.isEmpty
-                ? (turns.last?.clarification?.question ?? "已完成本轮操作。")
-                : fallbackText
+            let fallbackText = turns.last?.answer.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let closing = fallbackText.isEmpty ? (turns.last?.clarification?.question ?? "已完成本轮操作。") : fallbackText
             history[lastIndex].append(AgentMessage(role: "assistant", content: closing))
-            if useMemory {
-                persistCompletedTurns()
-            }
+            if useMemory { persistCompletedTurns() }
         }
+    }
+
+    private static func finalReceiptStatus(for turn: AgentTurn, noteRequest: AgentNoteRequest?) -> String? {
+        let savedQuestion = turn.cards.contains { $0.researchMemoryID != nil }
+        let savedNote = turn.presentedResults.contains { $0.purpose == .readingNote }
+        let isQuestionRequest = ResearchQuestionProposal.isWriteRequest(turn.question)
+        if isQuestionRequest, savedQuestion {
+            return noteRequest == nil
+                ? "待查研究问题已保存。"
+                : (savedNote ? "待查研究问题和原文笔记均已保存。" : "待查研究问题已保存。原文笔记尚需一段可核对的出处。")
+        }
+        if isQuestionRequest, savedNote { return "已保存原文笔记。待查研究问题尚未保存。" }
+        if savedNote { return "已保存原文笔记。" }
+        if let noteRequest, CloseReadingIntent.isRequested(noteRequest.instruction) {
+            return "尚未生成精读。请指定书库中的目标论文，或在论文助读里点「AI 精读」。"
+        }
+        if noteRequest != nil { return "尚未保存笔记。请指定一段可核对的原文，或选中要标记的句子再试。" }
+        return nil
     }
 
     private static func mergedReceiptAnswer(status: String, modelText: String) -> String {
@@ -860,42 +725,87 @@ public final class LibraryAgent: ReaderAgentBase {
         return status + "\n\n" + trimmed
     }
 
+    private func failActivity(turnID: UUID, activityID: UUID, message: String) {
+        updateTurn(turnID) { turn in
+            if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
+                turn.activities[row].status = .failed
+                turn.activities[row].message = message
+            }
+        }
+    }
+
+    private func applyToolOutcome(
+        _ outcome: AgentToolOutcome, toolName: String, activityID: UUID, turnID: UUID,
+        explicitlyPresented: inout Bool
+    ) {
+        updateTurn(turnID) { turn in
+            guard let row = turn.activities.firstIndex(where: { $0.id == activityID }) else { return }
+            if let prompt = outcome.clarification { turn.clarification = prompt }
+            var known = Set(turn.cards.map(\.id))
+            let newCards = (outcome.cards + outcome.versionCards).filter { known.insert($0.id).inserted }
+            turn.cards.append(contentsOf: newCards)
+            if let question = outcome.cards.first(where: { $0.researchMemoryID != nil }) {
+                turn.registerAction(question, purpose: .navigation)
+                turn.answer =
+                    turn.presentedResults.contains { $0.purpose == .readingNote }
+                    ? "待查研究问题和原文笔记均已保存。" : "待查研究问题已保存。"
+            } else if let note = outcome.cards.first(where: { $0.readingNoteID != nil }),
+                toolName == "create_reading_note"
+            {
+                turn.registerAction(note, purpose: .readingNote)
+                let header =
+                    turn.cards.contains { $0.researchMemoryID != nil }
+                    ? "待查研究问题和原文笔记均已保存（可点击下方卡片跳转原文）："
+                    : "已在《\(note.displayTitle)》原文标记并保存阅读笔记（可点击下方卡片跳转原文）："
+                let body = outcome.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                turn.answer = body.isEmpty ? header : "\(header)\n\n\(body)"
+            } else if let card = outcome.cards.first, card.removal != nil || card.localImportDestination != nil {
+                turn.registerAction(card, purpose: card.removal != nil ? .removal : .localImport)
+                turn.answer = outcome.message ?? ""
+            } else if let presentation = outcome.presentation {
+                let savedQuestions = turn.presentedResults.filter { result in
+                    turn.cards.contains { $0.id == result.id && $0.researchMemoryID != nil }
+                }
+                let extra = presentation.filter { selected in !savedQuestions.contains { $0.id == selected.id } }
+                turn.presentedResults = savedQuestions + extra
+                if toolName == "close_read_paper" { turn.answer = outcome.message ?? "精读已保存。" }
+                explicitlyPresented = true
+            } else if !explicitlyPresented, ["open_paper", "prepare_import"].contains(toolName) {
+                let purpose: AgentPresentedResult.Purpose = toolName == "open_paper" ? .navigation : .importAction
+                for card in outcome.cards { turn.registerAction(card, purpose: purpose) }
+            }
+            turn.activities[row].status = .succeeded
+            turn.activities[row].cardIDs = outcome.cards.map(\.id)
+            turn.activities[row].isTruncated = outcome.truncated
+            turn.activities[row].message = outcome.message
+        }
+    }
+
     private func executeToolBatch(
         _ calls: [AgentToolCall], currentMessages: [AgentMessage], turnID: UUID, epoch: UUID,
         noteRequest: AgentNoteRequest?, seed: AgentRecommendationSeed?, organization: Set<String>,
-        proceduralShelfID: UUID?, explicitlyPresented: inout Bool,
-        invokedTools: inout Set<String>, failedTools: inout Set<String>
+        proceduralShelfID: UUID?, explicitlyPresented: inout Bool, loopState: inout TurnLoopState
     ) async throws -> AgentLoopRunner.BatchOutcome {
-        let pendingCardTools: Set<String> = [
-            "prepare_delete_paper", "prepare_delete_shelf", "prepare_local_import",
-        ]
+        let pendingCardTools: Set<String> = ["prepare_delete_paper", "prepare_delete_shelf", "prepare_local_import"]
         let names = Set(calls.map(\.function.name))
         let mixedCardBatch = !names.isDisjoint(with: pendingCardTools) && !names.isSubset(of: pendingCardTools)
         let invalidSingleCallBatch = AgentToolGroup.violatesSingleCallConstraint(calls)
-        var activityIDs: [UUID] = []
-        for call in calls {
+        let activityIDs = calls.map { call -> UUID in
             let activity = AgentActivity(toolName: call.function.name)
-            activityIDs.append(activity.id)
             updateTurn(turnID) { $0.activities.append(activity) }
-        }
-
-        struct CallFailure: Sendable {
-            let message: String
-            let canRefineQuery: Bool
-            let attributedErrorKind: AgentToolErrorKind?
+            return activity.id
         }
 
         enum CallResult: Sendable {
             case success(AgentToolOutcome)
-            case failure(CallFailure)
+            case failure(message: String, canRefineQuery: Bool, attributedErrorKind: AgentToolErrorKind?)
         }
 
         let results = try await AgentBatchDispatcher.dispatch(
             calls: calls, canRunConcurrently: !mixedCardBatch && !invalidSingleCallBatch
         ) { [weak self] index, call -> CallResult in
             guard let self else {
-                return .failure(
-                    CallFailure(message: "工具执行已取消。", canRefineQuery: false, attributedErrorKind: nil))
+                return .failure(message: "工具执行已取消。", canRefineQuery: false, attributedErrorKind: nil)
             }
             let activityID = activityIDs[index]
             do {
@@ -907,8 +817,7 @@ public final class LibraryAgent: ReaderAgentBase {
                     throw ReaderError.toolValidation(.singleCallViolation, "包含需单独调用的工具，整批未执行，请拆分后重新调用。")
                 }
                 let outcome = try await self.execute(
-                    call, epoch: epoch, noteRequest: noteRequest, recommendationSeed: seed,
-                    organization: organization
+                    call, epoch: epoch, noteRequest: noteRequest, recommendationSeed: seed, organization: organization
                 ) { subject in
                     self.updateTurn(turnID) { turn in
                         if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
@@ -920,52 +829,40 @@ public final class LibraryAgent: ReaderAgentBase {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                let isBatchViolation = mixedCardBatch || invalidSingleCallBatch
                 var attributedKind: AgentToolErrorKind?
-                if !isBatchViolation
+                if !(mixedCardBatch || invalidSingleCallBatch)
                     || Self.shouldAttributeBatchViolation(
                         toolName: call.function.name, invalidSingleCallBatch: invalidSingleCallBatch,
                         mixedCardBatch: mixedCardBatch, pendingCardTools: pendingCardTools)
                 {
                     attributedKind = AgentProceduralProfile.classifyToolError(error)
                     self.recordToolProceduralFeedback(
-                        toolName: call.function.name,
-                        errorKind: attributedKind,
+                        toolName: call.function.name, errorKind: attributedKind,
                         shelfID: proceduralShelfID, turnID: turnID)
                 }
                 return .failure(
-                    CallFailure(
-                        message: Self.safeUserError(error, fallback: "工具执行失败，请稍后重试。"),
-                        canRefineQuery: (error as? FederatedSearchError)?.canRefineQuery
-                            ?? (error as? ArxivQueryError)?.canRefineQuery ?? false,
-                        attributedErrorKind: attributedKind))
+                    message: Self.safeUserError(error, fallback: "工具执行失败，请稍后重试。"),
+                    canRefineQuery: (error as? FederatedSearchError)?.canRefineQuery
+                        ?? (error as? ArxivQueryError)?.canRefineQuery ?? false,
+                    attributedErrorKind: attributedKind)
             }
         }
 
         try check(epoch)
         var toolMessages: [AgentMessage] = []
-
         for (index, call) in calls.enumerated() {
             let activityID = activityIDs[index]
             let content: String
             switch results[index] {
             case .success(let outcome):
-                invokedTools.insert(call.function.name)
-                recordToolProceduralFeedback(
-                    toolName: call.function.name, errorKind: nil, shelfID: proceduralShelfID, turnID: turnID)
+                recordToolInvocation(
+                    toolName: call.function.name, errorKind: nil, shelfID: proceduralShelfID,
+                    turnID: turnID, loopState: &loopState)
                 do {
-                    if !outcome.registeredPaperIDs.isEmpty {
-                        paperRegistry.formUnion(outcome.registeredPaperIDs)
-                    }
-                    if let recalled = outcome.recalledVersions {
-                        remember(recalled)
-                    }
-                    if let brief = outcome.researchBrief {
-                        lastResearchBrief = brief
-                    }
-                    if outcome.changedResearchOverview {
-                        lastResearchBrief = nil
-                    }
+                    if !outcome.registeredPaperIDs.isEmpty { paperRegistry.formUnion(outcome.registeredPaperIDs) }
+                    if let recalled = outcome.recalledVersions { remember(recalled) }
+                    if let brief = outcome.researchBrief { lastResearchBrief = brief }
+                    if outcome.changedResearchOverview { lastResearchBrief = nil }
                     for card in outcome.cards {
                         if let id = card.readingNoteID, let version = card.noteModifiedAt, let paperID = card.paperID {
                             guard
@@ -973,169 +870,77 @@ public final class LibraryAgent: ReaderAgentBase {
                                     id: id, paperID: paperID, includeArchived: false),
                                 note.modifiedAt == version
                             else { throw ReaderError.message("这条阅读笔记刚刚更新，请重新提问。") }
-                            remember(note)
+                            remember(ChatSourceVersions(note: note))
                         }
                     }
                     content = outcome.content
-                    updateTurn(turnID) { turn in
-                        if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
-                            if let prompt = outcome.clarification { turn.clarification = prompt }
-                            var known = Set(turn.cards.map(\.id))
-                            turn.cards.append(
-                                contentsOf: (outcome.cards + outcome.versionCards).filter {
-                                    known.insert($0.id).inserted
-                                })
-                            if let question = outcome.cards.first(where: { $0.researchMemoryID != nil }) {
-                                turn.registerAction(question, purpose: .navigation)
-                                turn.answer =
-                                    turn.presentedResults.contains { $0.purpose == .readingNote }
-                                    ? "待查研究问题和原文笔记均已保存。" : "待查研究问题已保存。"
-                            } else if let note = outcome.cards.first(where: { $0.readingNoteID != nil }),
-                                call.function.name == "create_reading_note"
-                            {
-                                turn.registerAction(note, purpose: .readingNote)
-                                let header =
-                                    turn.cards.contains { $0.researchMemoryID != nil }
-                                    ? "待查研究问题和原文笔记均已保存（可点击下方卡片跳转原文）："
-                                    : "已在《\(note.displayTitle)》原文标记并保存阅读笔记（可点击下方卡片跳转原文）："
-                                let body = outcome.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                turn.answer = body.isEmpty ? header : "\(header)\n\n\(body)"
-                            } else if let card = outcome.cards.first,
-                                card.removal != nil || card.localImportDestination != nil
-                            {
-                                turn.registerAction(card, purpose: card.removal != nil ? .removal : .localImport)
-                                turn.answer = outcome.message ?? ""
-                            } else if let presentation = outcome.presentation {
-                                let savedQuestions = turn.presentedResults.filter { result in
-                                    turn.cards.contains { $0.id == result.id && $0.researchMemoryID != nil }
-                                }
-                                turn.presentedResults =
-                                    savedQuestions
-                                    + presentation.filter { selected in
-                                        !savedQuestions.contains { $0.id == selected.id }
-                                    }
-                                if call.function.name == "close_read_paper" {
-                                    turn.answer = outcome.message ?? "精读已保存。"
-                                }
-                                explicitlyPresented = true
-                            } else if !explicitlyPresented,
-                                ["open_paper", "prepare_import"].contains(call.function.name)
-                            {
-                                let purpose: AgentPresentedResult.Purpose =
-                                    call.function.name == "open_paper" ? .navigation : .importAction
-                                for card in outcome.cards {
-                                    turn.registerAction(card, purpose: purpose)
-                                }
-                            }
-                            turn.activities[row].status = .succeeded
-                            turn.activities[row].cardIDs = outcome.cards.map(\.id)
-                            turn.activities[row].isTruncated = outcome.truncated
-                            turn.activities[row].message = outcome.message
-                        }
-                    }
+                    applyToolOutcome(
+                        outcome, toolName: call.function.name, activityID: activityID, turnID: turnID,
+                        explicitlyPresented: &explicitlyPresented)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
                     try check(epoch)
                     let message = Self.safeUserError(error, fallback: "工具执行失败，请稍后重试。")
-                    updateTurn(turnID) { turn in
-                        if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
-                            turn.activities[row].status = .failed
-                            turn.activities[row].message = message
-                        }
-                    }
+                    failActivity(turnID: turnID, activityID: activityID, message: message)
                     content = try Self.errorResult(message, maxBytes: limits.maxToolResultBytes)
                 }
-            case .failure(let failure):
+            case .failure(let message, let canRefineQuery, let attributedErrorKind):
                 try check(epoch)
-                invokedTools.insert(call.function.name)
-                if failure.attributedErrorKind != nil {
-                    failedTools.insert(call.function.name)
-                }
-                updateTurn(turnID) { turn in
-                    if let row = turn.activities.firstIndex(where: { $0.id == activityID }) {
-                        turn.activities[row].status = .failed
-                        turn.activities[row].message = failure.message
-                    }
-                }
-                let seedTitle = call.function.name == "recommend_related" ? seed?.title : nil
+                loopState.invokedTools.insert(call.function.name)
+                if attributedErrorKind != nil { loopState.failedTools.insert(call.function.name) }
+                failActivity(turnID: turnID, activityID: activityID, message: message)
                 content = try Self.errorResult(
-                    failure.message, seedTitle: seedTitle,
-                    canRefineQuery: failure.canRefineQuery,
-                    maxBytes: limits.maxToolResultBytes)
+                    message, seedTitle: call.function.name == "recommend_related" ? seed?.title : nil,
+                    canRefineQuery: canRefineQuery, maxBytes: limits.maxToolResultBytes)
             }
             toolMessages.append(AgentMessage(role: "tool", content: content, toolCallID: call.id))
         }
 
-        // A pure silent memory write has no further model decision to make. Checkpoint and finish
-        // immediately; if earlier non-memory tools also ran in this turn (composite request such as
-        // listing papers + remembering a research direction) or if a write failed, continue so the
-        // model can answer the reader's primary question or recover from the error.
         let silentMemoryTools = AgentToolName.silentMemoryNames
-        let allSucceeded = results.allSatisfy {
-            if case .success = $0 { return true }
+        let allSucceeded = results.allSatisfy { result in
+            if case .success = result { return true }
             return false
         }
-        let hasEarlierSubstantiveWork =
-            turns.last?.activities.contains { activity in
-                activity.status == .succeeded && !silentMemoryTools.contains(activity.toolName)
-                    && activity.toolName != "research_overview"
+        let hasEarlierWork =
+            turns.last?.activities.contains {
+                $0.status == .succeeded && !silentMemoryTools.contains($0.toolName)
+                    && $0.toolName != "research_overview"
             } == true
-        if names.isSubset(of: silentMemoryTools), allSucceeded, !hasEarlierSubstantiveWork {
+        if names.isSubset(of: silentMemoryTools), allSucceeded, !hasEarlierWork {
             updateTurn(turnID) { turn in
-                if turn.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    turn.answer = "研究记忆已更新。"
-                }
+                if turn.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { turn.answer = "研究记忆已更新。" }
             }
             return .init(toolMessages: toolMessages, shouldStopEarly: true)
         }
-        var shouldStopEarly = false
-        if let turn = turns.last {
-            if turn.clarification != nil
-                || turn.presentedResults.contains(where: { [.removal, .localImport].contains($0.purpose) })
-            {
-                shouldStopEarly = true
+        let shouldStopEarly: Bool =
+            if let turn = turns.last {
+                turn.clarification != nil
+                    || turn.presentedResults.contains { [.removal, .localImport].contains($0.purpose) }
+                    || (turn.presentedResults.contains { $0.purpose == .readingNote }
+                        && (!ResearchQuestionProposal.isWriteRequest(turn.question)
+                            || turn.cards.contains { $0.researchMemoryID != nil }))
+                    || (ResearchQuestionProposal.isWriteRequest(turn.question)
+                        && turn.cards.contains { $0.researchMemoryID != nil } && noteRequest == nil)
             } else {
-                let wantsQuestion = ResearchQuestionProposal.isWriteRequest(turn.question)
-                let savedQuestion = turn.cards.contains { $0.researchMemoryID != nil }
-                if turn.presentedResults.contains(where: { $0.purpose == .readingNote }),
-                    !wantsQuestion || savedQuestion
-                {
-                    shouldStopEarly = true
-                } else if wantsQuestion && savedQuestion && noteRequest == nil {
-                    shouldStopEarly = true
-                }
+                false
             }
-        }
         return .init(toolMessages: toolMessages, shouldStopEarly: shouldStopEarly)
     }
 
     private func availableToolNames(for noteRequest: AgentNoteRequest?, canRecommend: Bool, organization: Set<String>)
         -> Set<String>
     {
-        // Keep read/navigation/presentation/import-card tools stable from round 1 via the shared
-        // AgentProfile so tool schemas never mutate mid-turn and invalidate the provider KV cache.
         var additions = organization
         var exclusions: Set<String> = canRecommend ? [] : [AgentToolName.recommendRelated.rawValue]
         let hasActiveResearchMemory = reader.state.memories.contains { $0.isActive && !$0.isResponsePreference }
         if let turn = activeTurn {
             let memoryGate = resolveMemoryToolAdditions(
-                for: turn.question, hasActiveResearchMemory: hasActiveResearchMemory,
-                allowExplicitKeywordPropose: true)
+                for: turn.question, hasActiveResearchMemory: hasActiveResearchMemory, allowExplicitKeywordPropose: true)
             additions.formUnion(memoryGate.additions)
-            if permitsResearchProposal(in: turn) {
-                additions.insert(AgentToolName.proposeResearchQuestion.rawValue)
-            }
-            if AcademicWebSearch.isRequested(in: turn.question) {
-                additions.insert(AgentToolName.searchWeb.rawValue)
-            }
-            if !ReaderPreference.permitsRecall(turn.question) {
-                exclusions.formUnion([
-                    AgentToolName.researchOverview.rawValue, AgentToolName.searchReadingNotes.rawValue,
-                    AgentToolName.proposeResearchQuestion.rawValue, AgentToolName.proposeMemory.rawValue,
-                    AgentToolName.reviseMemory.rawValue, AgentToolName.forgetMemory.rawValue,
-                ])
-            }
+            if permitsResearchProposal(in: turn) { additions.insert(AgentToolName.proposeResearchQuestion.rawValue) }
+            if AcademicWebSearch.isRequested(in: turn.question) { additions.insert(AgentToolName.searchWeb.rawValue) }
+            if !ReaderPreference.permitsRecall(turn.question) { exclusions.formUnion(Self.memoryGatedToolNames) }
         }
         if let noteRequest {
             additions.insert(
@@ -1156,15 +961,11 @@ public final class LibraryAgent: ReaderAgentBase {
             !turn.activities.contains(where: { $0.toolName == "propose_research_question" && $0.status == .succeeded })
         else { return false }
         if ResearchQuestionProposal.isWriteRequest(turn.question) { return true }
-        if !ReaderPreference.declaredClauses(in: turn.question).isEmpty { return false }
-        if ReadingNoteIntent.isRequested(turn.question) || CloseReadingIntent.isRequested(turn.question) {
-            return false
-        }
-        let hasQuestionIntent =
+        guard ReaderPreference.declaredClauses(in: turn.question).isEmpty,
+            !ReadingNoteIntent.isRequested(turn.question), !CloseReadingIntent.isRequested(turn.question),
             ReaderPreference.hasResearchIntentClause(in: turn.question)
-            || Self.researchQuestionIntentRegex.firstMatch(
-                in: turn.question, range: NSRange(turn.question.startIndex..., in: turn.question)) != nil
-        guard hasQuestionIntent else { return false }
+                || Self.researchQuestionIntentRegex.hasMatch(in: turn.question)
+        else { return false }
         return !turn.activities.contains {
             ["present_results", "research_overview"].contains($0.toolName) && $0.status == .succeeded
         }
@@ -1196,23 +997,13 @@ public final class LibraryAgent: ReaderAgentBase {
             history.removeAll()
             return
         }
-        // Use this turn's original prior, replacing its checkpoint instead of appending it again.
         var retained = Array((prior + [current]).suffix(maxTurns))
-        // Keep the retained transcript safe even if the next turn advertises the whole catalog.
         let reserve = AgentClient.toolPayloadBytes(for: nil)
-        while retained.count > 1,
-            try JSONEncoder().encode([system] + retained.flatMap { $0 }).count + reserve
-                > limits.maxContextBytes
-        {
-            retained.removeFirst()
+        func encodedSize() throws -> Int {
+            try Self.jsonEncoder.encode([system] + retained.flatMap { $0 }).count + reserve
         }
-        // An oversized extension must not erase this turn's earlier, complete usable prefix.
-        guard
-            try JSONEncoder().encode([system] + retained.flatMap { $0 }).count + reserve
-                <= limits.maxContextBytes
-        else {
-            return
-        }
+        while retained.count > 1, try encodedSize() > limits.maxContextBytes { retained.removeFirst() }
+        guard try encodedSize() <= limits.maxContextBytes else { return }
         history = retained
     }
 
@@ -1230,30 +1021,23 @@ public final class LibraryAgent: ReaderAgentBase {
 extension AgentTurn {
     fileprivate mutating func upsertStreamingThinking(_ thought: String, at existingIndex: Int?) -> Int? {
         let cleaned = thought.trimmingCharacters(in: .whitespacesAndNewlines)
+        let valid =
+            existingIndex.flatMap { processNotes.indices.contains($0) && processNotes[$0].kind == .thinking ? $0 : nil }
         guard !cleaned.isEmpty else {
-            if let existingIndex, processNotes.indices.contains(existingIndex),
-                processNotes[existingIndex].kind == .thinking
-            {
-                processNotes.remove(at: existingIndex)
-            }
+            if let valid { processNotes.remove(at: valid) }
             return nil
         }
-        if let existingIndex, processNotes.indices.contains(existingIndex),
-            processNotes[existingIndex].kind == .thinking
-        {
-            processNotes[existingIndex] = .init(
-                beforeActivityCount: processNotes[existingIndex].beforeActivityCount,
-                kind: .thinking, text: cleaned)
-            return existingIndex
+        if let valid {
+            processNotes[valid] = .init(
+                beforeActivityCount: processNotes[valid].beforeActivityCount, kind: .thinking, text: cleaned)
+            return valid
         }
         processNotes.append(.init(beforeActivityCount: activities.count, kind: .thinking, text: cleaned))
         return processNotes.count - 1
     }
 
     fileprivate mutating func finalizeProcess(_ response: AgentMessage, thinkingIndex: Int?, toolRound: Bool) {
-        if let thought = response.reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !thought.isEmpty
-        {
+        if let thought = response.reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines), !thought.isEmpty {
             _ = upsertStreamingThinking(thought, at: thinkingIndex)
         }
         if toolRound, let progress = response.content?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1264,13 +1048,10 @@ extension AgentTurn {
     }
 
     fileprivate mutating func registerAction(_ card: AgentCard, purpose: AgentPresentedResult.Purpose) {
-        // An explicit action remains usable even when the model ends without a separate selection.
         let target = AgentSourceTarget(card)
         let alreadyShown = presentedResults.contains { item in
             cards.contains { $0.id == item.id && AgentSourceTarget($0) == target }
         }
-        if !alreadyShown {
-            presentedResults.append(.init(id: card.id, purpose: purpose))
-        }
+        if !alreadyShown { presentedResults.append(.init(id: card.id, purpose: purpose)) }
     }
 }

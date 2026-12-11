@@ -63,16 +63,15 @@ struct ReaderPopupMenu<Label: View>: View {
         }
         .readerIconButtonStyle(.plain)
         .accessibilityLabel(Text(title))
-        .readerMenuPresentation(open: presented, title: title, items: items, width: width)
+        .background { ReaderMenuAnchor(open: presented, title: title, items: items, width: width, location: nil) }
     }
 }
 
 extension View {
-    func readerMenuPresentation(
-        open: Binding<Bool>, title: String, items: @escaping () -> [ReaderMenuItem], width: CGFloat,
-        location: ReaderMenuLocation? = nil
-    ) -> some View {
-        background { ReaderMenuAnchor(open: open, title: title, items: items, width: width, location: location) }
+    func readerContextMenu(_ title: String, items: @autoclosure @escaping () -> [ReaderMenuItem], width: CGFloat = 218)
+        -> some View
+    {
+        modifier(ReaderContextMenu(title: title, items: items, width: width))
     }
 
     func readerPopupSurface() -> some View {
@@ -80,6 +79,30 @@ extension View {
             .background(ReaderTheme.surface)
             .presentationBackground(ReaderTheme.surface)
             .presentationCompactAdaptation(.popover)
+    }
+}
+
+private struct ReaderContextMenu: ViewModifier {
+    let title: String
+    let items: () -> [ReaderMenuItem]
+    let width: CGFloat
+    @State private var location: ReaderMenuLocation?
+    @State private var open = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                ReaderSecondaryClick {
+                    location = $0
+                    open = true
+                }
+                .accessibilityHidden(true)
+            }
+            .accessibilityAction(named: Text(title)) {
+                location = nil
+                open = true
+            }
+            .background { ReaderMenuAnchor(open: $open, title: title, items: items, width: width, location: location) }
     }
 }
 
@@ -100,15 +123,15 @@ struct ReaderMenuPanel: View {
                 rows(items).fixedSize(horizontal: false, vertical: true)
                 ScrollView { rows(items) }.frame(height: 360)
             }
-            .frame(maxHeight: 360)
-            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxHeight: 360).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(6)
-        .frame(width: width)
-        .readerPopupSurface()
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text(title))
-        .onAppear { focus = initialFocus(items) }
+        .padding(6).frame(width: width).readerPopupSurface()
+        .accessibilityElement(children: .contain).accessibilityLabel(Text(title))
+        .onAppear {
+            focus =
+                items.indices.first { items[$0].selectable && items[$0].selected }
+                ?? items.indices.first { items[$0].selectable }
+        }
         .onKeyPress(keys: [.downArrow, .upArrow, .leftArrow, .rightArrow, .return, .space, .escape]) { key in
             switch key.key {
             case .escape: (returnToParent ?? dismiss)()
@@ -116,14 +139,10 @@ struct ReaderMenuPanel: View {
                 guard let focus, items.indices.contains(focus) else { return .ignored }
                 activate(items[focus], index: focus)
             case .leftArrow:
-                if let returnToParent {
-                    returnToParent()
-                    return .handled
-                }
-                return .ignored
+                guard let returnToParent else { return .ignored }
+                returnToParent()
             case .rightArrow:
-                guard let focus, items.indices.contains(focus), case .submenu = items[focus]
-                else { return .ignored }
+                guard let focus, items.indices.contains(focus), case .submenu = items[focus] else { return .ignored }
                 activate(items[focus], index: focus)
             default:
                 let indices = items.indices.filter { items[$0].selectable }
@@ -138,13 +157,11 @@ struct ReaderMenuPanel: View {
         }
         .task(id: hovered) {
             guard let index = hovered, items.indices.contains(index) else { return }
-            let destination: Int?
-            if case .submenu = items[index] { destination = index } else { destination = nil }
+            let destination: Int? = if case .submenu = items[index] { index } else { nil }
             guard destination != flyout else { return }
             // A short dwell lets the pointer cross neighbouring rows on its way into the flyout.
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-            guard hovered == index else { return }
-            flyout = destination
+            if hovered == index { flyout = destination }
         }
     }
 
@@ -152,7 +169,9 @@ struct ReaderMenuPanel: View {
         VStack(alignment: .leading, spacing: 1) {
             ForEach(entries.indices, id: \.self) { index in
                 switch entries[index] {
-                case .divider: rule
+                case .divider:
+                    Rectangle().fill(ReaderTheme.line).frame(height: 1)
+                        .padding(.horizontal, 8).padding(.vertical, 4).accessibilityHidden(true)
                 case .section(let name):
                     Text(name).font(.caption.weight(.semibold)).foregroundStyle(ReaderTheme.muted)
                         .padding(.horizontal, 9).padding(.top, 6).padding(.bottom, 3)
@@ -185,11 +204,6 @@ struct ReaderMenuPanel: View {
         }
     }
 
-    private var rule: some View {
-        Rectangle().fill(ReaderTheme.line).frame(height: 1)
-            .padding(.horizontal, 8).padding(.vertical, 4).accessibilityHidden(true)
-    }
-
     private func row(
         _ name: String, icon: ReaderIcon.Glyph? = nil, index: Int, entry: ReaderMenuItem,
         destructive: Bool = false, disclosure: Bool = false
@@ -210,12 +224,10 @@ struct ReaderMenuPanel: View {
                     ReaderIcon(.chevron, size: 12).foregroundStyle(ReaderTheme.muted)
                 }
             }
-            .padding(.horizontal, 9).padding(.vertical, 3)
-            .frame(minHeight: rowHeight)
+            .padding(.horizontal, 9).padding(.vertical, 3).frame(minHeight: rowHeight)
             .foregroundStyle(destructive || entry.selected ? ReaderTheme.accent : ReaderTheme.ink)
             .background(
-                active && entry.selectable ? ReaderTheme.elevated : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6)
+                active && entry.selectable ? ReaderTheme.elevated : .clear, in: RoundedRectangle(cornerRadius: 6)
             )
             .contentShape(Rectangle())
         }
@@ -235,14 +247,8 @@ struct ReaderMenuPanel: View {
         case .action(_, _, _, _, _, let run):
             dismiss()
             run()
-        case .submenu:
-            flyout = index
+        case .submenu: flyout = index
         default: break
         }
-    }
-
-    private func initialFocus(_ entries: [ReaderMenuItem]) -> Int? {
-        entries.indices.first { entries[$0].selectable && entries[$0].selected }
-            ?? entries.indices.first { entries[$0].selectable }
     }
 }

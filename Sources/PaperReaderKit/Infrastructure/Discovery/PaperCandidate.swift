@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import SwiftSoup
 
 public enum PaperSearchSource: String, Sendable, CaseIterable {
@@ -58,7 +59,7 @@ public struct PaperCandidate: Identifiable, Sendable {
         self.relatedArxivID = relatedArxivID
         if let abstract, !abstract.isEmpty, abstract.utf8.count <= 48_000 {
             let plain = abstract.contains("<") ? (try? SwiftSoup.parseBodyFragment(abstract).text()) : abstract
-            self.abstractText = plain?.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            self.abstractText = plain.map(DiscoveryHTTP.collapseWhitespace)
         }
     }
 
@@ -108,11 +109,8 @@ public struct PaperCandidate: Identifiable, Sendable {
     }
 
     static func publicationURL(_ id: String) -> URL? {
-        guard id.utf8.count <= 2_048, let url = URL(string: id), url.scheme == "https",
-            url.user == nil, url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
-            !url.pathComponents.contains(".."), !url.pathComponents.contains(".")
-        else { return nil }
-        return url
+        guard id.utf8.count <= 2_048 else { return nil }
+        return DiscoveryHTTP.cleanURL(id)
     }
 
     static func queryDOI(_ value: String) -> String? {
@@ -161,5 +159,127 @@ public struct OnlineDiscoveryResult: Sendable {
     public init(candidates: [PaperCandidate], notice: String? = nil) {
         self.candidates = candidates
         self.notice = notice
+    }
+}
+
+/// Bounded in-memory TTL cache with oldest-entry eviction shared by discovery actors.
+struct BoundedTTLCache<Key: Hashable, Value> {
+    private var entries: [Key: (expires: Date, value: Value)] = [:]
+    let limit: Int
+    let lifetime: TimeInterval
+
+    init(limit: Int, lifetime: TimeInterval = 600) {
+        self.limit = limit
+        self.lifetime = lifetime
+    }
+
+    func value(for key: Key, now: Date = Date()) -> Value? {
+        guard let entry = entries[key], entry.expires > now else { return nil }
+        return entry.value
+    }
+
+    mutating func insert(_ value: Value, for key: Key, now: Date = Date()) {
+        if entries[key] == nil, entries.count >= limit,
+            let oldest = entries.min(by: { $0.value.expires < $1.value.expires })
+        {
+            entries.removeValue(forKey: oldest.key)
+        }
+        entries[key] = (now.addingTimeInterval(lifetime), value)
+    }
+}
+
+/// Shared HTTP, URL, identifier and PDF file helpers for discovery clients.
+enum DiscoveryHTTP {
+    private static let pathAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~:"))
+
+    static func collapseWhitespace(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    static func stripArxivVersion(_ id: String) -> String {
+        id.replacingOccurrences(of: #"v[1-9][0-9]*$"#, with: "", options: .regularExpression)
+    }
+
+    static func singleUnique(_ values: [String]) -> String? {
+        let unique = Set(values)
+        return unique.count == 1 ? unique.first : nil
+    }
+
+    static func deduplicate(_ candidates: [PaperCandidate], limit: Int) -> [PaperCandidate] {
+        var seen = Set<String>()
+        return Array(candidates.filter { seen.insert($0.id).inserted }.prefix(limit))
+    }
+
+    static func encodePathSegment(_ value: String) -> String? {
+        value.addingPercentEncoding(withAllowedCharacters: pathAllowed)
+    }
+
+    static func rethrowIfCancelled(_ error: Error) throws {
+        try Task.checkCancellation()
+        if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+    }
+
+    static func cleanURL(_ raw: String, schemes: [String] = ["https"], allowQuery: Bool = false) -> URL? {
+        guard let url = URL(string: raw), let scheme = url.scheme, schemes.contains(scheme),
+            url.user == nil, url.password == nil, url.port == nil, url.fragment == nil,
+            allowQuery || url.query == nil,
+            !url.pathComponents.contains(".."), !url.pathComponents.contains(".")
+        else { return nil }
+        return url
+    }
+
+    static func url(_ base: String, query: [(String, String)], encodePlus: Bool = false) -> URL? {
+        guard var components = URLComponents(string: base) else { return nil }
+        components.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) }
+        if encodePlus {
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url
+    }
+
+    static func request(
+        _ url: URL, accept: String = "application/json",
+        userAgent: String? = "PageWise (+https://github.com/Hean-Yi/PageWise)", timeout: TimeInterval = 12
+    ) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        if let userAgent { request.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
+        return request
+    }
+
+    static func retryDate(_ header: String?, now: Date = Date()) -> Date? {
+        guard let value = header?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        if value.utf8.allSatisfy({ (48...57).contains($0) }), let seconds = Double(value) {
+            return now.addingTimeInterval(min(seconds, max(0, Date.distantFuture.timeIntervalSince(now))))
+        }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(secondsFromGMT: 0)
+        format.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss 'GMT'"
+        return format.date(from: value)
+    }
+
+    static func moveVerifiedPDF(
+        from file: URL, verifyDocument: Bool, invalidMessage: String
+    ) throws -> URL {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        guard try handle.read(upToCount: 1_024)?.range(of: Data("%PDF-".utf8)) != nil else {
+            throw ReaderError.message(invalidMessage)
+        }
+        if verifyDocument {
+            guard let document = PDFDocument(url: file), !document.isLocked, document.pageCount > 0 else {
+                throw ReaderError.message(invalidMessage)
+            }
+        }
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
+        do {
+            try FileManager.default.moveItem(at: file, to: target)
+            try Task.checkCancellation()
+            return target
+        } catch {
+            try? FileManager.default.removeItem(at: target)
+            throw error
+        }
     }
 }

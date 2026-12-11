@@ -47,12 +47,8 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
     func makeView() -> WKWebView {
         let view = HTMLWebViewPool.take()
         webView = view
-        let config = view.configuration
-        config.userContentController.add(self, contentWorld: .defaultClient, name: "reader")
-        config.userContentController.addUserScript(
-            WKUserScript(
-                source: HTMLReaderScript.source,
-                injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
+        view.configuration.userContentController.installClient(
+            handler: self, names: ["reader"], scripts: [HTMLReaderScript.source])
         view.navigationDelegate = self
         view.allowsBackForwardNavigationGestures = false
         return view
@@ -67,8 +63,7 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
         requestedNavigation = nil
         releaseDocument()
         view.navigationDelegate = nil
-        view.configuration.userContentController.removeScriptMessageHandler(
-            forName: "reader", contentWorld: .defaultClient)
+        view.configuration.userContentController.removeClientHandlers(["reader"])
         HTMLWebViewPool.recycle(view)
     }
 
@@ -145,30 +140,25 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
     }
 
     private func releaseDocument() {
-        if let leasedURL {
-            HTMLReadingStore.releaseOpenDocument(leasedURL)
-            if let paper = model.state.papers.first(where: { $0.id == paperID }) {
-                HTMLReadingStore.removeSupersededDocument(leasedURL, root: model.root, paper: paper)
-            }
-            self.leasedURL = nil
+        guard let leasedURL else { return }
+        HTMLReadingStore.releaseOpenDocument(leasedURL)
+        if let paper = model.state.papers.first(where: { $0.id == paperID }) {
+            HTMLReadingStore.removeSupersededDocument(leasedURL, root: model.root, paper: paper)
         }
+        self.leasedURL = nil
     }
 
     private func updateState(_ view: WKWebView) {
         guard ready, model.selectedPaperID == paperID else { return }
         if hasSelection && model.selectionText.isEmpty {
             hasSelection = false
-            view.callAsyncJavaScript(
-                "window.paperReader.clearSelection()", arguments: [:], in: nil,
-                in: .defaultClient, completionHandler: nil)
+            view.callClient("window.paperReader.clearSelection()")
         }
         reportReadiness(view)
         let draft = model.translationDraft.flatMap { $0.paperID == paperID ? $0.html : nil } ?? ""
         if draftHTML != draft {
             draftHTML = draft
-            view.callAsyncJavaScript(
-                "window.paperReader.draft(html, paperID)", arguments: ["html": draft, "paperID": paperID!.uuidString],
-                in: nil, in: .defaultClient, completionHandler: nil)
+            view.callClient("window.paperReader.draft(html, paperID)", ["html": draft, "paperID": paperID!.uuidString])
         }
         let marks = model.displayedHTMLHighlights
         if highlightSnapshot != marks {
@@ -181,24 +171,16 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
                     "sourceOnly": $0.linksTranslation == true, "target": $0.htmlTarget ?? "",
                 ]
             }
-            view.callAsyncJavaScript(
-                "window.paperReader.highlights(marks)", arguments: ["marks": values], in: nil,
-                in: .defaultClient, completionHandler: nil)
+            view.callClient("window.paperReader.highlights(marks)", ["marks": values])
         }
         notes.update(view, sidebarOpen: sidebarOpen)
         if let index = model.jumpPage, keys.indices.contains(index) {
-            let anchor = model.jumpPassageAnchors.first
-            let data: [String: Any] =
-                anchor.map {
-                    ["key": $0.key, "target": $0.target, "text": $0.text, "start": $0.start, "end": $0.end]
-                } ?? [:]
-            view.callAsyncJavaScript(
+            let data = model.jumpPassageAnchors.first?.jsDictionary ?? [:]
+            view.callClient(
                 """
-                const r = anchor.key === key ? window.paperSelection?.rangesFor(anchor)[0] : null;
-                if (r) window.scrollBy(0, r.getBoundingClientRect().top - innerHeight * 0.3);
-                else window.paperReader.jump(key);
-                """, arguments: ["key": keys[index], "anchor": data], in: nil,
-                in: .defaultClient, completionHandler: nil)
+                const r=anchor.key===key?window.paperSelection?.rangesFor(anchor)[0]:null;
+                if(r)window.scrollBy(0,r.getBoundingClientRect().top-innerHeight*0.3);else window.paperReader.jump(key);
+                """, ["key": keys[index], "anchor": data])
             Task { @MainActor [weak self] in
                 guard let self, self.model.selectedPaperID == self.paperID, self.model.jumpPage == index else { return }
                 self.model.recordVisiblePage(index)
@@ -208,8 +190,7 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
     }
 
     private func reportReadiness(_ view: WKWebView) {
-        guard let paper = model.paper, let job = paper.reflowJob, !job.hasPresentedContent,
-            let path = loadedPath
+        guard let paper = model.paper, let job = paper.reflowJob, !job.hasPresentedContent, let path = loadedPath
         else { return }
         let stamp = path + String(job.finished)
         guard readinessStamp != stamp else { return }
@@ -218,13 +199,13 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
         view.callAsyncJavaScript(
             """
             await document.fonts.ready;
-            const sections = [...document.querySelectorAll('#reader > section')].filter(s =>
-                s.querySelector('.translation:not(.pending)') && s.querySelector('p:not(.translation),li') &&
-                !s.querySelector('figure,.paper-authors,.source-page,.pdf-region'));
-            const images = [...document.images].filter(i => i.getBoundingClientRect().top < innerHeight * 2);
-            const decoded = await Promise.all(images.map(i => i.decode().then(() => true).catch(() => false)));
-            const height = sections.reduce((n,s) => n + [...s.querySelectorAll('p,li,.translation')].reduce((h,e) => h+e.getBoundingClientRect().height,0),0);
-            return {count:sections.length,height:height,viewport:innerHeight,ready:decoded.every(Boolean)};
+            const sections=[...document.querySelectorAll('#reader > section')].filter(s=>
+              s.querySelector('.translation:not(.pending)')&&s.querySelector('p:not(.translation),li')&&
+              !s.querySelector('figure,.paper-authors,.source-page,.pdf-region'));
+            const images=[...document.images].filter(i=>i.getBoundingClientRect().top<innerHeight*2);
+            const decoded=await Promise.all(images.map(i=>i.decode().then(()=>true).catch(()=>false)));
+            const height=sections.reduce((n,s)=>n+[...s.querySelectorAll('p,li,.translation')].reduce((h,e)=>h+e.getBoundingClientRect().height,0),0);
+            return {count:sections.length,height,viewport:innerHeight,ready:decoded.every(Boolean)};
             """, arguments: [:], in: nil, in: .defaultClient
         ) { [weak self] result in
             guard let self, self.model.selectedPaperID == expectedID,
@@ -238,23 +219,16 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        // A recycled WebView can deliver the previous warmup navigation after a new URL was requested.
-        // Only the requested document may publish state or consume the highlight/note snapshots.
         guard let requestedNavigation, navigation === requestedNavigation,
             webView.url?.standardizedFileURL == requestedURL, paperID == model.selectedPaperID
         else { return }
         ready = true
         webView.isHidden = false
-        // Older editions stored the source title in <head>. Correct its spoken label in memory.
         if let title = model.paper?.displayTitle, title != model.paper?.title {
-            webView.callAsyncJavaScript(
-                "document.title = title", arguments: ["title": title],
-                in: nil, in: .defaultClient, completionHandler: nil)
+            webView.callClient("document.title = title", ["title": title])
         }
         if keys.indices.contains(model.visiblePage) {
-            webView.callAsyncJavaScript(
-                "window.paperReader.jump(key)", arguments: ["key": keys[model.visiblePage]],
-                in: nil, in: .defaultClient, completionHandler: nil)
+            webView.callClient("window.paperReader.jump(key)", ["key": keys[model.visiblePage]])
         }
         update(webView)
     }
@@ -294,7 +268,6 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
             message.frameInfo.request.url?.standardizedFileURL == requestedURL,
             let value = message.body as? [String: Any], let kind = value["kind"] as? String
         else { return }
-        let index = (value["key"] as? String).flatMap { keys.firstIndex(of: $0) }
         if kind.hasPrefix("note"), let webView {
             notes.receive(value, view: webView)
             return
@@ -304,8 +277,8 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
             #if DEBUG
                 if let setup = value["setup"] as? Double, let frame = value["frame"] as? Double,
                     let prepared = value["prepared"] as? Double,
-                    setup.isFinite, frame.isFinite, prepared.isFinite, (0...60_000).contains(setup),
-                    (0...60_000).contains(frame), (0...60_000).contains(prepared)
+                    setup.isFinite, frame.isFinite, prepared.isFinite,
+                    [setup, frame, prepared].allSatisfy({ (0...60_000).contains($0) })
                 {
                     Logger(subsystem: "dev.paperreader.mac", category: "ImagePreview")
                         .notice(
@@ -314,7 +287,9 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
                 }
             #endif
         case "position":
-            if ready, let index { model.recordVisiblePage(index) }
+            if ready, let index = (value["key"] as? String).flatMap({ keys.firstIndex(of: $0) }) {
+                model.recordVisiblePage(index)
+            }
         case "selection":
             guard let values = value["parts"] as? [[String: Any]], values.count <= 10_000 else { return }
             var parts: [HTMLTextSelection] = []
@@ -322,9 +297,7 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
             var total = 0
             for item in values {
                 guard let key = item["key"] as? String, let index = keys.firstIndex(of: key), index >= lastIndex,
-                    let target = item["target"] as? String,
-                    target == "source" || target == "translation"
-                        || (target.hasPrefix("object:") && Int(target.dropFirst(7)).map { $0 >= 0 } == true),
+                    let target = item["target"] as? String, WebCanvasSupport.isValidHTMLTarget(target),
                     let text = item["text"] as? String, !text.isEmpty,
                     let start = item["start"] as? Int, let end = item["end"] as? Int,
                     start >= 0, end > start, end <= 2_000_000, end - start == text.utf16.count
@@ -346,16 +319,13 @@ final class HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHand
             }
             hasSelection = !parts.isEmpty
             model.captureHTMLSelection(parts)
-        case "annotationError":
-            model.message = "旧批注位置未能核对，未修改该批注。"
-        case "annotationAction":
-            model.performHTMLAnnotation(value)
-        case "selectionBookmark":
-            model.bookmarkHTMLSelection()
+        case "annotationError": model.message = "旧批注位置未能核对，未修改该批注。"
+        case "annotationAction": model.performHTMLAnnotation(value)
+        case "selectionBookmark": model.bookmarkHTMLSelection()
         case "imageError": model.message = "部分图片未能显示，请切换原版查看完整内容。"
         case "missingLink": model.message = "引用目标尚未生成，完成对应段落后即可跳转；也可以切换原版查看。"
         case "externalLink":
-            guard let value = value["url"] as? String, let url = URL(string: value),
+            guard let raw = value["url"] as? String, let url = URL(string: raw),
                 ["http", "https"].contains(url.scheme ?? ""), url.host != nil, url.user == nil, url.password == nil
             else { return }
             NSWorkspace.shared.open(url)
