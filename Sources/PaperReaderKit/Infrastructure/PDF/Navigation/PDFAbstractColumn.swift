@@ -17,13 +17,11 @@ enum PDFAbstractColumn {
         var lines: [Line] = []
         for row in selection.selectionsByLine() {
             try Task.checkCancellation()
-            guard let text = row.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            guard let text = row.string?.pdfTrimmed, !text.isEmpty else {
                 continue
             }
             let bounds = row.bounds(for: page)
-            if !bounds.isEmpty, bounds.width.isFinite, bounds.height.isFinite, bounds.height > 1,
-                bounds.width >= bounds.height
-            {
+            if bounds.isFiniteNonEmpty, bounds.height > 1, bounds.width >= bounds.height {
                 lines.append(.init(text: text, bounds: bounds))
             }
         }
@@ -61,7 +59,7 @@ enum PDFAbstractColumn {
                 guard gap < max(34, first.bounds.height * 3.7) else { return nil }
             }
             guard body.utf8.count + line.text.utf8.count < 48_000 else { return nil }
-            append(line.text, to: &body)
+            PDFEnglishLineBreak.append(line.text, to: &body)
             previous = line
         }
         return nil
@@ -119,7 +117,7 @@ enum PDFAbstractColumn {
         var body = ""
         for line in block {
             guard body.utf8.count + line.text.utf8.count < 48_000 else { return nil }
-            append(line.text, to: &body)
+            PDFEnglishLineBreak.append(line.text, to: &body)
         }
         guard body.count >= 130, body.filter({ ".!?。！？".contains($0) }).count >= 2 else { return nil }
         return body
@@ -130,16 +128,5 @@ enum PDFAbstractColumn {
             of:
                 #"(?i)^(?:[*†‡]\s*)?(?:correspond(?:ence|ing author)|contacts?|e-?mail|date|published|code|project(?: page)?|website|equal contribution)\s*[:：\s]|^(?:https?://|www\.|github\.com/)|^\S+@\S+$"#,
             options: .regularExpression) != nil
-    }
-
-    private static func append(_ line: String, to body: inout String) {
-        if !body.isEmpty {
-            switch PDFEnglishLineBreak.separator(after: body, before: line, spellings: []) {
-            case .space: body += " "
-            case .removeHyphen: body.removeLast()
-            case .joined: break
-            }
-        }
-        body += line
     }
 }

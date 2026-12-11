@@ -10,12 +10,18 @@ extension ReaderAgentBase {
         let note: ReadingNote
     }
 
+    private func requireAllowed(_ allowed: Bool, _ message: String) throws {
+        guard allowed else { throw ReaderError.toolValidation(.policyDenied, message) }
+    }
+
+    func requireMemoryEnabled(_ useMemory: Bool) throws {
+        try requireAllowed(useMemory, "本轮已跳过个人记忆。")
+    }
+
     func sharedValidateRememberPreference(
         quote: String, declarations: [String], toolAllowed: Bool
     ) throws -> String {
-        guard toolAllowed else {
-            throw ReaderError.toolValidation(.policyDenied, "本轮未开放记录回答偏好。")
-        }
+        try requireAllowed(toolAllowed, "本轮未开放记录回答偏好。")
         guard let declared = declarations.first(where: { ReaderPreference.sameStatement($0, quote) }) else {
             throw ReaderError.toolValidation(.preconditionMissing, "请仅引用读者本轮明确表达的长期偏好。")
         }
@@ -23,17 +29,10 @@ extension ReaderAgentBase {
     }
 
     func sharedBuildMemoryProposal(
-        statement: String,
-        noteResult: UUID?,
-        quote: String,
-        turnID: UUID,
-        question: String,
-        canPropose: Bool,
-        resolveNote: (UUID) -> (note: ReadingNote, excerpt: String)?
+        statement: String, noteResult: UUID?, quote: String, turnID: UUID, question: String,
+        canPropose: Bool, resolveNote: (UUID) -> (note: ReadingNote, excerpt: String)?
     ) throws -> MemoryStatementProposal {
-        guard canPropose else {
-            throw ReaderError.toolValidation(.policyDenied, "本轮不记录新的长期记忆。")
-        }
+        try requireAllowed(canPropose, "本轮不记录新的长期记忆。")
         let proposal: MemoryStatementProposal
         if let noteResult {
             guard let resolved = resolveNote(noteResult) else {
@@ -45,21 +44,16 @@ extension ReaderAgentBase {
             proposal = try MemoryStatementProposal(
                 statement: statement, readerTurnID: turnID, readerMessage: question, quote: quote)
         }
-        guard
-            MemoryStatementProposal.isEligible(
-                proposal.item, in: reader.state, excluding: reader.pendingImportIDs)
-        else {
-            throw ReaderError.toolValidation(.policyDenied, "线索与既有记忆重复、已撤回，或来自派生笔记。")
-        }
+        try requireAllowed(
+            MemoryStatementProposal.isEligible(proposal.item, in: reader.state, excluding: reader.pendingImportIDs),
+            "线索与既有记忆重复、已撤回，或来自派生笔记。")
         return proposal
     }
 
     func sharedPrepareReviseMemory(
         memoryID: UUID, statement: String, expectedRevision: String?, question: String, canMutate: Bool
     ) throws -> MemoryRecordMutation {
-        guard canMutate else {
-            throw ReaderError.toolValidation(.policyDenied, "本轮没有明确要求更正已有记忆。")
-        }
+        try requireAllowed(canMutate, "本轮没有明确要求更正已有记忆。")
         return try reader.buildMemoryRevisionMutation(
             memoryID: memoryID, statement: statement, expectedRevision: expectedRevision, question: question)
     }
@@ -67,28 +61,17 @@ extension ReaderAgentBase {
     func sharedPrepareForgetMemory(
         memoryID: UUID, expectedRevision: String?, question: String, canMutate: Bool, recalledIDs: Set<UUID>
     ) throws -> MemoryRecordMutation {
-        guard canMutate else {
-            throw ReaderError.toolValidation(.policyDenied, "本轮没有明确要求删除这条记忆。")
-        }
+        try requireAllowed(canMutate, "本轮没有明确要求删除这条记忆。")
         return try reader.buildMemoryForgetMutation(
             memoryID: memoryID, expectedRevision: expectedRevision, question: question, recalledIDs: recalledIDs)
     }
 
     func sharedExplorePaperGraph(
-        requestedPaperID: UUID?,
-        defaultPaperID: UUID?,
-        allowedPaperIDs: Set<UUID>,
-        unregisteredMessage: String,
-        query: String?,
-        depth: Int,
-        relations: [KnowledgeGraphEdge.Relation]?,
-        useMemory: Bool,
-        shelfID: UUID?,
-        limit: Int
+        requestedPaperID: UUID?, defaultPaperID: UUID?, allowedPaperIDs: Set<UUID>,
+        unregisteredMessage: String, query: String?, depth: Int, relations: [KnowledgeGraphEdge.Relation]?,
+        useMemory: Bool, shelfID: UUID?, limit: Int
     ) async throws -> KnowledgeGraphExplorationResult {
-        guard useMemory else {
-            throw ReaderError.toolValidation(.policyDenied, "本轮已跳过个人记忆。")
-        }
+        try requireMemoryEnabled(useMemory)
         let effectivePaperID: UUID?
         if let requestedPaperID {
             guard allowedPaperIDs.contains(requestedPaperID),
@@ -110,11 +93,8 @@ extension ReaderAgentBase {
     }
 
     func sharedReadPaper(
-        rawID: String,
-        page: Int,
-        allowedPaper: (UUID) -> Paper?,
-        unregisteredMessage: String,
-        pageOutOfRangeMessage: String
+        rawID: String, page: Int, allowedPaper: (UUID) -> Paper?,
+        unregisteredMessage: String, pageOutOfRangeMessage: String
     ) async throws -> (paper: Paper, passages: [ReaderModel.PaperPagePassage]) {
         guard let uuid = UUID(uuidString: rawID), let paper = allowedPaper(uuid) else {
             throw ReaderError.toolValidation(.unregisteredID, unregisteredMessage)
@@ -130,9 +110,7 @@ extension ReaderAgentBase {
     func sharedSearchLibrary(
         query: String, excludingPaperID: UUID? = nil, limit: Int, shelfID: UUID?, useMemory: Bool = true
     ) async throws -> [AgentSearchHit] {
-        guard useMemory else {
-            throw ReaderError.toolValidation(.policyDenied, "本轮已跳过个人记忆。")
-        }
+        try requireMemoryEnabled(useMemory)
         let matches = try await reader.searchLibraryPapersForAssistant(
             query: query, excludingPaperID: excludingPaperID, limit: limit, shelfID: shelfID)
         try Task.checkCancellation()
@@ -142,9 +120,7 @@ extension ReaderAgentBase {
     func sharedSearchReadingNotes(
         query: String, excludingPaperID: UUID? = nil, limit: Int, shelfID: UUID? = nil, useMemory: Bool = true
     ) async throws -> [ResolvedNoteHit] {
-        guard useMemory else {
-            throw ReaderError.toolValidation(.policyDenied, "本轮已跳过个人记忆。")
-        }
+        try requireMemoryEnabled(useMemory)
         let hits = try await reader.readingNoteEvidence(
             query: query, excluding: excludingPaperID, shelfID: shelfID, limit: limit)
         try Task.checkCancellation()

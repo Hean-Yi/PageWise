@@ -182,7 +182,7 @@ extension PDFSentenceExtractor {
     }
 
     private static func referenceHeading(_ text: String) -> Bool {
-        let label = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = text.lowercased().pdfTrimmed
         guard label.count < 35 else { return false }
         return label.wholeMatch(
             of:
@@ -192,7 +192,7 @@ extension PDFSentenceExtractor {
     }
 
     static func endOfReferences(_ text: String) -> Bool {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = text.pdfTrimmed
         guard t.count < 100 else { return false }
         let lower = t.lowercased()
         if lower.wholeMatch(
@@ -358,14 +358,11 @@ extension PDFSentenceExtractor {
                 entries.append(text)
             } else {
                 let last = entries.count - 1
-                if !continuesLink(entries[last], next: text) {
-                    switch PDFEnglishLineBreak.separator(after: entries[last], before: text, spellings: spellings) {
-                    case .space: entries[last] += " "
-                    case .removeHyphen: entries[last].removeLast()
-                    case .joined: break
-                    }
+                if continuesLink(entries[last], next: text) {
+                    entries[last] += text
+                } else {
+                    PDFEnglishLineBreak.append(text, to: &entries[last], spellings: spellings)
                 }
-                entries[last] += text
             }
         }
         // Dense blocks with no separable markers, hanging indents or entry spacing keep the

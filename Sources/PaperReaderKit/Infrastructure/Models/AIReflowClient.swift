@@ -2,6 +2,30 @@ import Foundation
 import OSLog
 
 extension ModelClient {
+    func makeReflowSession(
+        sources: [TextBlock], settings: ModelSettings, acceptedPlan: AIReflowPlan?,
+        committed: Set<UUID>, maxOutputTokens: Int? = nil, translationBlockLimit: Int? = nil,
+        onPlan: @escaping @Sendable (AIReflowPlan) async throws -> Void,
+        onDraft: @escaping @Sendable (TextBlock, String) async throws -> Void,
+        onBlock: @escaping @Sendable (BilingualBlock, [UUID]) async throws -> Void
+    ) throws -> (evidence: AIReflowEvidence, requestID: UUID, windowID: UUID, stream: AIReflowStream) {
+        let evidence = try AIReflowEvidence(sources)
+        if let maxOutputTokens {
+            guard (256...32_768).contains(maxOutputTokens),
+                translationBlockLimit.map({ (1...8).contains($0) }) ?? true
+            else { throw AIReflowEvidence.invalid() }
+        }
+        let requestID = UUID()
+        let windowID = acceptedPlan?.windowID ?? UUID()
+        let stream = try AIReflowStream(
+            evidence: evidence, requestID: requestID, windowID: windowID,
+            configurationDigest: try AIReflowEvidence.configurationDigest(settings),
+            acceptedPlan: acceptedPlan, committed: committed,
+            translationBlockLimit: translationBlockLimit, compactEvents: true,
+            onPlan: onPlan, onDraft: onDraft, onBlock: onBlock)
+        return (evidence, requestID, windowID, stream)
+    }
+
     /// One bounded request produces a validated plan and incrementally publishes its blocks.
     /// Resume with the exact same sources and accepted plan, including already committed sources.
     public func reflowAndTranslate(
@@ -13,20 +37,13 @@ extension ModelClient {
         onDraft: @escaping @Sendable (TextBlock, String) async throws -> Void,
         onBlock: @escaping @Sendable (BilingualBlock, [UUID]) async throws -> Void
     ) async throws {
-        let evidence = try AIReflowEvidence(sources)
-        guard (256...32_768).contains(maxOutputTokens), translationBlockLimit.map({ (1...8).contains($0) }) ?? true
-        else { throw AIReflowEvidence.invalid() }
-        let configurationDigest = try AIReflowEvidence.configurationDigest(settings)
-        let requestID = UUID()
-        let windowID = acceptedPlan?.windowID ?? UUID()
-        let stream = try AIReflowStream(
-            evidence: evidence, requestID: requestID, windowID: windowID, configurationDigest: configurationDigest,
-            acceptedPlan: acceptedPlan, committed: committedPlanBlockIDs,
-            translationBlockLimit: translationBlockLimit, compactEvents: true,
+        let session = try makeReflowSession(
+            sources: sources, settings: settings, acceptedPlan: acceptedPlan, committed: committedPlanBlockIDs,
+            maxOutputTokens: maxOutputTokens, translationBlockLimit: translationBlockLimit,
             onPlan: onPlan, onDraft: onDraft, onBlock: onBlock)
-        let envelope = AIReflowEnvelopeStream(stream: stream)
+        let envelope = AIReflowEnvelopeStream(stream: session.stream)
         let input = try Self.reflowInput(
-            evidence, title: title, requestID: requestID, windowID: windowID,
+            session.evidence, title: title, requestID: session.requestID, windowID: session.windowID,
             acceptedPlan: acceptedPlan, committed: committedPlanBlockIDs, translationBlockLimit: translationBlockLimit)
         let started = Date()
         let logger = Logger(subsystem: "dev.paperreader", category: "ReflowTiming")

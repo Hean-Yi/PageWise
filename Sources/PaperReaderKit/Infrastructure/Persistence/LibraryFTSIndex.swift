@@ -28,18 +28,32 @@ final class LibraryFTSIndex: @unchecked Sendable {
         let text: String
     }
 
+    private static let schemaVersion: Int32 = 2
+
     private let connection: SQLitePersistentHandle
-    private var hasTrigram = false
     private var available = false
+    private(set) var writeTransactionCount = 0
 
     init(url: URL? = nil) {
-        var trigramSupported = false
         let isFileBacked = url != nil
         self.connection = SQLitePersistentHandle(url: url) { db in
             if isFileBacked {
                 try SQLiteHelpers.execute(db, "PRAGMA journal_mode=WAL")
                 try SQLiteHelpers.execute(db, "PRAGMA synchronous=NORMAL")
                 try SQLiteHelpers.execute(db, "PRAGMA busy_timeout=5000")
+            }
+            let currentVersion = try SQLiteHelpers.prepare(db, "PRAGMA user_version") { stmt -> Int32 in
+                sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : 0
+            }
+            if currentVersion != Self.schemaVersion {
+                try SQLiteHelpers.execute(
+                    db,
+                    """
+                    DROP TABLE IF EXISTS paper_fts;
+                    DROP TABLE IF EXISTS paper_fts_trigram;
+                    DROP TABLE IF EXISTS paper_fts_meta;
+                    DROP TABLE IF EXISTS paper_fts_rows;
+                    """)
             }
             let ddl = """
                 CREATE VIRTUAL TABLE IF NOT EXISTS paper_fts USING fts5(
@@ -48,6 +62,8 @@ final class LibraryFTSIndex: @unchecked Sendable {
                     source_page UNINDEXED,
                     title,
                     body,
+                    title_cjk2,
+                    body_cjk2,
                     tokenize = 'unicode61 remove_diacritics 2'
                 );
                 CREATE TABLE IF NOT EXISTS paper_fts_meta (
@@ -56,32 +72,56 @@ final class LibraryFTSIndex: @unchecked Sendable {
                 );
                 CREATE TABLE IF NOT EXISTS paper_fts_rows (
                     paper_id TEXT NOT NULL,
-                    table_kind INTEGER NOT NULL,
                     row_id INTEGER NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_fts_rows_paper ON paper_fts_rows(paper_id, table_kind);
+                CREATE INDEX IF NOT EXISTS idx_fts_rows_paper ON paper_fts_rows(paper_id);
+                PRAGMA user_version = \(Self.schemaVersion);
                 """
             try SQLiteHelpers.execute(db, ddl)
-            let trigramDDL = """
-                CREATE VIRTUAL TABLE IF NOT EXISTS paper_fts_trigram USING fts5(
-                    paper_id UNINDEXED,
-                    block_id UNINDEXED,
-                    source_page UNINDEXED,
-                    title,
-                    body,
-                    tokenize = 'trigram'
-                );
-                """
-            trigramSupported = sqlite3_exec(db, trigramDDL, nil, nil, nil) == SQLITE_OK
         }
         // Eagerly initialize schema with corruption auto-recovery so corrupt files are wiped & rebuilt immediately.
         if (try? connection.withCorruptionRecovery { _ in () }) != nil {
-            self.hasTrigram = trigramSupported
             self.available = true
         }
     }
 
     var isAvailable: Bool { available }
+
+    /// Emits space-separated CJK 2-grams (plus standalone 1-char CJK runs) for FTS5 `unicode61` indexing.
+    /// Pure ASCII text returns `""` in O(n) with zero allocations; non-CJK gaps insert an `"x"` boundary
+    /// token so adjacent CJK runs cannot falsely match across punctuation or Latin words.
+    static func cjkBigrams(_ text: String) -> String {
+        if text.utf8.allSatisfy({ $0 < 0x80 }) { return "" }
+        var output = ""
+        var prev: UnicodeScalar?
+        var runLength = 0
+        func flushRun(addBoundary: Bool) {
+            if runLength == 1, let single = prev {
+                if !output.isEmpty { output.append(" ") }
+                output.unicodeScalars.append(single)
+            }
+            if runLength > 0, addBoundary {
+                output.append(" x")
+            }
+            prev = nil
+            runLength = 0
+        }
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isIdeographic {
+                if let previous = prev {
+                    if !output.isEmpty { output.append(" ") }
+                    output.unicodeScalars.append(previous)
+                    output.unicodeScalars.append(scalar)
+                }
+                prev = scalar
+                runLength += 1
+            } else {
+                flushRun(addBoundary: true)
+            }
+        }
+        flushRun(addBoundary: false)
+        return output
+    }
 
     private func withRecoveredDB<T>(_ body: (OpaquePointer) throws -> T) -> T? {
         guard available else { return nil }
@@ -103,6 +143,23 @@ final class LibraryFTSIndex: @unchecked Sendable {
         } ?? []
     }
 
+    func allFingerprints() -> [UUID: String] {
+        withRecoveredDB { db in
+            try SQLiteHelpers.prepare(db, "SELECT paper_id, fingerprint FROM paper_fts_meta") { stmt in
+                var result: [UUID: String] = [:]
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let raw = SQLiteHelpers.columnText(stmt, column: 0),
+                        let id = UUID(uuidString: raw),
+                        let fp = SQLiteHelpers.columnText(stmt, column: 1)
+                    {
+                        result[id] = fp
+                    }
+                }
+                return result
+            }
+        } ?? [:]
+    }
+
     func storedFingerprint(for paperID: UUID) -> String? {
         withRecoveredDB { db in
             try Self.storedFingerprintLocked(for: paperID, in: db)
@@ -120,15 +177,18 @@ final class LibraryFTSIndex: @unchecked Sendable {
     func remove(paperID: UUID) {
         _ = withRecoveredDB { db in
             try SQLiteHelpers.withImmediateTransaction(db) {
-                try Self.removeLocked(paperID: paperID, hasTrigram: hasTrigram, in: db)
+                try Self.removeLocked(paperID: paperID, in: db)
             }
+            writeTransactionCount += 1
         }
     }
 
-    private static func removeLocked(paperID: UUID, hasTrigram: Bool, in db: OpaquePointer) throws {
-        try deleteRowsLocked(paperID: paperID, table: "paper_fts", tableKind: 0, in: db)
-        if hasTrigram {
-            try deleteRowsLocked(paperID: paperID, table: "paper_fts_trigram", tableKind: 1, in: db)
+    private static func removeLocked(paperID: UUID, in db: OpaquePointer) throws {
+        // Use indexed rowid mapping to avoid full-table FTS scans on UNINDEXED `paper_id`.
+        let deleteFTSSQL = "DELETE FROM paper_fts WHERE rowid IN (SELECT row_id FROM paper_fts_rows WHERE paper_id = ?)"
+        try SQLiteHelpers.prepare(db, deleteFTSSQL) { stmt in
+            try SQLiteHelpers.bindText(paperID.uuidString, to: 1, in: stmt)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
         }
         try SQLiteHelpers.prepare(db, "DELETE FROM paper_fts_rows WHERE paper_id = ?") { stmt in
             try SQLiteHelpers.bindText(paperID.uuidString, to: 1, in: stmt)
@@ -136,22 +196,6 @@ final class LibraryFTSIndex: @unchecked Sendable {
         }
         try SQLiteHelpers.prepare(db, "DELETE FROM paper_fts_meta WHERE paper_id = ?") { stmt in
             try SQLiteHelpers.bindText(paperID.uuidString, to: 1, in: stmt)
-            guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
-        }
-    }
-
-    private static func deleteRowsLocked(
-        paperID: UUID, table: String, tableKind: Int32, in db: OpaquePointer
-    ) throws {
-        // Use indexed rowid mapping to avoid full-table FTS scans on UNINDEXED `paper_id`.
-        let sql = """
-            DELETE FROM \(table) WHERE rowid IN (
-                SELECT row_id FROM paper_fts_rows WHERE paper_id = ? AND table_kind = ?
-            )
-            """
-        try SQLiteHelpers.prepare(db, sql) { stmt in
-            try SQLiteHelpers.bindText(paperID.uuidString, to: 1, in: stmt)
-            sqlite3_bind_int(stmt, 2, tableKind)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
         }
     }
@@ -172,7 +216,7 @@ final class LibraryFTSIndex: @unchecked Sendable {
         _ = withRecoveredDB { db in
             try SQLiteHelpers.withImmediateTransaction(db) {
                 for paperID in removing {
-                    try Self.removeLocked(paperID: paperID, hasTrigram: hasTrigram, in: db)
+                    try Self.removeLocked(paperID: paperID, in: db)
                 }
                 for item in upserting {
                     if let fp = item.fingerprint,
@@ -180,18 +224,12 @@ final class LibraryFTSIndex: @unchecked Sendable {
                     {
                         continue
                     }
-                    try Self.removeLocked(paperID: item.paperID, hasTrigram: hasTrigram, in: db)
+                    try Self.removeLocked(paperID: item.paperID, in: db)
                     let rows =
                         item.passages.isEmpty
                         ? [(blockID: UUID?.none, sourcePage: Int?.none, text: "")]
                         : item.passages
-                    try Self.insertRowsLocked(
-                        paperID: item.paperID, title: item.title, rows: rows, table: "paper_fts", tableKind: 0, in: db)
-                    if hasTrigram {
-                        try? Self.insertRowsLocked(
-                            paperID: item.paperID, title: item.title, rows: rows,
-                            table: "paper_fts_trigram", tableKind: 1, in: db)
-                    }
+                    try Self.insertRowsLocked(paperID: item.paperID, title: item.title, rows: rows, in: db)
                     if let fp = item.fingerprint {
                         try SQLiteHelpers.prepare(
                             db, "INSERT OR REPLACE INTO paper_fts_meta(paper_id, fingerprint) VALUES (?, ?)"
@@ -203,15 +241,18 @@ final class LibraryFTSIndex: @unchecked Sendable {
                     }
                 }
             }
+            writeTransactionCount += 1
         }
     }
 
     private static func insertRowsLocked(
         paperID: UUID, title: String, rows: [(blockID: UUID?, sourcePage: Int?, text: String)],
-        table: String, tableKind: Int32, in db: OpaquePointer
+        in db: OpaquePointer
     ) throws {
-        let sql = "INSERT INTO \(table)(paper_id, block_id, source_page, title, body) VALUES (?, ?, ?, ?, ?)"
-        let mapSQL = "INSERT INTO paper_fts_rows(paper_id, table_kind, row_id) VALUES (?, ?, ?)"
+        let sql =
+            "INSERT INTO paper_fts(paper_id, block_id, source_page, title, body, title_cjk2, body_cjk2) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        let mapSQL = "INSERT INTO paper_fts_rows(paper_id, row_id) VALUES (?, ?)"
+        let titleCJK2 = cjkBigrams(title)
         try SQLiteHelpers.prepare(db, sql) { stmt in
             try SQLiteHelpers.prepare(db, mapSQL) { mapStmt in
                 for row in rows {
@@ -226,12 +267,13 @@ final class LibraryFTSIndex: @unchecked Sendable {
                     }
                     try SQLiteHelpers.bindText(title, to: 4, in: stmt)
                     try SQLiteHelpers.bindText(row.text, to: 5, in: stmt)
+                    try SQLiteHelpers.bindText(titleCJK2, to: 6, in: stmt)
+                    try SQLiteHelpers.bindText(cjkBigrams(row.text), to: 7, in: stmt)
                     guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
                     let rowID = sqlite3_last_insert_rowid(db)
                     sqlite3_reset(mapStmt)
                     try SQLiteHelpers.bindText(paperID.uuidString, to: 1, in: mapStmt)
-                    sqlite3_bind_int(mapStmt, 2, tableKind)
-                    sqlite3_bind_int64(mapStmt, 3, rowID)
+                    sqlite3_bind_int64(mapStmt, 2, rowID)
                     guard sqlite3_step(mapStmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
                 }
             }
@@ -245,7 +287,7 @@ final class LibraryFTSIndex: @unchecked Sendable {
                 SELECT f.block_id, f.source_page, f.body
                 FROM paper_fts_rows r
                 JOIN paper_fts f ON f.rowid = r.row_id
-                WHERE r.paper_id = ? AND r.table_kind = 0
+                WHERE r.paper_id = ?
                 ORDER BY r.row_id ASC
                 """
             return try SQLiteHelpers.prepare(db, sql) { stmt in
@@ -272,7 +314,7 @@ final class LibraryFTSIndex: @unchecked Sendable {
                 SELECT f.block_id, f.source_page, f.body
                 FROM paper_fts_rows r
                 JOIN paper_fts f ON f.rowid = r.row_id
-                WHERE r.paper_id = ? AND r.table_kind = 0
+                WHERE r.paper_id = ?
                 ORDER BY r.row_id ASC
                 LIMIT 1 OFFSET ?
                 """
@@ -295,38 +337,45 @@ final class LibraryFTSIndex: @unchecked Sendable {
         let sanitized = terms.compactMap { raw -> String? in
             let clean = raw.filter { $0.isLetter || $0.isNumber }
             guard !clean.isEmpty else { return nil }
-            return "\"\(clean)\"*"
+            return "{title body} : \"\(clean)\"*"
         }.sorted()
         guard !sanitized.isEmpty else { return [] }
         let matchQuery = sanitized.joined(separator: requireAllTerms ? " AND " : " OR ")
         return withRecoveredDB { db in
-            try Self.runQueryLocked(table: "paper_fts", matchQuery: matchQuery, limit: limit, in: db)
+            try Self.runQueryLocked(matchQuery: matchQuery, limit: limit, in: db)
         } ?? []
     }
 
-    /// Trigram BM25 lookup for >=3-character CJK or substring terms so mixed Chinese/English
-    /// queries do not bypass SQLite FTS5 indexing.
-    func searchTrigram(terms: Set<String>, requireAllTerms: Bool = false, limit: Int) -> [Hit] {
-        guard available, hasTrigram, limit > 0 else { return [] }
-        let sanitized = terms.compactMap { raw -> String? in
-            let clean = raw.filter { $0.isLetter || $0.isNumber }
-            guard clean.count >= 3 else { return nil }
-            return "\"\(clean)\""
+    /// CJK 2-gram BM25 lookup supporting 2-character terms (`"模型"`, `"对齐"`) and >=3-character
+    /// phrase queries (`"注意 意力 力机 机制"`) directly via SQLite FTS5 without linear scans.
+    func searchCJK(terms: Set<String>, requireAllTerms: Bool = false, limit: Int) -> [Hit] {
+        guard available, limit > 0 else { return [] }
+        let clauses = terms.compactMap { raw -> String? in
+            let runs = Self.cjkBigrams(raw)
+                .split(separator: "x")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard !runs.isEmpty else { return nil }
+            if runs.count == 1 {
+                return "{title_cjk2 body_cjk2} : \"\(runs[0])\""
+            }
+            return "(" + runs.map { "{title_cjk2 body_cjk2} : \"\($0)\"" }.joined(separator: " AND ") + ")"
         }.sorted()
-        guard !sanitized.isEmpty else { return [] }
-        let matchQuery = sanitized.joined(separator: requireAllTerms ? " AND " : " OR ")
+        guard !clauses.isEmpty else { return [] }
+        let matchQuery = clauses.joined(separator: requireAllTerms ? " AND " : " OR ")
         return withRecoveredDB { db in
-            try Self.runQueryLocked(table: "paper_fts_trigram", matchQuery: matchQuery, limit: limit, in: db)
+            try Self.runQueryLocked(matchQuery: matchQuery, limit: limit, in: db)
         } ?? []
     }
 
     private static func runQueryLocked(
-        table: String, matchQuery: String, limit: Int, in db: OpaquePointer
+        matchQuery: String, limit: Int, in db: OpaquePointer
     ) throws -> [Hit] {
         let sql = """
-            SELECT paper_id, block_id, source_page, title, body, bm25(\(table), 0.0, 0.0, 0.0, 5.0, 1.0) AS rank
-            FROM \(table)
-            WHERE \(table) MATCH ?
+            SELECT paper_id, block_id, source_page, title, body,
+                   bm25(paper_fts, 0.0, 0.0, 0.0, 5.0, 1.0, 5.0, 1.0) AS rank
+            FROM paper_fts
+            WHERE paper_fts MATCH ?
             ORDER BY rank ASC, paper_id ASC, rowid ASC
             LIMIT ?
             """

@@ -196,10 +196,11 @@ actor AIReflowStream {
         else { throw AIReflowEvidence.invalid() }
         var blocks: [AIReflowPlan.Block] = []
         for (index, raw) in rawBlocks.enumerated() {
+            let blockID =
+                acceptedPlan?.blocks.indices.contains(index) == true ? acceptedPlan!.blocks[index].id : UUID()
             if compactEvents, let ids = raw["source_ids"] as? [String] {
                 try Self.keys(raw, ["kind", "source_ids"])
-                guard let kindString = raw["kind"] as? String, let kind = Self.kind(kindString),
-                    !ids.isEmpty
+                guard let kindString = raw["kind"] as? String, let kind = Self.kind(kindString), !ids.isEmpty
                 else { throw AIReflowEvidence.invalid() }
                 let selected = try ids.map { id in
                     guard let sourceID = evidence.sourceID(id),
@@ -209,9 +210,7 @@ actor AIReflowStream {
                 }
                 blocks.append(
                     .init(
-                        id: acceptedPlan?.blocks.indices.contains(index) == true
-                            ? acceptedPlan!.blocks[index].id : UUID(),
-                        kind: kind,
+                        id: blockID, kind: kind,
                         sourceSegments: selected.map {
                             .init(sourceID: $0.block.id, startUTF16: 0, endUTF16: $0.block.text.utf16.count)
                         }, objectRefs: selected.flatMap(\.objectIDs)))
@@ -223,21 +222,16 @@ actor AIReflowStream {
                 let segments = raw["source_segments"] as? [[String: Any]], !segments.isEmpty,
                 let refs = raw["object_refs"] as? [String]
             else { throw AIReflowEvidence.invalid() }
-            var mapped: [AIReflowPlan.SourceSegment] = []
-            for segment in segments {
+            let mapped = try segments.map { segment -> AIReflowPlan.SourceSegment in
                 try Self.keys(segment, ["source_id", "start_utf16", "end_utf16"])
                 guard let rawID = segment["source_id"] as? String, let id = evidence.sourceID(rawID) else {
                     throw AIReflowEvidence.invalid()
                 }
-                mapped.append(
-                    .init(
-                        sourceID: id, startUTF16: try Self.integer(segment, "start_utf16"),
-                        endUTF16: try Self.integer(segment, "end_utf16")))
+                return .init(
+                    sourceID: id, startUTF16: try Self.integer(segment, "start_utf16"),
+                    endUTF16: try Self.integer(segment, "end_utf16"))
             }
-            blocks.append(
-                .init(
-                    id: acceptedPlan?.blocks.indices.contains(index) == true ? acceptedPlan!.blocks[index].id : UUID(),
-                    kind: kind, sourceSegments: mapped, objectRefs: refs))
+            blocks.append(.init(id: blockID, kind: kind, sourceSegments: mapped, objectRefs: refs))
         }
         try validate(blocks)
         let proposed = AIReflowPlan(

@@ -11,8 +11,7 @@ struct PDFCaptionInk {
     init?(_ page: PDFPage) {
         let box = page.bounds(for: .cropBox)
         guard page.rotation % 360 == 0, let ref = page.pageRef, ref.rotationAngle % 360 == 0,
-            [box.minX, box.minY, box.width, box.height].allSatisfy(\.isFinite),
-            box.width >= 40, box.height >= 40
+            box.isFiniteNonEmpty, box.width >= 40, box.height >= 40
         else { return nil }
         let scale = min(2, 1_500 / max(box.width, box.height))
         let w = Int(ceil(box.width * scale))

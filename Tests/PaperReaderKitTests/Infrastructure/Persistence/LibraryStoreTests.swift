@@ -65,3 +65,51 @@ import Testing
     let preMigrationBackup = dir.appendingPathComponent("library.sqlite.pre-migration.bak")
     #expect(FileManager.default.fileExists(atPath: preMigrationBackup.path))
 }
+
+@Test func highFrequencyWorkspaceAndBookmarkSavesReuseStatementsAndStayFast() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try LibraryStore(directory: dir)
+    let largeText = String(repeating: "benchmark ", count: 4_096)
+    var state = LibraryState()
+    state.papers = (0..<20).map { index in
+        Paper(
+            title: "Paper \(index)", digest: "digest-\(index)", originalPath: "unused.pdf", pageCount: 10,
+            blocks: [TextBlock(sourcePage: 0, text: largeText)], warnings: [], canReflow: false)
+    }
+    let paper = state.papers[0]
+    try await store.save(state)
+
+    let clock = ContinuousClock()
+    let workspaceElapsed = try await clock.measure {
+        for page in 0..<50 {
+            state.workspace[paper.id.uuidString] = PaperWorkspace(
+                isFavorite: page.isMultiple(of: 2), status: .reading, lastOpenedAt: Date(),
+                position: ReaderPosition(mode: "original", pageKey: "original-\(page)", pageIndex: page))
+            try await store.save(state)
+        }
+    }
+    let bookmarkElapsed = try await clock.measure {
+        for page in 0..<50 {
+            state.bookmarks.append(
+                PageBookmark(paperID: paper.id, pageKey: "original-\(page)", pageIndex: page, mode: "original"))
+            try await store.save(state)
+        }
+    }
+    // Batch research event insertion reusing prepared statement
+    let batchEventsElapsed = try await clock.measure {
+        for index in 0..<25 {
+            state.memories.append(MemoryItem(text: "Research insight \(index)", sourceID: paper.id))
+        }
+        try await store.save(state)
+    }
+
+    let reloaded = try await LibraryStore(directory: dir).load()
+    #expect(reloaded.workspace[paper.id.uuidString]?.position?.pageIndex == 49)
+    #expect(reloaded.bookmarks.count == 50)
+    #expect(reloaded.memories.count == 25)
+    #expect(try await store.researchEventCounts().total >= 25)
+    print(
+        "High-frequency save benchmark: 50x workspace=\(workspaceElapsed), 50x bookmark=\(bookmarkElapsed), 25-memory batch=\(batchEventsElapsed)"
+    )
+}

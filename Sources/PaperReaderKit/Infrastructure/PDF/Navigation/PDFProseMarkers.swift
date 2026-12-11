@@ -74,8 +74,7 @@ enum PDFProseMarkers {
         let section = label.bounds.union(line.bounds)
         let following = rows.dropFirst(index + 1).prefix(5).flatMap { $0 }.first {
             let b = $0.bounds
-            let overlap = min(b.maxX, section.maxX) - max(b.minX, section.minX)
-            return overlap > min(section.width, b.width) * 0.36 && b.width > height * 6
+            return b.horizontalOverlap(with: section) > min(section.width, b.width) * 0.36 && b.width > height * 6
         }
         guard let following, section.midY - following.bounds.midY >= height * 1.2,
             section.midY - following.bounds.midY <= height * 5.5

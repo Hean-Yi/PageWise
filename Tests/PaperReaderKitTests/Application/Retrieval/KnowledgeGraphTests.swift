@@ -464,19 +464,197 @@ private struct ConstantTestEncoder: SemanticTextEncoder {
     let start = ContinuousClock.now
     let run1 = KnowledgeGraphEngine.personalizedPageRank(
         seeds: seed, in: snapshot, maxHops: 2, preferredShelfID: preferredShelf, limit: 12)
-    let elapsed = ContinuousClock.now - start
+    let coldElapsed = ContinuousClock.now - start
     let run2 = KnowledgeGraphEngine.personalizedPageRank(
         seeds: seed, in: snapshot, maxHops: 2, preferredShelfID: preferredShelf, limit: 12)
 
+    let indexBuildStart = ContinuousClock.now
+    let compactIndex = KnowledgeGraphEngine.buildCompactIndex(for: snapshot)
+    let indexBuildElapsed = ContinuousClock.now - indexBuildStart
+
+    let compactPPRStart = ContinuousClock.now
+    let runCompact = KnowledgeGraphEngine.personalizedPageRank(
+        seeds: seed, in: compactIndex, maxHops: 2, preferredShelfID: preferredShelf, limit: 12)
+    let compactPPRElapsed = ContinuousClock.now - compactPPRStart
+
+    // Also benchmark 200-paper structural graph construction with sparse references (inverted index coupling).
+    var benchState = LibraryState()
+    var benchRefs: [UUID: [String]] = [:]
+    let sharedPool = (0..<120).map { idx in
+        "Author et al. (2022). \"Reference Paper Number \(idx).\" arXiv:2201.\(String(format: "%05d", idx))."
+    }
+    for i in 0..<200 {
+        var paper = Paper(
+            id: paperIDs[i], title: "Benchmark Paper \(i)", digest: "d-\(i)", originalPath: "p\(i).pdf",
+            pageCount: 12, blocks: [], warnings: [], canReflow: false)
+        paper.bibliographic = BibliographicMetadata(authors: ["Researcher \(i % 35)"], year: 2020 + (i % 6))
+        benchState.papers.append(paper)
+        let base = (i * 3) % sharedPool.count
+        benchRefs[paper.id] = (0..<25).map { offset in
+            sharedPool[(base + offset) % sharedPool.count]
+        }
+    }
+    let buildStart = ContinuousClock.now
+    let builtSnapshot = KnowledgeGraphEngine.buildStructuralSnapshot(
+        from: benchState, referencesByPaper: benchRefs)
+    let buildElapsed = ContinuousClock.now - buildStart
+
+    print(
+        "[KG Benchmark 200p/1000e] buildStructural=\(buildElapsed), "
+            + "pprCold=\(coldElapsed), csrBuild=\(indexBuildElapsed), pprCompact=\(compactPPRElapsed), "
+            + "builtEdges=\(builtSnapshot.edges.count)")
+
     #expect(run1 == run2)
+    #expect(run1 == runCompact)
     #expect(run1.count == 12)
-    #expect(elapsed < .milliseconds(500))
+    #expect(coldElapsed < .milliseconds(500))
+    #expect(compactPPRElapsed < .milliseconds(100))
+    #expect(builtSnapshot.nodes.count == 200)
     // Same-shelf direct citation (index 4, shelf 0) should outrank cross-shelf citation (index 1, shelf 1).
     let idxSameShelf = run1.firstIndex { $0.paperID == paperIDs[4] }
     let idxCrossShelf = run1.firstIndex { $0.paperID == paperIDs[1] }
     if let same = idxSameShelf, let cross = idxCrossShelf {
         #expect(same < cross)
     }
+}
+
+@Test func invertedIndexBibliographicCouplingMatchesExactJaccardAndThresholds() {
+    let pA = Paper(
+        id: UUID(), title: "Paper Alpha", digest: "a", originalPath: "a.pdf",
+        pageCount: 8, blocks: [], warnings: [], canReflow: false)
+    let pB = Paper(
+        id: UUID(), title: "Paper Beta", digest: "b", originalPath: "b.pdf",
+        pageCount: 8, blocks: [], warnings: [], canReflow: false)
+    let pC = Paper(
+        id: UUID(), title: "Paper Gamma", digest: "c", originalPath: "c.pdf",
+        pageCount: 8, blocks: [], warnings: [], canReflow: false)
+    let pD = Paper(
+        id: UUID(), title: "Paper Delta", digest: "d", originalPath: "d.pdf",
+        pageCount: 8, blocks: [], warnings: [], canReflow: false)
+
+    var state = LibraryState()
+    state.papers = [pA, pB, pC, pD]
+
+    let r1 = "Author (2020). \"Shared Reference One.\" arXiv:2001.00001."
+    let r2 = "Author (2020). \"Shared Reference Two.\" arXiv:2001.00002."
+    let r3 = "Author (2020). \"Shared Reference Three.\" arXiv:2001.00003."
+    let r4 = "Author (2021). \"Unique Reference Four.\" arXiv:2101.00004."
+    let r5 = "Author (2021). \"Unique Reference Five.\" arXiv:2101.00005."
+
+    let refs: [UUID: [String]] = [
+        pA.id: [r1, r2, r3, r4],
+        pB.id: [r1, r2, r3, r5],
+        pC.id: [r1, r5],  // shares 1 ref with A (<2, no edge), 2 refs with B (r1, r5 -> edge)
+        pD.id: [r1, r1, r1],  // duplicate same ref in one paper must deduplicate to count=1 (<2, no edge)
+    ]
+
+    let snapshot = KnowledgeGraphEngine.buildStructuralSnapshot(from: state, referencesByPaper: refs)
+    let couplingEdges = snapshot.edges.filter { $0.relation == .bibliographicCoupling }
+
+    // Exactly 2 pairs coupled: (A, B) and (B, C) => 4 directed edges.
+    #expect(couplingEdges.count == 4)
+
+    let edgeAB = couplingEdges.first {
+        $0.sourceID == KnowledgeGraphNode.paperNodeID(pA.id)
+            && $0.targetID == KnowledgeGraphNode.paperNodeID(pB.id)
+    }
+    #expect(edgeAB != nil)
+    #expect(edgeAB?.evidenceQuote == "共同引用 3 篇文献")
+    let expectedABWeight = min(1.15, 0.55 + 3.0 * 0.1 + (3.0 / 5.0) * 0.4)
+    #expect(edgeAB?.weight == expectedABWeight)
+
+    let edgeBC = couplingEdges.first {
+        $0.sourceID == KnowledgeGraphNode.paperNodeID(pB.id)
+            && $0.targetID == KnowledgeGraphNode.paperNodeID(pC.id)
+    }
+    #expect(edgeBC != nil)
+    #expect(edgeBC?.evidenceQuote == "共同引用 2 篇文献")
+    let expectedBCWeight = min(1.15, 0.55 + 2.0 * 0.1 + (2.0 / 4.0) * 0.4)
+    #expect(edgeBC?.weight == expectedBCWeight)
+
+    // Neither (A, C) nor anything involving D should be coupled.
+    #expect(
+        !couplingEdges.contains {
+            $0.sourceID == KnowledgeGraphNode.paperNodeID(pA.id)
+                && $0.targetID == KnowledgeGraphNode.paperNodeID(pC.id)
+        })
+    #expect(
+        !couplingEdges.contains {
+            $0.sourceID == KnowledgeGraphNode.paperNodeID(pD.id)
+                || $0.targetID == KnowledgeGraphNode.paperNodeID(pD.id)
+        })
+}
+
+@Test func incrementalWritesAndPersistentPDFReferenceCacheSurviveColdReopen() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let paper1 = UUID()
+    let paper2 = UUID()
+    let note1 = UUID()
+    let note2 = UUID()
+    let hash1 = "rev-hash-1"
+    let hash2 = "rev-hash-2"
+
+    let paperNode1 = KnowledgeGraphNode(
+        id: KnowledgeGraphNode.paperNodeID(paper1), kind: .paper, label: "Paper 1", paperID: paper1)
+    let entityA = KnowledgeGraphNode(
+        id: KnowledgeGraphNode.entityNodeID("flashattention2"), kind: .entity, entityType: .method,
+        label: "FlashAttention-2")
+    let entityB = KnowledgeGraphNode(
+        id: KnowledgeGraphNode.entityNodeID("flashattention1"), kind: .entity, entityType: .method,
+        label: "FlashAttention-1")
+    let semEdge = KnowledgeGraphEdge(
+        sourceID: entityA.id, targetID: entityB.id, layer: .semantic, relation: .improvesOver,
+        weight: 1.3, evidencePaperID: paper1, evidenceNoteID: note1,
+        evidenceQuote: "FA2 improves FA1", sourceRevisionHash: hash1)
+
+    let store = KnowledgeGraphStore(root: root)
+    _ = try await store.saveStructuralSnapshot(
+        KnowledgeGraphSnapshot(nodes: [paperNode1], edges: [], fingerprint: "fp-inc"),
+        validPaperIDs: [paper1],
+        validNoteHashes: [note1: hash1, note2: hash2])
+    _ = try await store.mergeSemantic(
+        nodes: [entityA, entityB], edges: [semEdge],
+        validNoteHashes: [note1: hash1, note2: hash2], scannedHashes: [hash1])
+
+    // 1. Incremental scanned-hash write & targeted semantic edge dismissal.
+    let incStart = ContinuousClock.now
+    let afterScan = try await store.recordScannedNoteHashes(
+        [hash2], validNoteHashes: [note1: hash1, note2: hash2])
+    let afterDismiss = try await store.dismissSemanticEdge(id: semEdge.id)
+    let incElapsed = ContinuousClock.now - incStart
+    print("[KG Benchmark] incremental recordScannedNoteHashes + dismissSemanticEdge = \(incElapsed)")
+
+    #expect(afterScan.scannedNoteHashes == Set([hash1, hash2]))
+    #expect(afterDismiss.dismissedEdgeIDs.contains(semEdge.id))
+    #expect(afterDismiss.edges.isEmpty)
+    // Both entityA and entityB became orphaned after dismissing the sole semantic edge; paperNode1 stays.
+    #expect(afterDismiss.nodes.map(\.id) == [paperNode1.id])
+
+    // 2. Persistent PDF reference cache round-trip across cold reopen.
+    let sampleRefs = [
+        "Vaswani et al. (2017). \"Attention Is All You Need.\" arXiv:1706.03762.",
+        "Dao et al. (2022). \"FlashAttention.\" arXiv:2205.14135.",
+    ]
+    await store.savePDFReferenceCache([
+        (paperID: paper1, digest: "digest-p1-v1", references: sampleRefs),
+        (paperID: paper2, digest: "digest-p2-v1", references: []),
+    ])
+
+    // Simulate cold app restart with a fresh `KnowledgeGraphStore` instance.
+    let reopened = KnowledgeGraphStore(root: root)
+    let reloadedSnapshot = try await reopened.loadSnapshot()
+    #expect(reloadedSnapshot == afterDismiss)
+
+    let cachedMap = await reopened.loadPDFReferenceCache(validPaperDigests: [
+        paper1: "digest-p1-v1",
+        paper2: "digest-p2-v2",  // digest changed -> must be invalidated
+    ])
+    #expect(cachedMap[paper1] == sampleRefs)
+    #expect(cachedMap[paper2] == nil)
+    #expect(await reopened.cachedPDFReferences(for: paper1, digest: "digest-p1-v1") == sampleRefs)
+    #expect(await reopened.cachedPDFReferences(for: paper1, digest: "wrong-digest") == nil)
 }
 
 @Test func corruptedKnowledgeGraphStoreAutoRecoversOnRebuild() async throws {

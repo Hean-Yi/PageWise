@@ -26,23 +26,12 @@ enum PDFTableEvidenceColumn {
                 let value = raw.substring(with: word.range)
                 let box = part.bounds(for: page)
                 guard part.string == value, !box.isEmpty, bounds.insetBy(dx: -1, dy: -1).contains(box),
-                    !value.unicodeScalars.contains(where: {
-                        $0.properties.generalCategory == .privateUse || $0 == "\u{fffd}"
-                    })
+                    !value.containsUnreadablePDFGlyph
                 else { return nil }
                 tokens.append(Token(text: value, box: box))
             }
         }
-        var lines: [[Token]] = []
-        for item in tokens.sorted(by: { $0.box.midY > $1.box.midY }) {
-            if let first = lines.last?.first,
-                abs(first.box.midY - item.box.midY) <= min(first.box.height, item.box.height) * 0.32
-            {
-                lines[lines.count - 1].append(item)
-            } else {
-                lines.append([item])
-            }
-        }
+        let lines = tokens.clusterByBaseline(bounds: \.box) { min($0.height, $1.height) * 0.32 }
         let rows = lines.map { line in
             var cells: [Token] = []
             for word in line.sorted(by: { $0.box.minX < $1.box.minX }) {

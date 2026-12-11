@@ -10,7 +10,7 @@ struct PDFCaptionRegion {
 
 /// Locate an illustration only when a numbered caption and the painted page independently agree.
 enum PDFCaptionRegionDetector {
-    private struct Line {
+    struct Line {
         let text: String
         let bounds: CGRect
         let range: NSRange
@@ -20,6 +20,11 @@ enum PDFCaptionRegionDetector {
             return words.count >= 5 && text.count >= 28
                 && words.filter { $0.filter(\.isLetter).count >= 2 }.count * 4 >= words.count * 3
         }
+    }
+
+    struct ExtractedLines {
+        var lines: [Line] = []
+        var marginStamps: [CGRect] = []
     }
 
     private struct Marker {
@@ -48,7 +53,7 @@ enum PDFCaptionRegionDetector {
         return Marker(
             label: kind + text.substring(with: match.range(at: 2)), range: match.range,
             separator: punctuation.location == NSNotFound ? "" : text.substring(with: punctuation),
-            title: text.substring(from: NSMaxRange(match.range)).trimmingCharacters(in: .whitespacesAndNewlines))
+            title: text.substring(from: NSMaxRange(match.range)).pdfTrimmed)
     }
 
     /// A text-only hint may separate reading paragraphs. Publishing a crop also requires page geometry.
@@ -57,38 +62,57 @@ enum PDFCaptionRegionDetector {
         return marker.label
     }
 
+    static func appendLine(
+        range: NSRange, bounds: CGRect, source: NSString, box: CGRect, into extracted: inout ExtractedLines
+    ) {
+        guard range.location != NSNotFound, range.length > 0, NSMaxRange(range) <= source.length,
+            bounds.width > 0, bounds.height > 0,
+            box.contains(CGPoint(x: bounds.midX, y: bounds.midY))
+        else { return }
+        let text = source.substring(with: range)
+        guard bounds.height < max(24, bounds.width * 1.5) else {
+            let margin = min(bounds.midX - box.minX, box.maxX - bounds.midX)
+            if bounds.height > 3 * bounds.width, margin < box.width * 0.09,
+                text.pdfTrimmed.lowercased().hasPrefix("arxiv:")
+            {
+                extracted.marginStamps.append(bounds)
+            }
+            return
+        }
+        extracted.lines.append(Line(text: text, bounds: bounds, range: range))
+    }
+
     static func regions(on page: PDFPage) throws -> [PDFCaptionRegion] {
         try Task.checkCancellation()
-        let box = page.bounds(for: .cropBox)
         guard page.rotation % 360 == 0, page.numberOfCharacters > 0, page.numberOfCharacters <= 70_000,
             let source = page.string as NSString?, source.length == page.numberOfCharacters,
             let selected = page.selection(for: NSRange(location: 0, length: source.length))
         else { return [] }
-        let selections = selected.selectionsByLine()
-        guard selections.count <= 2_000 else { return [] }
-        var lines = [Line]()
-        var marginStamps: [CGRect] = []
-        for selection in selections {
+        return try regions(on: page, source: source, lineSelections: selected.selectionsByLine())
+    }
+
+    static func regions(
+        on page: PDFPage, source: NSString, lineSelections: [PDFSelection]
+    ) throws -> [PDFCaptionRegion] {
+        try Task.checkCancellation()
+        guard lineSelections.count <= 2_000 else { return [] }
+        let box = page.bounds(for: .cropBox)
+        var extracted = ExtractedLines()
+        for selection in lineSelections {
             try Task.checkCancellation()
             guard selection.numberOfTextRanges(on: page) == 1 else { continue }
-            let range = selection.range(at: 0, on: page)
-            let bounds = selection.bounds(for: page)
-            guard range.location != NSNotFound, range.length > 0, NSMaxRange(range) <= source.length,
-                bounds.width > 0, bounds.height > 0,
-                box.contains(CGPoint(x: bounds.midX, y: bounds.midY))
-            else { continue }
-            let text = source.substring(with: range)
-            guard bounds.height < max(24, bounds.width * 1.5) else {
-                let margin = min(bounds.midX - box.minX, box.maxX - bounds.midX)
-                if bounds.height > 3 * bounds.width, margin < box.width * 0.09,
-                    text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("arxiv:")
-                {
-                    marginStamps.append(bounds)
-                }
-                continue
-            }
-            lines.append(Line(text: text, bounds: bounds, range: range))
+            appendLine(
+                range: selection.range(at: 0, on: page), bounds: selection.bounds(for: page), source: source, box: box,
+                into: &extracted)
         }
+        return try regions(on: page, preextracted: extracted)
+    }
+
+    static func regions(on page: PDFPage, preextracted: ExtractedLines) throws -> [PDFCaptionRegion] {
+        try Task.checkCancellation()
+        let box = page.bounds(for: .cropBox)
+        let lines = preextracted.lines
+        let marginStamps = preextracted.marginStamps
 
         let anchors = lines.compactMap { line -> (Line, Marker)? in
             guard var prefix = marker(in: line.text), prefix.looksLikeHeading else { return nil }
@@ -349,7 +373,7 @@ enum PDFCaptionRegionDetector {
         // repeated, vertically aligned tick labels as separate evidence before accepting shorter strokes.
         let ticks = inDirection.filter { line in
             line.bounds.height < caption.bounds.height * 0.75 && drawing.contains(line.bounds)
-                && line.text.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /[−-]?\d+(?:\.\d+)?/) != nil
+                && line.text.pdfTrimmed.wholeMatch(of: /[−-]?\d+(?:\.\d+)?/) != nil
         }
         let hasAxis =
             label.hasPrefix("图")
@@ -371,7 +395,7 @@ enum PDFCaptionRegionDetector {
         if inDirection.contains(where: {
             drawing.contains(CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)) && $0.isProse
                 && $0.bounds.height >= caption.bounds.height * 0.85
-                && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).last == "."
+                && $0.text.pdfTrimmed.last == "."
                 && $0.words.filter { $0.first?.isLowercase == true }.count >= 3
                 && !$0.bounds.intersects(graphicEnvelope)
         }) {

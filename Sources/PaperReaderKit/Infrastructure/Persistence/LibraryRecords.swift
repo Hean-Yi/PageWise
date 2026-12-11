@@ -22,18 +22,24 @@ struct LibraryRecords {
     }
 
     @discardableResult func write(from old: LibraryState, to state: LibraryState) throws -> Bool {
-        let titles = try sync("papers", old.papers, state.papers) { $0.title != $1.title }
-        let notes = try sync("notes", old.readingNotes, state.readingNotes)
-        try sync("highlights", old.highlights, state.highlights)
-        let chats = try sync("chats", old.chats, state.chats)
-        let memories = try sync("memories", old.memories, state.memories) { !$0.sameResearchContent(as: $1) }
-        try sync("reading", old.reading, state.reading)
-        try sync("bookmarks", old.bookmarks, state.bookmarks)
+        var writer = RecordWriter(db)
+        defer { writer.finalize() }
+        let titles = try sync("papers", old.papers, state.papers, writer: &writer) { $0.title != $1.title }
+        let notes = try sync("notes", old.readingNotes, state.readingNotes, writer: &writer)
+        try sync("highlights", old.highlights, state.highlights, writer: &writer)
+        let chats = try sync("chats", old.chats, state.chats, writer: &writer)
+        let memories = try sync("memories", old.memories, state.memories, writer: &writer) {
+            !$0.sameResearchContent(as: $1)
+        }
+        try sync("reading", old.reading, state.reading, writer: &writer)
+        try sync("bookmarks", old.bookmarks, state.bookmarks, writer: &writer)
         if old.workspace != state.workspace {
             for (key, value) in state.workspace where old.workspace[key] != value {
-                try put("workspace", key, JSONCoding.encode(value))
+                try writer.put("workspace", key, JSONCoding.encode(value))
             }
-            for key in old.workspace.keys where state.workspace[key] == nil { try remove("workspace", key) }
+            for key in old.workspace.keys where state.workspace[key] == nil {
+                try writer.remove("workspace", key)
+            }
         }
         return titles || notes || chats || memories
     }
@@ -58,7 +64,8 @@ struct LibraryRecords {
     }
 
     @discardableResult private func sync<T: Encodable & Equatable & Identifiable>(
-        _ kind: String, _ old: [T], _ new: [T], affectsResearch: (T, T) -> Bool = { _, _ in true }
+        _ kind: String, _ old: [T], _ new: [T], writer: inout RecordWriter,
+        affectsResearch: (T, T) -> Bool = { _, _ in true }
     ) throws -> Bool where T.ID == UUID {
         // Swift Array equality immediately succeeds for the shared COW buffer of untouched collections.
         guard old != new else { return false }
@@ -66,18 +73,44 @@ struct LibraryRecords {
             var changed = false
             for (prior, next) in zip(old, new) where prior != next {
                 if affectsResearch(prior, next) { changed = true }
-                try put(kind, next.id.uuidString, JSONCoding.encode(next))
+                try writer.put(kind, next.id.uuidString, JSONCoding.encode(next))
             }
             return changed
         }
-        var remaining = Dictionary(uniqueKeysWithValues: old.map { ($0.id, $0) })
-        let ids = new.map(\.id)
-        guard Set(ids).count == ids.count else { throw Self.inconsistent }
-        for record in new where remaining.removeValue(forKey: record.id) != record {
-            try put(kind, record.id.uuidString, JSONCoding.encode(record))
+        if new.count == old.count + 1 {
+            if let added = new.last,
+                old.isEmpty || old[0].id == new[0].id,
+                !old.contains(where: { $0.id == added.id }),
+                zip(old, new).allSatisfy({ $0 == $1 })
+            {
+                try writer.put(kind, added.id.uuidString, JSONCoding.encode(added))
+                try writer.put(kind, "", JSONCoding.encode(new.map(\.id)))
+                return true
+            }
+            if let added = new.first,
+                !old.isEmpty, old[0].id == new[1].id,
+                !old.contains(where: { $0.id == added.id }),
+                zip(old, new.dropFirst()).allSatisfy({ $0 == $1 })
+            {
+                try writer.put(kind, added.id.uuidString, JSONCoding.encode(added))
+                try writer.put(kind, "", JSONCoding.encode(new.map(\.id)))
+                return true
+            }
         }
-        for id in remaining.keys { try remove(kind, id.uuidString) }
-        try put(kind, "", JSONCoding.encode(ids))
+        var remaining = [UUID: T](minimumCapacity: old.count)
+        for record in old { remaining[record.id] = record }
+        var ids = [UUID]()
+        ids.reserveCapacity(new.count)
+        var seen = Set<UUID>(minimumCapacity: new.count)
+        for record in new {
+            guard seen.insert(record.id).inserted else { throw Self.inconsistent }
+            ids.append(record.id)
+        }
+        for record in new where remaining.removeValue(forKey: record.id) != record {
+            try writer.put(kind, record.id.uuidString, JSONCoding.encode(record))
+        }
+        for id in remaining.keys { try writer.remove(kind, id.uuidString) }
+        try writer.put(kind, "", JSONCoding.encode(ids))
         return true
     }
 
@@ -95,39 +128,74 @@ struct LibraryRecords {
         }
     }
 
-    func updateMemory(_ item: MemoryItem) throws {
-        try put("memories", item.id.uuidString, JSONCoding.encode(item))
+    func updateMemories(_ items: [MemoryItem]) throws {
+        guard !items.isEmpty else { return }
+        var writer = RecordWriter(db)
+        defer { writer.finalize() }
+        for item in items {
+            try writer.put("memories", item.id.uuidString, JSONCoding.encode(item))
+        }
     }
 
-    private func put(_ kind: String, _ key: String, _ value: Data) throws {
-        try SQLiteHelpers.prepare(db, "INSERT OR REPLACE INTO library_records(kind,record_key,payload) VALUES(?,?,?)") {
-            stmt in
+    private struct RecordWriter {
+        let db: OpaquePointer
+        private var putStmt: OpaquePointer?
+        private var removeStmt: OpaquePointer?
+
+        init(_ db: OpaquePointer) { self.db = db }
+
+        mutating func finalize() {
+            if let stmt = putStmt {
+                sqlite3_finalize(stmt)
+                putStmt = nil
+            }
+            if let stmt = removeStmt {
+                sqlite3_finalize(stmt)
+                removeStmt = nil
+            }
+        }
+
+        mutating func put(_ kind: String, _ key: String, _ value: Data) throws {
+            let stmt = try Self.reusableStatement(
+                &putStmt, db: db,
+                sql: "INSERT OR REPLACE INTO library_records(kind,record_key,payload) VALUES(?,?,?)"
+            )
             try SQLiteHelpers.bindText(kind, to: 1, in: stmt)
             try SQLiteHelpers.bindText(key, to: 2, in: stmt)
             try SQLiteHelpers.bindBlob(value, to: 3, in: stmt)
-            guard sqlite3_step(stmt) == SQLITE_DONE else { throw Self.writeFailure }
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
         }
-    }
 
-    private func remove(_ kind: String, _ key: String) throws {
-        try SQLiteHelpers.prepare(db, "DELETE FROM library_records WHERE kind=? AND record_key=?") { stmt in
+        mutating func remove(_ kind: String, _ key: String) throws {
+            let stmt = try Self.reusableStatement(
+                &removeStmt, db: db,
+                sql: "DELETE FROM library_records WHERE kind=? AND record_key=?"
+            )
             try SQLiteHelpers.bindText(kind, to: 1, in: stmt)
             try SQLiteHelpers.bindText(key, to: 2, in: stmt)
-            guard sqlite3_step(stmt) == SQLITE_DONE else { throw Self.writeFailure }
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
         }
-    }
 
-    static func statement<T>(_ db: OpaquePointer, _ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
-        try SQLiteHelpers.prepare(db, sql, body)
+        private static func reusableStatement(
+            _ slot: inout OpaquePointer?, db: OpaquePointer, sql: String
+        ) throws -> OpaquePointer {
+            if let existing = slot {
+                sqlite3_reset(existing)
+                sqlite3_clear_bindings(existing)
+                return existing
+            }
+            var prepared: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
+                throw LibraryRecords.writeFailure
+            }
+            slot = prepared
+            return prepared
+        }
     }
 
     static func blob(_ stmt: OpaquePointer, column: Int32) throws -> Data {
         guard let data = SQLiteHelpers.columnBlob(stmt, column: column) else { throw inconsistent }
         return data
-    }
-
-    static func bind(_ data: Data, to column: Int32, in stmt: OpaquePointer) throws {
-        try SQLiteHelpers.bindBlob(data, to: column, in: stmt)
     }
 
     private static var inconsistent: ReaderError { .message("书库记录或顺序无效，原资料已保留。") }

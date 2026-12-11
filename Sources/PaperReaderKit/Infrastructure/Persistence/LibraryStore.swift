@@ -194,8 +194,14 @@ public actor LibraryStore {
         }
         if baseline == nil { _ = try load() }
         guard let previous = baseline else { throw LibraryRecords.writeFailure }
-        let catalog = Catalog(state)
-        let catalogChanged = catalog != Catalog(previous.state) || previous.revision == 0
+        let catalogChanged =
+            previous.revision == 0
+            || state.shelves != previous.state.shelves
+            || state.paperShelfIDs != previous.state.paperShelfIDs
+            || state.paperTags != previous.state.paperTags
+            || state.manualPaperIDs != previous.state.manualPaperIDs
+            || state.preferredSort != previous.state.preferredSort
+            || state.suppressedMemoryFingerprints != previous.state.suppressedMemoryFingerprints
         if state.suppressedMemoryFingerprints != previous.state.suppressedMemoryFingerprints {
             try state.validateMemorySuppression()
         }
@@ -203,16 +209,21 @@ public actor LibraryStore {
             try state.validateShelves()
             try state.validateOrdering()
         }
+        let catalog = catalogChanged ? Catalog(state) : nil
         let (revision, sourcesChanged) = try withDatabase { db in
-            try Self.transaction(db) {
-                guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == previous.revision
+            try SQLiteHelpers.withImmediateTransaction(db) {
+                guard
+                    try SQLiteHelpers.integer(db, "SELECT revision FROM library_generation WHERE id=1")
+                        == previous.revision
                 else { throw ReaderError.message("书库已由另一个实例更新，请重新打开书库后保存。") }
                 if let paper {
                     guard !state.papers.contains(where: { $0.id == paper.id }) else {
                         throw ReaderError.message("论文仍在书库中。")
                     }
                     try stageFileRemoval(paper)
-                    if try Self.hasResearchCheckpoint(db, .brief) { try Self.execute(db, "DELETE FROM research_brief") }
+                    if try Self.hasResearchCheckpoint(db, .brief) {
+                        try SQLiteHelpers.execute(db, "DELETE FROM research_brief")
+                    }
                 }
                 let start = sqlite3_total_changes64(db)
                 let recordsChanged = try LibraryRecords(db).write(from: previous.state, to: state)
@@ -231,10 +242,10 @@ public actor LibraryStore {
                         try SQLiteHelpers.execute(db, "DELETE FROM memory_sleep")
                     }
                 }
-                if catalogChanged { try Self.writeCatalog(catalog, db: db) }
+                if let catalog { try Self.writeCatalog(catalog, db: db) }
                 if respectingCancellation { try Task.checkCancellation() }
                 guard sqlite3_total_changes64(db) > start else { return (previous.revision, false) }
-                try Self.execute(db, "UPDATE library_generation SET revision=revision+1 WHERE id=1")
+                try SQLiteHelpers.execute(db, "UPDATE library_generation SET revision=revision+1 WHERE id=1")
                 let shelfChanged =
                     state.shelves != previous.state.shelves || state.paperShelfIDs != previous.state.paperShelfIDs
                 let sourcesChanged = recordsChanged || shelfChanged
@@ -242,7 +253,7 @@ public actor LibraryStore {
                     // The generation advances even when every event key was already seen. This is
                     // what lets a record return to an earlier wording without leaving the derived
                     // index stuck at the wording it had in between.
-                    try Self.execute(db, "UPDATE research_generation SET revision=revision+1 WHERE id=1")
+                    try SQLiteHelpers.execute(db, "UPDATE research_generation SET revision=revision+1 WHERE id=1")
                     let events = ResearchEventBuilder.events(
                         from: previous.state, to: state, occurredAt: Date())
                     try Self.appendResearchEvents(events, libraryRevision: previous.revision + 1, db: db)
@@ -283,8 +294,10 @@ public actor LibraryStore {
     public func recoverManagedFiles() throws {
         guard let previous = baseline else { throw ReaderError.message("请先读取书库再清理文件。") }
         try withDatabase { db in
-            try Self.transaction(db) {
-                guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == previous.revision
+            try SQLiteHelpers.withImmediateTransaction(db) {
+                guard
+                    try SQLiteHelpers.integer(db, "SELECT revision FROM library_generation WHERE id=1")
+                        == previous.revision
                 else { return }
                 try recoverFileRemovals(keeping: previous.state.papers)
                 try ReadingArtifactCleanup.removeUncommittedFiles(in: directory, papers: previous.state.papers)
@@ -301,7 +314,7 @@ public actor LibraryStore {
     ) throws -> ResearchMaintenanceSnapshot? {
         guard let baseline else { return nil }
         return try withDatabase { db in
-            let researchRevision = try Self.integer(db, "SELECT revision FROM research_generation WHERE id=1")
+            let researchRevision = try SQLiteHelpers.integer(db, "SELECT revision FROM research_generation WHERE id=1")
             let pending = try Self.readPendingResearchEvents(db, limit: pendingLimit)
             return ResearchMaintenanceSnapshot(
                 state: baseline.state, libraryRevision: baseline.revision,
@@ -323,8 +336,8 @@ public actor LibraryStore {
         let dayKey = String(Int(day.timeIntervalSince1970))
         let revision = engagement.rawValue + "-" + dayKey
         return try withDatabase { db in
-            try Self.transaction(db) {
-                let inserted: Bool = try LibraryRecords.statement(
+            try SQLiteHelpers.withImmediateTransaction(db) {
+                let inserted: Bool = try SQLiteHelpers.prepare(
                     db,
                     """
                     INSERT OR IGNORE INTO research_events(
@@ -332,21 +345,20 @@ public actor LibraryStore {
                     ) VALUES(?,?,?,?,?,?,?,?)
                     """
                 ) { stmt in
-                    try Self.bindResearchText(
-                        "paperEngaged|\(paperID.uuidString)|\(revision)", to: 1, in: stmt)
-                    try Self.bindResearchText(ResearchEvent.Kind.paperEngaged.rawValue, to: 2, in: stmt)
-                    try Self.bindResearchText(paperID.uuidString, to: 3, in: stmt)
-                    try Self.bindResearchText(paperID.uuidString, to: 4, in: stmt)
-                    try Self.bindResearchOptional(
+                    try SQLiteHelpers.bindText("paperEngaged|\(paperID.uuidString)|\(revision)", to: 1, in: stmt)
+                    try SQLiteHelpers.bindText(ResearchEvent.Kind.paperEngaged.rawValue, to: 2, in: stmt)
+                    try SQLiteHelpers.bindText(paperID.uuidString, to: 3, in: stmt)
+                    try SQLiteHelpers.bindText(paperID.uuidString, to: 4, in: stmt)
+                    try SQLiteHelpers.bindOptionalText(
                         previous.state.paperShelfIDs[paperID.uuidString]?.uuidString, to: 5, in: stmt)
-                    try Self.bindResearchText(revision, to: 6, in: stmt)
+                    try SQLiteHelpers.bindText(revision, to: 6, in: stmt)
                     sqlite3_bind_double(stmt, 7, date.timeIntervalSinceReferenceDate)
                     sqlite3_bind_int64(stmt, 8, previous.revision)
                     guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
                     return sqlite3_changes(db) > 0
                 }
                 if inserted {
-                    try Self.execute(db, "UPDATE research_generation SET revision=revision+1 WHERE id=1")
+                    try SQLiteHelpers.execute(db, "UPDATE research_generation SET revision=revision+1 WHERE id=1")
                 }
                 return inserted
             }
@@ -366,8 +378,8 @@ public actor LibraryStore {
 
     func researchEventCounts() throws -> (total: Int, pending: Int) {
         try withDatabase { db in
-            let total = try Self.integer(db, "SELECT count(*) FROM research_events")
-            let pending = try Self.integer(
+            let total = try SQLiteHelpers.integer(db, "SELECT count(*) FROM research_events")
+            let pending = try SQLiteHelpers.integer(
                 db, "SELECT count(*) FROM research_events WHERE processed_research_revision IS NULL")
             return (Int(total), Int(pending))
         }
@@ -375,7 +387,7 @@ public actor LibraryStore {
 
     func researchGeneration() throws -> Int64 {
         try withDatabase { db in
-            try Self.integer(db, "SELECT revision FROM research_generation WHERE id=1")
+            try SQLiteHelpers.integer(db, "SELECT revision FROM research_generation WHERE id=1")
         }
     }
 
@@ -385,23 +397,23 @@ public actor LibraryStore {
         guard duration > 0 else { return false }
         let expires = now.addingTimeInterval(duration).timeIntervalSinceReferenceDate
         return try withDatabase { db in
-            try Self.transaction(db) {
+            try SQLiteHelpers.withImmediateTransaction(db) {
                 let current: (owner: String, expires: Double)? =
-                    try LibraryRecords.statement(
+                    try SQLiteHelpers.prepare(
                         db, "SELECT owner,expires_at FROM research_maintenance_lease WHERE id=1"
                     ) { stmt in
                         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-                        guard let owner = sqlite3_column_text(stmt, 0) else {
+                        guard let owner = SQLiteHelpers.columnText(stmt, column: 0) else {
                             throw LibraryRecords.writeFailure
                         }
-                        return (String(cString: owner), sqlite3_column_double(stmt, 1))
+                        return (owner, sqlite3_column_double(stmt, 1))
                     }
                 if let current, current.expires > now.timeIntervalSinceReferenceDate { return false }
-                try LibraryRecords.statement(
+                try SQLiteHelpers.prepare(
                     db,
                     "INSERT OR REPLACE INTO research_maintenance_lease(id,owner,expires_at) VALUES(1,?,?)"
                 ) { stmt in
-                    try Self.bindResearchText(owner.uuidString, to: 1, in: stmt)
+                    try SQLiteHelpers.bindText(owner.uuidString, to: 1, in: stmt)
                     sqlite3_bind_double(stmt, 2, expires)
                     guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
                 }
@@ -416,11 +428,11 @@ public actor LibraryStore {
         guard duration > 0 else { return false }
         let expires = now.addingTimeInterval(duration).timeIntervalSinceReferenceDate
         return try withDatabase { db in
-            try LibraryRecords.statement(
+            try SQLiteHelpers.prepare(
                 db, "UPDATE research_maintenance_lease SET expires_at=? WHERE id=1 AND owner=?"
             ) { stmt in
                 sqlite3_bind_double(stmt, 1, expires)
-                try Self.bindResearchText(owner.uuidString, to: 2, in: stmt)
+                try SQLiteHelpers.bindText(owner.uuidString, to: 2, in: stmt)
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
                 return sqlite3_changes(db) > 0
             }
@@ -429,10 +441,10 @@ public actor LibraryStore {
 
     func releaseResearchLease(owner: UUID) throws {
         try withDatabase { db in
-            try LibraryRecords.statement(
+            try SQLiteHelpers.prepare(
                 db, "DELETE FROM research_maintenance_lease WHERE id=1 AND owner=?"
             ) { stmt in
-                try Self.bindResearchText(owner.uuidString, to: 1, in: stmt)
+                try SQLiteHelpers.bindText(owner.uuidString, to: 1, in: stmt)
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
             }
         }
@@ -447,12 +459,15 @@ public actor LibraryStore {
     ) throws -> Bool {
         guard data.count <= 32 * 1024 * 1024 else { return false }
         return try withDatabase { db in
-            try Self.transaction(db) {
-                guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == libraryRevision,
-                    try Self.integer(db, "SELECT revision FROM research_generation WHERE id=1") == researchRevision
+            try SQLiteHelpers.withImmediateTransaction(db) {
+                guard
+                    try SQLiteHelpers.integer(db, "SELECT revision FROM library_generation WHERE id=1")
+                        == libraryRevision,
+                    try SQLiteHelpers.integer(db, "SELECT revision FROM research_generation WHERE id=1")
+                        == researchRevision
                 else { return false }
                 if let previousPayload, try Self.checkpoint(db, .brief) != previousPayload { return false }
-                try Self.execute(
+                try SQLiteHelpers.execute(
                     db,
                     "CREATE TABLE IF NOT EXISTS research_brief(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL)"
                 )
@@ -463,13 +478,13 @@ public actor LibraryStore {
                     lastResearchRevision: researchRevision, lastEventSequence: watermark,
                     lastAuditAt: auditedAt ?? prior?.lastAuditAt, format: 1)
                 let payload = try JSONCoding.encode(state)
-                try Self.execute(
+                try SQLiteHelpers.execute(
                     db,
                     "CREATE TABLE IF NOT EXISTS research_index_state(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL)"
                 )
                 try Self.writeCheckpoint(payload, db, .index)
                 if watermark > 0 {
-                    try LibraryRecords.statement(
+                    try SQLiteHelpers.prepare(
                         db,
                         "UPDATE research_events SET processed_research_revision=? WHERE sequence<=? AND processed_research_revision IS NULL"
                     ) { stmt in
@@ -492,7 +507,7 @@ public actor LibraryStore {
     }
 
     private static func ensureResearchSchema(_ db: OpaquePointer) throws {
-        try execute(
+        try SQLiteHelpers.execute(
             db,
             """
             CREATE TABLE IF NOT EXISTS research_events (
@@ -508,34 +523,34 @@ public actor LibraryStore {
                 processed_research_revision INTEGER
             )
             """)
-        try execute(
+        try SQLiteHelpers.execute(
             db,
             "CREATE INDEX IF NOT EXISTS research_events_pending ON research_events(processed_research_revision,sequence)"
         )
-        try execute(
+        try SQLiteHelpers.execute(
             db,
             "CREATE TABLE IF NOT EXISTS research_generation(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)"
         )
-        try execute(db, "INSERT OR IGNORE INTO research_generation VALUES(1,0)")
-        try execute(
+        try SQLiteHelpers.execute(db, "INSERT OR IGNORE INTO research_generation VALUES(1,0)")
+        try SQLiteHelpers.execute(
             db,
             "CREATE TABLE IF NOT EXISTS research_index_state(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL)"
         )
-        try execute(
+        try SQLiteHelpers.execute(
             db,
             """
             CREATE TABLE IF NOT EXISTS research_maintenance_lease(
                 id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, expires_at REAL NOT NULL
             )
             """)
-        try execute(
+        try SQLiteHelpers.execute(
             db,
             """
             CREATE TABLE IF NOT EXISTS note_relations(
                 source_id TEXT PRIMARY KEY, source_modified REAL NOT NULL, payload BLOB NOT NULL
             )
             """)
-        try execute(
+        try SQLiteHelpers.execute(
             db,
             """
             CREATE TABLE IF NOT EXISTS memory_audit(
@@ -543,7 +558,7 @@ public actor LibraryStore {
                 action TEXT NOT NULL, trigger_hash TEXT NOT NULL, occurred_at REAL NOT NULL
             )
             """)
-        try execute(
+        try SQLiteHelpers.execute(
             db,
             "CREATE TABLE IF NOT EXISTS note_review_state(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL)"
         )
@@ -553,21 +568,23 @@ public actor LibraryStore {
         _ events: [ResearchEvent], libraryRevision: Int64, db: OpaquePointer
     ) throws {
         guard !events.isEmpty else { return }
-        for event in events {
-            try LibraryRecords.statement(
-                db,
-                """
-                INSERT OR IGNORE INTO research_events(
-                    event_key,kind,record_id,paper_id,shelf_id,record_revision,occurred_at,library_revision
-                ) VALUES(?,?,?,?,?,?,?,?)
-                """
-            ) { stmt in
-                try Self.bindResearchText(event.key, to: 1, in: stmt)
-                try Self.bindResearchText(event.kind.rawValue, to: 2, in: stmt)
-                try Self.bindResearchText(event.recordID.uuidString, to: 3, in: stmt)
-                try Self.bindResearchOptional(event.paperID?.uuidString, to: 4, in: stmt)
-                try Self.bindResearchOptional(event.shelfID?.uuidString, to: 5, in: stmt)
-                try Self.bindResearchText(event.recordRevision, to: 6, in: stmt)
+        try SQLiteHelpers.prepare(
+            db,
+            """
+            INSERT OR IGNORE INTO research_events(
+                event_key,kind,record_id,paper_id,shelf_id,record_revision,occurred_at,library_revision
+            ) VALUES(?,?,?,?,?,?,?,?)
+            """
+        ) { stmt in
+            for event in events {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                try SQLiteHelpers.bindText(event.key, to: 1, in: stmt)
+                try SQLiteHelpers.bindText(event.kind.rawValue, to: 2, in: stmt)
+                try SQLiteHelpers.bindText(event.recordID.uuidString, to: 3, in: stmt)
+                try SQLiteHelpers.bindOptionalText(event.paperID?.uuidString, to: 4, in: stmt)
+                try SQLiteHelpers.bindOptionalText(event.shelfID?.uuidString, to: 5, in: stmt)
+                try SQLiteHelpers.bindText(event.recordRevision, to: 6, in: stmt)
                 sqlite3_bind_double(stmt, 7, event.occurredAt.timeIntervalSinceReferenceDate)
                 sqlite3_bind_int64(stmt, 8, libraryRevision)
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
@@ -575,31 +592,26 @@ public actor LibraryStore {
         }
     }
 
-    /// The derived index never needs the complete processed history to rebuild; the main library
-    /// is authoritative. Keep a bounded recent tail so diagnostics stay useful without growing
-    /// the event table for the lifetime of the library.
-    /// Local audit for silent memory changes. The trigger is hashed; no prose is retained.
     /// Persist salience recall telemetry (`lastRecalledAt`, `recallCount`) without advancing
     /// `library_generation` or `research_generation`, so read-only memory recall never races
     /// concurrent sleep/brief publication or emits spurious research events.
     public func recordMemoryRecall(_ ids: Set<UUID>, at date: Date = Date()) throws {
         guard var current = baseline, !ids.isEmpty else { return }
-        var changedIndices: [Int] = []
+        var updatedItems: [MemoryItem] = []
         for index in current.state.memories.indices {
             let item = current.state.memories[index]
             guard ids.contains(item.id), item.isActive, !item.userEdited, !item.isResponsePreference else { continue }
             current.state.memories[index].recordRecall(at: date)
-            changedIndices.append(index)
+            updatedItems.append(current.state.memories[index])
         }
-        guard !changedIndices.isEmpty else { return }
+        guard !updatedItems.isEmpty else { return }
         let updated = try withDatabase { db -> Bool in
-            try Self.transaction(db) {
-                guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == current.revision
+            try SQLiteHelpers.withImmediateTransaction(db) {
+                guard
+                    try SQLiteHelpers.integer(db, "SELECT revision FROM library_generation WHERE id=1")
+                        == current.revision
                 else { return false }
-                let records = LibraryRecords(db)
-                for index in changedIndices {
-                    try records.updateMemory(current.state.memories[index])
-                }
+                try LibraryRecords(db).updateMemories(updatedItems)
                 return true
             }
         }
@@ -611,13 +623,13 @@ public actor LibraryStore {
     public func recordMemoryAudit(memoryID: UUID, action: String, trigger: String) throws {
         let hash = SHA256.hex(trigger)
         try withDatabase { db in
-            try LibraryRecords.statement(
+            try SQLiteHelpers.prepare(
                 db,
                 "INSERT INTO memory_audit(memory_id,action,trigger_hash,occurred_at) VALUES(?,?,?,?)"
             ) { stmt in
-                try Self.bindResearchText(memoryID.uuidString, to: 1, in: stmt)
-                try Self.bindResearchText(action, to: 2, in: stmt)
-                try Self.bindResearchText(hash, to: 3, in: stmt)
+                try SQLiteHelpers.bindText(memoryID.uuidString, to: 1, in: stmt)
+                try SQLiteHelpers.bindText(action, to: 2, in: stmt)
+                try SQLiteHelpers.bindText(hash, to: 3, in: stmt)
                 sqlite3_bind_double(stmt, 4, Date().timeIntervalSinceReferenceDate)
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
             }
@@ -626,7 +638,7 @@ public actor LibraryStore {
 
     func memoryAuditCount() throws -> Int {
         try withDatabase { db in
-            Int(try Self.integer(db, "SELECT count(*) FROM memory_audit"))
+            Int(try SQLiteHelpers.integer(db, "SELECT count(*) FROM memory_audit"))
         }
     }
 
@@ -635,10 +647,10 @@ public actor LibraryStore {
     /// `library_records`.
     public func noteRelations(sourceID: UUID, sourceModifiedAt: Date) throws -> [NoteRelation]? {
         try withDatabase { db in
-            try LibraryRecords.statement(
+            try SQLiteHelpers.prepare(
                 db, "SELECT source_modified,payload FROM note_relations WHERE source_id=?"
             ) { stmt in
-                try Self.bindResearchText(sourceID.uuidString, to: 1, in: stmt)
+                try SQLiteHelpers.bindText(sourceID.uuidString, to: 1, in: stmt)
                 guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
                 guard abs(sqlite3_column_double(stmt, 0) - sourceModifiedAt.timeIntervalSinceReferenceDate) < 0.001
                 else { return nil }
@@ -655,12 +667,12 @@ public actor LibraryStore {
         let data = try JSONCoding.encode(relations)
         guard data.count <= 256 * 1024 else { return }
         try withDatabase { db in
-            try LibraryRecords.statement(
+            try SQLiteHelpers.prepare(
                 db, "INSERT OR REPLACE INTO note_relations(source_id,source_modified,payload) VALUES(?,?,?)"
             ) { stmt in
-                try Self.bindResearchText(sourceID.uuidString, to: 1, in: stmt)
+                try SQLiteHelpers.bindText(sourceID.uuidString, to: 1, in: stmt)
                 sqlite3_bind_double(stmt, 2, sourceModifiedAt.timeIntervalSinceReferenceDate)
-                try LibraryRecords.bind(data, to: 3, in: stmt)
+                try SQLiteHelpers.bindBlob(data, to: 3, in: stmt)
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
             }
         }
@@ -672,7 +684,7 @@ public actor LibraryStore {
         _ db: OpaquePointer, keeping: Int = retainedProcessedEvents
     ) throws {
         guard keeping >= 0 else { return }
-        try execute(
+        try SQLiteHelpers.execute(
             db,
             """
             DELETE FROM research_events
@@ -686,7 +698,7 @@ public actor LibraryStore {
     }
 
     private static func readPendingResearchEvents(_ db: OpaquePointer, limit: Int) throws -> [StoredResearchEvent] {
-        try LibraryRecords.statement(
+        try SQLiteHelpers.prepare(
             db,
             """
             SELECT sequence,kind,record_id,paper_id,shelf_id,record_revision,occurred_at
@@ -699,16 +711,17 @@ public actor LibraryStore {
             while true {
                 let status = sqlite3_step(stmt)
                 if status == SQLITE_DONE { return result }
-                guard status == SQLITE_ROW, let kindText = sqlite3_column_text(stmt, 1),
-                    let kind = ResearchEvent.Kind(rawValue: String(cString: kindText)),
-                    let recordText = sqlite3_column_text(stmt, 2),
-                    let recordRevision = sqlite3_column_text(stmt, 5)
+                guard status == SQLITE_ROW, let kindText = SQLiteHelpers.columnText(stmt, column: 1),
+                    let kind = ResearchEvent.Kind(rawValue: kindText),
+                    let recordText = SQLiteHelpers.columnText(stmt, column: 2),
+                    let recordID = UUID(uuidString: recordText),
+                    let recordRevision = SQLiteHelpers.columnText(stmt, column: 5)
                 else { throw LibraryRecords.writeFailure }
-                let paperID = sqlite3_column_text(stmt, 3).flatMap { UUID(uuidString: String(cString: $0)) }
-                let shelfID = sqlite3_column_text(stmt, 4).flatMap { UUID(uuidString: String(cString: $0)) }
+                let paperID = SQLiteHelpers.columnText(stmt, column: 3).flatMap(UUID.init(uuidString:))
+                let shelfID = SQLiteHelpers.columnText(stmt, column: 4).flatMap(UUID.init(uuidString:))
                 let event = ResearchEvent(
-                    kind: kind, recordID: try Self.researchUUID(recordText), paperID: paperID, shelfID: shelfID,
-                    recordRevision: String(cString: recordRevision),
+                    kind: kind, recordID: recordID, paperID: paperID, shelfID: shelfID,
+                    recordRevision: recordRevision,
                     occurredAt: Date(timeIntervalSinceReferenceDate: sqlite3_column_double(stmt, 6)))
                 result.append(StoredResearchEvent(sequence: sqlite3_column_int64(stmt, 0), event: event))
             }
@@ -720,21 +733,9 @@ public actor LibraryStore {
         return try? JSONCoding.decode(ResearchIndexState.self, from: data)
     }
 
-    private static func researchUUID(_ text: UnsafePointer<UInt8>) throws -> UUID {
-        guard let id = UUID(uuidString: String(cString: text)) else { throw LibraryRecords.writeFailure }
-        return id
-    }
-
-    private static func bindResearchText(_ text: String, to column: Int32, in stmt: OpaquePointer) throws {
-        try SQLiteHelpers.bindText(text, to: column, in: stmt)
-    }
-
-    private static func bindResearchOptional(_ text: String?, to column: Int32, in stmt: OpaquePointer) throws {
-        try SQLiteHelpers.bindOptionalText(text, to: column, in: stmt)
-    }
-
     private static func hasResearchCheckpoint(_ db: OpaquePointer, _ table: ResearchTable) throws -> Bool {
-        try integer(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='\(table.rawValue)'") != 0
+        try SQLiteHelpers.integer(
+            db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='\(table.rawValue)'") != 0
     }
 
     public func readNoteReviewCursor() throws -> Data? {
@@ -744,8 +745,8 @@ public actor LibraryStore {
     public func saveNoteReviewCursor(_ data: Data) throws {
         guard data.count <= 256 * 1024 else { return }
         try withDatabase { db in
-            try Self.transaction(db) {
-                try Self.execute(
+            try SQLiteHelpers.withImmediateTransaction(db) {
+                try SQLiteHelpers.execute(
                     db,
                     "CREATE TABLE IF NOT EXISTS note_review_state(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL)"
                 )
@@ -760,7 +761,7 @@ public actor LibraryStore {
 
     private static func checkpoint(_ db: OpaquePointer, _ table: ResearchTable) throws -> Data? {
         guard try hasResearchCheckpoint(db, table) else { return nil }
-        return try LibraryRecords.statement(
+        return try SQLiteHelpers.prepare(
             db, "SELECT payload FROM \(table.rawValue) WHERE id=1 AND length(payload)<=33554432"
         ) { stmt in
             let status = sqlite3_step(stmt)
@@ -771,8 +772,8 @@ public actor LibraryStore {
     }
 
     private static func writeCheckpoint(_ data: Data, _ db: OpaquePointer, _ table: ResearchTable) throws {
-        try LibraryRecords.statement(db, "INSERT OR REPLACE INTO \(table.rawValue)(id,payload) VALUES(1,?)") { stmt in
-            try LibraryRecords.bind(data, to: 1, in: stmt)
+        try SQLiteHelpers.prepare(db, "INSERT OR REPLACE INTO \(table.rawValue)(id,payload) VALUES(1,?)") { stmt in
+            try SQLiteHelpers.bindBlob(data, to: 1, in: stmt)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
         }
     }
@@ -784,15 +785,17 @@ public actor LibraryStore {
     ) throws -> Bool {
         guard data.count <= 32 * 1024 * 1024 else { return false }
         return try withDatabase { db in
-            try Self.transaction(db) {
-                guard try Self.integer(db, "SELECT revision FROM library_generation WHERE id=1") == revision else {
+            try SQLiteHelpers.withImmediateTransaction(db) {
+                guard
+                    try SQLiteHelpers.integer(db, "SELECT revision FROM library_generation WHERE id=1") == revision
+                else {
                     return false
                 }
                 if table == .sleep {
                     try Task.checkCancellation()
                     guard try Self.checkpoint(db, table) == previousPayload else { return false }
                 }
-                try Self.execute(
+                try SQLiteHelpers.execute(
                     db,
                     "CREATE TABLE IF NOT EXISTS \(table.rawValue)(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL)"
                 )
@@ -804,8 +807,8 @@ public actor LibraryStore {
 
     public func compact() throws {
         try withDatabase { db in
-            try Self.execute(db, "VACUUM")
-            try Self.execute(db, "PRAGMA wal_checkpoint(TRUNCATE)")
+            try SQLiteHelpers.execute(db, "VACUUM")
+            try SQLiteHelpers.execute(db, "PRAGMA wal_checkpoint(TRUNCATE)")
         }
     }
 
@@ -855,17 +858,5 @@ public actor LibraryStore {
             try SQLiteHelpers.bindBlob(JSONCoding.encode(catalog), to: 1, in: stmt)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
         }
-    }
-
-    private static func integer(_ db: OpaquePointer, _ sql: String) throws -> Int64 {
-        try SQLiteHelpers.integer(db, sql)
-    }
-
-    static func transaction<T>(_ db: OpaquePointer, _ body: () throws -> T) throws -> T {
-        try SQLiteHelpers.withImmediateTransaction(db, body)
-    }
-
-    static func execute(_ db: OpaquePointer, _ sql: String) throws {
-        try SQLiteHelpers.execute(db, sql)
     }
 }

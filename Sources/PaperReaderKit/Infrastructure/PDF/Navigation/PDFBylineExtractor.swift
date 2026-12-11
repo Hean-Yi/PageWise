@@ -111,8 +111,8 @@ struct PDFBylineExtractor {
             let lineSize = fontSize(of: contact, in: attributes)
             guard lineSize > 0 else { continue }
             let sameColumn = foot.filter {
-                let overlap = min(contact.bounds.maxX, $0.bounds.maxX) - max(contact.bounds.minX, $0.bounds.minX)
-                return overlap > 0 && abs(contact.bounds.minX - $0.bounds.minX) <= lineSize * 2
+                contact.bounds.horizontalOverlap(with: $0.bounds) > 0
+                    && abs(contact.bounds.minX - $0.bounds.minX) <= lineSize * 2
             }.sorted { $0.bounds.midY < $1.bounds.midY }
             var group = [contact]
             for previous in sameColumn where previous.bounds.midY > contact.bounds.midY {
@@ -221,11 +221,7 @@ struct PDFBylineExtractor {
                 previous = run
             }
             text = value
-            reliable =
-                !overlaps
-                && !value.unicodeScalars.contains {
-                    $0.value == 0xfffd || $0.properties.generalCategory == .privateUse
-                }
+            reliable = !overlaps && !value.containsUnreadablePDFGlyph
         }
     }
 

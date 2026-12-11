@@ -141,11 +141,9 @@ extension CloseReadingEngine {
             let raw = section.heading + "\n" + section.markdown
             let text = raw as NSString
             for match in referenceCluster.matches(in: raw, range: NSRange(location: 0, length: text.length)) {
-                let cluster = text.substring(with: match.range)
-                let ns = cluster as NSString
-                for code in sourceCode.matches(in: cluster, range: NSRange(location: 0, length: ns.length)) {
-                    let id = ns.substring(with: code.range)
-                    if registry[id] != nil && !ids.contains(id) { ids.append(id) }
+                for id in sourceCodes(in: text.substring(with: match.range))
+                where registry[id] != nil && !ids.contains(id) {
+                    ids.append(id)
                 }
             }
             guard (1...16).contains(ids.count) else { return nil }
@@ -223,8 +221,7 @@ extension CloseReadingEngine {
                     }
                 }
             } catch {
-                try Task.checkCancellation()
-                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+                try rethrowIfCancelled(error)
                 repairDiagnostic = (error as? ResponseIssue).map { "局部数值订正" + $0.description } ?? "局部数值订正请求未完成"
             }
             for draft in drafts {
@@ -277,8 +274,7 @@ extension CloseReadingEngine {
                     sections.append(section)
                 }
             } catch {
-                try Task.checkCancellation()
-                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+                try rethrowIfCancelled(error)
                 repairDiagnostic = [repairDiagnostic, "文末补写未完成，已保留核实的小节"].compactMap { $0 }.joined(separator: " · ")
             }
         }
@@ -326,22 +322,22 @@ extension CloseReadingEngine {
         pattern: #"[(（\[【〔]\s*(?:(?:见|参见|来源|证据)\s*[:：]?\s*)?Q[0-9]+(?:\s*[,，、;；/和与]\s*Q[0-9]+)*\s*[)）\]】〕]"#)
     private static let sourceCode = try! NSRegularExpression(pattern: #"(?<![a-zA-Z0-9_])Q[0-9]+(?![a-zA-Z0-9_])"#)
 
+    private static func sourceCodes(in text: String) -> [String] {
+        let ns = text as NSString
+        return sourceCode.matches(in: text, range: NSRange(location: 0, length: ns.length)).map {
+            ns.substring(with: $0.range)
+        }
+    }
+
     private static func clean(_ raw: String, limit: Int, citing allowed: Set<String>, proof: String) -> String? {
         guard let safe = plain(raw, limit: limit) else { return nil }
         let ns = safe as NSString
         let body = NSMutableString(string: safe)
-        let evidence = proof as NSString
-        let evidenceIDs = Set(
-            sourceCode.matches(in: proof, range: NSRange(location: 0, length: evidence.length)).map {
-                evidence.substring(with: $0.range)
-            })
+        let evidenceIDs = Set(sourceCodes(in: proof))
         for match in referenceCluster.matches(in: safe, range: NSRange(location: 0, length: ns.length)).reversed() {
             let cluster = ns.substring(with: match.range)
             if proof.contains(cluster) { continue }
-            let value = cluster as NSString
-            let codes = sourceCode.matches(in: cluster, range: NSRange(location: 0, length: value.length)).map {
-                value.substring(with: $0.range)
-            }
+            let codes = sourceCodes(in: cluster)
             if codes.allSatisfy(evidenceIDs.contains) { continue }
             guard codes.allSatisfy(allowed.contains) else { return nil }
             body.deleteCharacters(in: match.range)

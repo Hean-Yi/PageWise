@@ -43,4 +43,55 @@ enum PDFEnglishLineBreak {
             word as CFString, boundary + 1, CFRange(location: 0, length: word.utf8.count), 0, locale, nil)
         return permitted == boundary ? .removeHyphen : .joined
     }
+
+    static func append(_ next: String, to text: inout String, spellings: Set<String> = []) {
+        if !text.isEmpty {
+            switch separator(after: text, before: next, spellings: spellings) {
+            case .space: text += " "
+            case .removeHyphen: text.removeLast()
+            case .joined: break
+            }
+        }
+        text += next
+    }
+}
+
+extension String {
+    var pdfTrimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+    var containsUnreadablePDFGlyph: Bool {
+        unicodeScalars.contains { $0 == "\u{fffd}" || $0.properties.generalCategory == .privateUse }
+    }
+}
+
+extension CGRect {
+    var isFiniteNonEmpty: Bool {
+        !isNull && !isInfinite && !isEmpty && minX.isFinite && minY.isFinite && width.isFinite && height.isFinite
+    }
+
+    func horizontalOverlap(with other: CGRect) -> CGFloat {
+        min(maxX, other.maxX) - max(minX, other.minX)
+    }
+}
+
+extension Sequence {
+    func clusterByBaseline(
+        bounds: (Element) -> CGRect, tolerance: (CGRect, CGRect) -> CGFloat
+    ) -> [[Element]] {
+        let descending = sorted {
+            let a = bounds($0)
+            let b = bounds($1)
+            return a.midY == b.midY ? a.minX < b.minX : a.midY > b.midY
+        }
+        var rows: [[Element]] = []
+        for item in descending {
+            if let first = rows.last?.first,
+                abs(bounds(first).midY - bounds(item).midY) <= tolerance(bounds(first), bounds(item))
+            {
+                rows[rows.count - 1].append(item)
+            } else {
+                rows.append([item])
+            }
+        }
+        return rows
+    }
 }

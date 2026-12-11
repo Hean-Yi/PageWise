@@ -42,12 +42,25 @@ private struct IndexedPaperMeta {
 
 public actor LibraryAgentSearchIndex {
     private var entries: [UUID: IndexedPaperMeta] = [:]
+    private var cachedPassagesByPaper: [UUID: [SemanticPassage]] = [:]
+    private var cachedCorpus: [SemanticPassage] = []
+    private var corpusDirty = true
+    private var corpusRevision: UInt64 = 0
+    private var ftsReconciled = false
 
     private let root: URL?
 
     private let fts: LibraryFTSIndex
     private let semantic: SemanticPassageIndex
     private var generation: UInt64 = 0
+
+    private(set) var fallbackScanCount = 0
+    private(set) var corpusBuildCount = 0
+    var ftsWriteTransactionCount: Int { fts.writeTransactionCount }
+
+    func semanticReconcileCount() async -> Int {
+        await semantic.reconcileCount
+    }
 
     public init(
         root: URL? = nil, encoder: (any SemanticTextEncoder)? = nil, minimumScore: Float? = nil
@@ -59,59 +72,69 @@ public actor LibraryAgentSearchIndex {
             namespace: "papers", minimumScore: minimumScore)
     }
 
+    /// O(1) metadata & sampled-block fingerprint so hot searches never hash every block's full text.
     private static func contentSignature(for paper: Paper) -> String {
         var hash: UInt64 = 14_695_981_039_346_656_037
+        @inline(__always)
         func mix(_ value: UInt64) {
             hash ^= value
             hash &*= 1_099_511_628_211
         }
-        func mixString(_ text: String) {
-            for byte in text.utf8 {
-                hash ^= UInt64(byte)
-                hash &*= 1_099_511_628_211
+        @inline(__always)
+        func mixUUID(_ id: UUID) {
+            withUnsafeBytes(of: id.uuid) { bytes in
+                mix(bytes.loadUnaligned(fromByteOffset: 0, as: UInt64.self))
+                mix(bytes.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
             }
+        }
+        @inline(__always)
+        func mixString(_ text: String) {
+            for byte in text.utf8 { mix(UInt64(byte)) }
             mix(0xFF)
+        }
+        @inline(__always)
+        func mixBlockSample(_ block: TextBlock) {
+            mixUUID(block.id)
+            mix(UInt64(bitPattern: Int64(block.sourcePage)))
+            mix(block.richContent != nil ? 1 : 0)
+            let utf8 = block.text.utf8
+            let count = utf8.count
+            mix(UInt64(count))
+            var sampled = 0
+            for byte in utf8 {
+                mix(UInt64(byte))
+                sampled += 1
+                if sampled == 32 { break }
+            }
+            if count > 32 {
+                let tailStart = utf8.index(utf8.endIndex, offsetBy: -32)
+                for byte in utf8[tailStart...] { mix(UInt64(byte)) }
+            }
         }
         mixString(paper.digest)
         mixString(paper.title)
         mix(UInt64(bitPattern: Int64(paper.pageCount)))
-        mix(UInt64(paper.blocks.count))
-        for block in paper.blocks {
-            mixString(block.id.uuidString)
-            mix(UInt64(bitPattern: Int64(block.sourcePage)))
-            mix(block.richContent != nil ? 1 : 0)
-            mixString(block.text)
+        let blockCount = paper.blocks.count
+        mix(UInt64(blockCount))
+        if blockCount <= 4 {
+            for block in paper.blocks { mixBlockSample(block) }
+        } else {
+            mixBlockSample(paper.blocks[0])
+            mixBlockSample(paper.blocks[blockCount / 2])
+            mixBlockSample(paper.blocks[blockCount - 1])
         }
-        mix(UInt64(paper.readingPages.count))
-        for page in paper.readingPages {
-            for blockID in page.blockIDs {
-                mixString(blockID.uuidString)
-            }
+        if let html = paper.htmlReading {
+            mix(1)
+            if let editionID = html.editionID { mixUUID(editionID) }
+            mixString(html.relativePath)
+        } else {
+            mix(0)
         }
-        return "\(paper.digest)|\(paper.blocks.count)|\(paper.pageCount)|\(String(hash, radix: 16))"
-    }
-
-    private static func extractPassages(
-        for paper: Paper, root: URL?
-    ) throws -> [(blockID: UUID?, sourcePage: Int?, text: String)] {
-        guard paper.pageCount > 0 else { return [] }
-        let published = Set(paper.readingPages.flatMap(\.blockIDs))
-        var result: [(blockID: UUID?, sourcePage: Int?, text: String)] = []
-        result.reserveCapacity(paper.blocks.count)
-        for block in paper.blocks {
-            try Task.checkCancellation()
-            guard
-                (0..<paper.pageCount).contains(block.sourcePage)
-                    || (block.sourcePage == -1 && (block.richContent != nil || published.contains(block.id)))
-            else { continue }
-            result.append(
-                (blockID: block.id, sourcePage: block.sourcePage >= 0 ? block.sourcePage : nil, text: block.text))
-        }
-        if result.isEmpty, let root {
-            let loaded = try PDFSearchPassages.load(paper, root: root)
-            result = loaded.passages.map { ($0.blockID, $0.sourcePage, $0.text) }
-        }
-        return result
+        let pages = paper.readingPages
+        mix(UInt64(pages.count))
+        if let firstPage = pages.first { mixUUID(firstPage.id) }
+        if let lastPage = pages.last, pages.count > 1 { mixUUID(lastPage.id) }
+        return "\(paper.digest)|\(blockCount)|\(paper.pageCount)|\(String(hash, radix: 16))"
     }
 
     private static func makeMeta(
@@ -127,53 +150,118 @@ public actor LibraryAgentSearchIndex {
             leadExcerpt: lead.map { String($0.text.prefix(400)) } ?? "")
     }
 
-    private func buildCorpus(papersByID: [UUID: Paper]? = nil) -> [SemanticPassage] {
-        var result = [SemanticPassage]()
+    private static func semanticPassages(
+        for paperID: UUID, extracted: [(blockID: UUID?, sourcePage: Int?, text: String)]
+    ) -> [SemanticPassage] {
+        extracted.enumerated().map { offset, passage in
+            SemanticPassage(sourceID: paperID, chunk: offset, text: passage.text)
+        }
+    }
+
+    private func ensureCorpus(
+        papersByID: [UUID: Paper]? = nil
+    ) -> (passages: [SemanticPassage], revision: UInt64) {
+        if !corpusDirty {
+            return (cachedCorpus, corpusRevision)
+        }
+        corpusBuildCount += 1
+        var result: [SemanticPassage] = []
         for id in entries.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            if let cached = cachedPassagesByPaper[id] {
+                result.append(contentsOf: cached)
+                continue
+            }
+            let built: [SemanticPassage]
             if let paper = papersByID?[id], !paper.blocks.isEmpty,
-                let extracted = try? Self.extractPassages(for: paper, root: nil), !extracted.isEmpty
+                let extracted = try? LibraryAgentSearch.extractPassages(for: paper, root: nil), !extracted.isEmpty
             {
-                for (offset, passage) in extracted.enumerated() {
-                    result.append(SemanticPassage(sourceID: id, chunk: offset, text: passage.text))
-                }
+                built = Self.semanticPassages(for: id, extracted: extracted)
             } else {
-                for (offset, passage) in fts.passages(for: id).enumerated() {
-                    result.append(SemanticPassage(sourceID: id, chunk: offset, text: passage.text))
+                built = fts.passages(for: id).enumerated().map { offset, passage in
+                    SemanticPassage(sourceID: id, chunk: offset, text: passage.text)
                 }
             }
+            cachedPassagesByPaper[id] = built
+            result.append(contentsOf: built)
         }
-        return result
+        cachedCorpus = result
+        corpusDirty = false
+        return (cachedCorpus, corpusRevision)
     }
 
     public func warmVectors() async throws {
         guard await semantic.isAvailable() else { return }
-        try await semantic.prepare(buildCorpus())
+        let corpus = ensureCorpus()
+        try await semantic.prepare(corpus.passages, corpusRevision: corpus.revision)
     }
 
     private func changed() {
         generation &+= 1
+        corpusRevision &+= 1
+        corpusDirty = true
     }
 
-    /// Idle prewarming may race with a newer user query. It can only fill a missing entry.
-    public func prepareIfAbsent(_ paper: Paper) throws {
-        try Task.checkCancellation()
-        guard entries[paper.id] == nil else { return }
-        let signature = Self.contentSignature(for: paper)
-        if fts.isAvailable, fts.storedFingerprint(for: paper.id) == signature {
-            let lead = fts.passage(for: paper.id, chunk: 0).map { ($0.blockID, $0.sourcePage, $0.text) }
-            entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: lead)
-            changed()
-            return
+    private func ingest(
+        _ papers: [Paper], onlyMissing: Bool
+    ) throws -> (upserts: [LibraryFTSIndex.BatchUpsert], didChange: Bool) {
+        var batchUpserts: [LibraryFTSIndex.BatchUpsert] = []
+        var didChange = false
+        var storedFingerprints: [UUID: String]?
+        for paper in papers {
+            try Task.checkCancellation()
+            if onlyMissing, entries[paper.id] != nil { continue }
+            let signature = Self.contentSignature(for: paper)
+            if !onlyMissing, entries[paper.id]?.contentSignature == signature { continue }
+            if fts.isAvailable {
+                let stored: String?
+                if let cached = storedFingerprints {
+                    stored = cached[paper.id]
+                } else if papers.count > 4 {
+                    let all = fts.allFingerprints()
+                    storedFingerprints = all
+                    stored = all[paper.id]
+                } else {
+                    stored = fts.storedFingerprint(for: paper.id)
+                }
+                if stored == signature {
+                    let lead = fts.passage(for: paper.id, chunk: 0).map { ($0.blockID, $0.sourcePage, $0.text) }
+                    entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: lead)
+                    cachedPassagesByPaper.removeValue(forKey: paper.id)
+                    didChange = true
+                    continue
+                }
+            }
+            let extracted = try LibraryAgentSearch.extractPassages(for: paper, root: root)
+            try Task.checkCancellation()
+            entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: extracted.first)
+            cachedPassagesByPaper[paper.id] = Self.semanticPassages(for: paper.id, extracted: extracted)
+            batchUpserts.append(
+                LibraryFTSIndex.BatchUpsert(
+                    paperID: paper.id, title: paper.title, passages: extracted, fingerprint: signature))
+            didChange = true
         }
-        let extracted = try Self.extractPassages(for: paper, root: root)
+        return (batchUpserts, didChange)
+    }
+
+    /// Idle prewarming may race with a newer user query. It can only fill missing entries.
+    public func prepareIfAbsent(_ paper: Paper) throws {
+        try prepareBatchIfAbsent([paper])
+    }
+
+    /// Batches cold-start warmup indexing into a single SQLite write transaction.
+    public func prepareBatchIfAbsent(_ papers: [Paper]) throws {
         try Task.checkCancellation()
-        entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: extracted.first)
-        fts.replace(paperID: paper.id, title: paper.title, passages: extracted, fingerprint: signature)
-        changed()
+        guard !papers.isEmpty else { return }
+        let (upserts, didChange) = try ingest(papers, onlyMissing: true)
+        if !upserts.isEmpty {
+            fts.replaceBatch(removing: [], upserting: upserts)
+        }
+        if didChange { changed() }
     }
 
     public func discard(_ id: UUID) async {
         entries[id] = nil
+        cachedPassagesByPaper.removeValue(forKey: id)
         fts.remove(paperID: id)
         changed()
         await semantic.removeSources([id])
@@ -186,31 +274,23 @@ public actor LibraryAgentSearchIndex {
     public func refresh(_ papers: [Paper]) throws {
         try Task.checkCancellation()
         let live = Set(papers.map(\.id))
-        let staleIDs = Set(entries.keys).union(fts.allPaperIDs()).subtracting(live)
+        let knownIDs: Set<UUID>
+        if ftsReconciled {
+            knownIDs = Set(entries.keys)
+        } else {
+            knownIDs = Set(entries.keys).union(fts.allPaperIDs())
+            ftsReconciled = true
+        }
+        let staleIDs = knownIDs.subtracting(live)
         var didChange = false
         for id in staleIDs {
             if entries.removeValue(forKey: id) != nil { didChange = true }
+            cachedPassagesByPaper.removeValue(forKey: id)
         }
-        var batchUpserts: [LibraryFTSIndex.BatchUpsert] = []
-        for paper in papers {
-            try Task.checkCancellation()
-            let signature = Self.contentSignature(for: paper)
-            if entries[paper.id]?.contentSignature == signature { continue }
-            if fts.isAvailable, fts.storedFingerprint(for: paper.id) == signature {
-                let lead = fts.passage(for: paper.id, chunk: 0).map { ($0.blockID, $0.sourcePage, $0.text) }
-                entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: lead)
-                didChange = true
-                continue
-            }
-            let extracted = try Self.extractPassages(for: paper, root: root)
-            entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: extracted.first)
-            batchUpserts.append(
-                LibraryFTSIndex.BatchUpsert(
-                    paperID: paper.id, title: paper.title, passages: extracted, fingerprint: signature))
-            didChange = true
-        }
-        if !staleIDs.isEmpty || !batchUpserts.isEmpty {
-            fts.replaceBatch(removing: Array(staleIDs), upserting: batchUpserts)
+        let (upserts, ingested) = try ingest(papers, onlyMissing: false)
+        if ingested { didChange = true }
+        if !staleIDs.isEmpty || !upserts.isEmpty {
+            fts.replaceBatch(removing: Array(staleIDs), upserting: upserts)
             didChange = true
         }
         if didChange { changed() }
@@ -298,14 +378,23 @@ public actor LibraryAgentSearchIndex {
                 }
             }
             if !cjkTerms.isEmpty {
-                let trigramHits = toAgentHits(
-                    fts.searchTrigram(terms: cjkTerms, requireAllTerms: false, limit: bounded * 2))
-                merge(trigramHits)
-                let shortCJK = cjkTerms.filter { $0.count < 3 }
-                if !shortCJK.isEmpty || trigramHits.isEmpty {
+                let indexedCJK = Set(cjkTerms.filter { $0.count >= 2 })
+                if !indexedCJK.isEmpty {
+                    let strictCJK = toAgentHits(
+                        fts.searchCJK(terms: indexedCJK, requireAllTerms: true, limit: bounded * 2))
+                    if !strictCJK.isEmpty {
+                        merge(strictCJK)
+                    } else if indexedCJK.count > 1 {
+                        merge(
+                            toAgentHits(
+                                fts.searchCJK(terms: indexedCJK, requireAllTerms: false, limit: bounded * 2)))
+                    }
+                }
+                let singleCharCJK = cjkTerms.subtracting(indexedCJK)
+                if !singleCharCJK.isEmpty {
                     merge(
                         try scanFallback(
-                            terms: cjkTerms, eligibleIDs: Set(eligibleEntries.keys), papersByID: papersByID,
+                            terms: singleCharCJK, eligibleIDs: Set(eligibleEntries.keys), papersByID: papersByID,
                             limit: bounded * 2, identifier: nil))
                 }
             }
@@ -332,6 +421,15 @@ public actor LibraryAgentSearchIndex {
         let revision = generation
         let semanticHits: [SemanticMatch]
         if identifier == nil, await semantic.isAvailable() {
+            let corpus = revision == generation ? ensureCorpus(papersByID: papersByID) : nil
+            let rawHits: [SemanticMatch]
+            if let corpus {
+                rawHits = try await semantic.matches(
+                    query, passages: corpus.passages, allowed: Set(eligibleEntries.keys),
+                    limit: bounded * 2, corpusRevision: corpus.revision)
+            } else {
+                rawHits = []
+            }
             if revision != generation {
                 if allowRetryOnRefresh {
                     return try await searchInternal(
@@ -344,23 +442,7 @@ public actor LibraryAgentSearchIndex {
                 }
                 semanticHits = []
             } else {
-                let rawHits = try await semantic.matches(
-                    query, passages: buildCorpus(papersByID: papersByID), allowed: Set(eligibleEntries.keys),
-                    limit: bounded * 2)
-                if revision != generation {
-                    if allowRetryOnRefresh {
-                        return try await searchInternal(
-                            query, papers: papers, excludingPaperIDs: excludingPaperIDs, limit: limit,
-                            lexicalWeight: lexicalWeight, semanticWeight: semanticWeight,
-                            graph: graph, graphWeight: graphWeight,
-                            preferredShelfID: preferredShelfID,
-                            relationWeightMultipliers: relationWeightMultipliers,
-                            allowRetryOnRefresh: false)
-                    }
-                    semanticHits = []
-                } else {
-                    semanticHits = rawHits
-                }
+                semanticHits = rawHits
             }
         } else {
             semanticHits = []
@@ -434,7 +516,7 @@ public actor LibraryAgentSearchIndex {
         paperID: UUID, chunk: Int, papersByID: [UUID: Paper]
     ) -> (blockID: UUID?, sourcePage: Int?, text: String)? {
         if let paper = papersByID[paperID], !paper.blocks.isEmpty,
-            let extracted = try? Self.extractPassages(for: paper, root: nil),
+            let extracted = try? LibraryAgentSearch.extractPassages(for: paper, root: nil),
             extracted.indices.contains(chunk)
         {
             return extracted[chunk]
@@ -443,22 +525,23 @@ public actor LibraryAgentSearchIndex {
     }
 
     /// Lightweight on-demand lexical scan used only when FTS5 cannot directly serve the query
-    /// (exact identifier lookups, <3-character CJK terms, or unavailable FTS). Does not retain any
+    /// (exact identifier lookups, 1-character CJK terms, or unavailable FTS). Does not retain any
     /// in-memory inverted postings.
     private func scanFallback(
         terms: Set<String>, eligibleIDs: Set<UUID>, papersByID: [UUID: Paper], limit: Int, identifier: String?
     ) throws -> [AgentSearchHit] {
+        fallbackScanCount += 1
         var hits: [AgentSearchHit] = []
         for id in eligibleIDs {
             try Task.checkCancellation()
             guard let meta = entries[id] else { continue }
             let passages: [(blockID: UUID?, sourcePage: Int?, text: String)]
             if let paper = papersByID[id], !paper.blocks.isEmpty {
-                passages = try Self.extractPassages(for: paper, root: nil)
+                passages = try LibraryAgentSearch.extractPassages(for: paper, root: nil)
             } else if fts.isAvailable {
                 passages = fts.passages(for: id).map { ($0.blockID, $0.sourcePage, $0.text) }
             } else if let paper = papersByID[id] {
-                passages = try Self.extractPassages(for: paper, root: root)
+                passages = try LibraryAgentSearch.extractPassages(for: paper, root: root)
             } else {
                 passages = []
             }
@@ -488,7 +571,7 @@ public enum LibraryAgentSearch {
         do {
             for paper in papers {
                 try Task.checkCancellation()
-                let passages = Self.passages(for: paper)
+                let passages = try extractPassages(for: paper, root: nil)
                 if let hit = try scorePassages(
                     paperID: paper.id, title: paper.title, foldedTitle: fold(paper.title), passages: passages,
                     terms: terms, identifier: identifier)
@@ -506,17 +589,25 @@ public enum LibraryAgentSearch {
         return Array(hits.prefix(limit))
     }
 
-    private static func passages(for paper: Paper) -> [(blockID: UUID?, sourcePage: Int?, text: String)] {
+    fileprivate static func extractPassages(
+        for paper: Paper, root: URL?
+    ) throws -> [(blockID: UUID?, sourcePage: Int?, text: String)] {
         guard paper.pageCount > 0 else { return [] }
         let published = Set(paper.readingPages.flatMap(\.blockIDs))
         var result: [(blockID: UUID?, sourcePage: Int?, text: String)] = []
+        result.reserveCapacity(paper.blocks.count)
         for block in paper.blocks {
+            try Task.checkCancellation()
             guard
                 (0..<paper.pageCount).contains(block.sourcePage)
                     || (block.sourcePage == -1 && (block.richContent != nil || published.contains(block.id)))
             else { continue }
             result.append(
                 (blockID: block.id, sourcePage: block.sourcePage >= 0 ? block.sourcePage : nil, text: block.text))
+        }
+        if result.isEmpty, let root {
+            let loaded = try PDFSearchPassages.load(paper, root: root)
+            result = loaded.passages.map { ($0.blockID, $0.sourcePage, $0.text) }
         }
         return result
     }

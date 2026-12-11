@@ -30,8 +30,7 @@ enum PDFTableExtractor {
     private static let superscripts = Dictionary(uniqueKeysWithValues: zip("0123456789−-+()", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁻⁺⁽⁾"))
 
     static func extract(on page: PDFPage, in bounds: CGRect) -> PDFReadingTable? {
-        guard page.rotation % 360 == 0, !bounds.isEmpty, !bounds.isInfinite,
-            [bounds.minX, bounds.minY, bounds.width, bounds.height].allSatisfy(\.isFinite),
+        guard page.rotation % 360 == 0, bounds.isFiniteNonEmpty,
             page.numberOfCharacters <= 70_000, let text = page.attributedString,
             text.length == page.numberOfCharacters, let selection = page.selection(for: bounds)
         else { return nil }
@@ -45,9 +44,7 @@ enum PDFTableExtractor {
             for match in token.matches(in: text.string, range: range) {
                 let raw = source.substring(with: match.range)
                 guard words.count < 2_000, let unit = page.selection(for: match.range), unit.string == raw,
-                    !raw.unicodeScalars.contains(where: {
-                        $0 == "\u{fffd}" || $0.properties.generalCategory == .privateUse
-                    })
+                    !raw.containsUnreadablePDFGlyph
                 else { return nil }
                 let box = unit.bounds(for: page)
                 guard box.width > 0, box.height > 0, bounds.insetBy(dx: -1, dy: -1).contains(box),
@@ -56,17 +53,7 @@ enum PDFTableExtractor {
                 words.append(word)
             }
         }
-        let sorted = words.sorted { $0.bounds.midY > $1.bounds.midY }
-        var lines: [[Word]] = []
-        for word in sorted {
-            if let first = lines.last?.first,
-                abs(first.bounds.midY - word.bounds.midY) <= min(first.bounds.height, word.bounds.height) * 0.32
-            {
-                lines[lines.count - 1].append(word)
-            } else {
-                lines.append([word])
-            }
-        }
+        let lines = words.clusterByBaseline(bounds: \.bounds) { min($0.height, $1.height) * 0.32 }
         guard (2...160).contains(lines.count), let image = PDFTableBitmap(page: page, bounds: bounds) else {
             return nil
         }
@@ -260,7 +247,7 @@ enum PDFTableExtractor {
                 guard run.minX <= label.bounds.minX + 1, run.maxX >= label.bounds.maxX - 1,
                     members.allSatisfy({
                         let box = leaves[$0].bounds
-                        return min(run.maxX, box.maxX) - max(run.minX, box.minX) >= box.width * 0.6
+                        return run.horizontalOverlap(with: box) >= box.width * 0.6
                     })
                 else { break }
                 covered.append(contentsOf: members)

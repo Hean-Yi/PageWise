@@ -177,7 +177,7 @@ struct AIReflowEvidence: Sendable {
         let translates =
             selected.contains(where: \.translates)
             && !excluded && ![.bibliography, .code].contains(planned.kind)
-        if selected.count > 1 || first.block.richContent != nil {
+        if selected.count > 1 || first.block.richContent != nil || !translates {
             let html = selected.map { $0.block.richContent?.html ?? "<p>\(Self.escape($0.block.text))</p>" }.joined(
                 separator: "\n")
             var rich =
@@ -188,24 +188,21 @@ struct AIReflowEvidence: Sendable {
             rich.mathematics = mathematics
             rich.mathDescriptions = descriptions
             result.richContent = rich
-        } else if !translates {
-            result.richContent = RichContent(
-                html: "<p>\(Self.escape(result.text))</p>", translationInput: "", mathematics: [:],
-                mathDescriptions: [:])
         }
         // Model classification selects only an application-owned heading template.
         // Existing trusted markup/anchors remain intact; model HTML is never accepted.
         if selected.count == 1, first.kind == .paragraph, [.title, .heading].contains(planned.kind) {
-            let tag = planned.kind == .title ? "h1" : "h2"
             let document = try SwiftSoup.parseBodyFragment(
                 result.richContent?.html ?? "<p>\(Self.escape(result.text))</p>")
-            if let paragraph = try document.select("p").first() { try paragraph.tagName(tag) }
-            if result.richContent == nil {
-                result.richContent = RichContent(
-                    html: try document.body()?.html() ?? "", translationInput: result.text, mathematics: [:],
-                    mathDescriptions: [:])
+            if let paragraph = try document.select("p").first() {
+                try paragraph.tagName(planned.kind == .title ? "h1" : "h2")
+            }
+            let updatedHTML = try document.body()?.html() ?? ""
+            if result.richContent != nil {
+                result.richContent?.html = updatedHTML
             } else {
-                result.richContent?.html = try document.body()?.html() ?? ""
+                result.richContent = RichContent(
+                    html: updatedHTML, translationInput: result.text, mathematics: [:], mathDescriptions: [:])
             }
         }
         result.imageWarnings = selected.flatMap { $0.block.imageWarnings ?? [] }

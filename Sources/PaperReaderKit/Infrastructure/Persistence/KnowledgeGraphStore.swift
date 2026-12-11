@@ -6,8 +6,111 @@ import Foundation
 /// validation, applies incremental row diffs, and can be wiped and rebuilt deterministically from
 /// the main library database.
 public actor KnowledgeGraphStore {
+    private enum StatementKey: Hashable {
+        case selectMeta
+        case upsertMeta
+        case selectNodes
+        case deleteNode
+        case upsertNode
+        case selectEdges
+        case deleteEdge
+        case upsertEdge
+        case selectAllPDFRefs
+        case selectPDFRefsByPaper
+        case upsertPDFRefs
+
+        var sql: String {
+            switch self {
+            case .selectMeta:
+                "SELECT key, value FROM kg_meta"
+            case .upsertMeta:
+                "INSERT OR REPLACE INTO kg_meta(key, value) VALUES(?, ?)"
+            case .selectNodes:
+                "SELECT payload FROM kg_nodes"
+            case .deleteNode:
+                "DELETE FROM kg_nodes WHERE id = ?"
+            case .upsertNode:
+                "INSERT OR REPLACE INTO kg_nodes(id, payload) VALUES(?, ?)"
+            case .selectEdges:
+                "SELECT payload FROM kg_edges"
+            case .deleteEdge:
+                "DELETE FROM kg_edges WHERE id = ?"
+            case .upsertEdge:
+                """
+                INSERT OR REPLACE INTO kg_edges(
+                    id, layer, source_id, target_id, evidence_paper, evidence_note, invalid_at, payload
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                """
+            case .selectAllPDFRefs:
+                "SELECT paper_id, digest, payload FROM kg_pdf_refs"
+            case .selectPDFRefsByPaper:
+                "SELECT digest, payload FROM kg_pdf_refs WHERE paper_id = ?"
+            case .upsertPDFRefs:
+                "INSERT OR REPLACE INTO kg_pdf_refs(paper_id, digest, payload) VALUES(?, ?, ?)"
+            }
+        }
+    }
+
+    private final class StatementCache: @unchecked Sendable {
+        private var cachedDBPointer: OpaquePointer?
+        private var preparedStatements: [StatementKey: OpaquePointer] = [:]
+        var hasLegacyBlobKeys: Bool?
+
+        deinit {
+            finalizeAll()
+        }
+
+        /// Returns `true` when the underlying SQLite connection pointer changed (e.g. reopened or reset).
+        @discardableResult
+        func sync(for db: OpaquePointer) -> Bool {
+            guard cachedDBPointer != db else { return false }
+            finalizeAll()
+            cachedDBPointer = db
+            hasLegacyBlobKeys = nil
+            return true
+        }
+
+        func reset() {
+            finalizeAll()
+            cachedDBPointer = nil
+            hasLegacyBlobKeys = nil
+        }
+
+        func statement(_ key: StatementKey, in db: OpaquePointer) throws -> OpaquePointer {
+            if let cached = preparedStatements[key] {
+                sqlite3_reset(cached)
+                sqlite3_clear_bindings(cached)
+                return cached
+            }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, key.sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                throw LibraryRecords.writeFailure
+            }
+            preparedStatements[key] = stmt
+            return stmt
+        }
+
+        func needsLegacyBlobRewrite(_ db: OpaquePointer) -> Bool {
+            if let cached = hasLegacyBlobKeys {
+                return cached
+            }
+            let result = KnowledgeGraphStore.hasLegacyBlobKeys(db)
+            hasLegacyBlobKeys = result
+            return result
+        }
+
+        private func finalizeAll() {
+            for stmt in preparedStatements.values {
+                sqlite3_finalize(stmt)
+            }
+            preparedStatements.removeAll(keepingCapacity: true)
+        }
+    }
+
     private let url: URL
     private let connection: SQLitePersistentHandle
+    private let statementCache = StatementCache()
+    private var cachedSnapshot: KnowledgeGraphSnapshot?
 
     public init(root: URL) {
         let dbURL = root.appendingPathComponent("DerivedIndexes", isDirectory: true)
@@ -21,8 +124,24 @@ public actor KnowledgeGraphStore {
         }
     }
 
-    private func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
-        try connection.withDatabase(body)
+    private func withDatabaseState<T>(_ body: (OpaquePointer, StatementCache, Bool) throws -> T) throws -> T {
+        let cache = statementCache
+        var connectionChanged = false
+        let result = try connection.withDatabase { db in
+            let changed = cache.sync(for: db)
+            connectionChanged = changed
+            return try body(db, cache, changed)
+        }
+        if connectionChanged {
+            cachedSnapshot = nil
+        }
+        return result
+    }
+
+    private func withDatabase<T>(_ body: (OpaquePointer, StatementCache) throws -> T) throws -> T {
+        try withDatabaseState { db, cache, _ in
+            try body(db, cache)
+        }
     }
 
     private static func prepareSchema(_ db: OpaquePointer) throws {
@@ -62,51 +181,64 @@ public actor KnowledgeGraphStore {
             db, "CREATE INDEX IF NOT EXISTS idx_kg_edges_tgt ON kg_edges(target_id) WHERE invalid_at IS NULL")
         try SQLiteHelpers.execute(
             db, "CREATE INDEX IF NOT EXISTS idx_kg_edges_paper ON kg_edges(evidence_paper) WHERE invalid_at IS NULL")
+        try SQLiteHelpers.execute(
+            db,
+            """
+            CREATE TABLE IF NOT EXISTS kg_pdf_refs (
+                paper_id TEXT PRIMARY KEY,
+                digest TEXT NOT NULL,
+                payload TEXT NOT NULL
+            )
+            """)
     }
 
     public func loadSnapshot() throws -> KnowledgeGraphSnapshot {
-        try withDatabase { db in
+        let existingCache = cachedSnapshot
+        let loaded = try withDatabaseState { db, cache, connectionChanged -> KnowledgeGraphSnapshot in
+            if !connectionChanged, let existingCache {
+                return existingCache
+            }
             var fingerprint = ""
             var scannedNoteHashes = Set<String>()
             var dismissedEdgeIDs = Set<String>()
-            try SQLiteHelpers.prepare(db, "SELECT key, value FROM kg_meta") { stmt in
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    guard let key = SQLiteHelpers.columnText(stmt, column: 0),
-                        let value = SQLiteHelpers.columnText(stmt, column: 1)
-                    else { continue }
-                    switch key {
-                    case "fingerprint":
-                        fingerprint = value
-                    case "scanned_note_hashes":
-                        if let list = try? JSONCoding.decode([String].self, from: Data(value.utf8)) {
-                            scannedNoteHashes = Set(list)
-                        }
-                    case "dismissed_edge_ids":
-                        if let list = try? JSONCoding.decode([String].self, from: Data(value.utf8)) {
-                            dismissedEdgeIDs = Set(list)
-                        }
-                    default:
-                        break
+            let metaStmt = try cache.statement(.selectMeta, in: db)
+            defer { sqlite3_reset(metaStmt) }
+            while sqlite3_step(metaStmt) == SQLITE_ROW {
+                guard let key = SQLiteHelpers.columnText(metaStmt, column: 0),
+                    let value = SQLiteHelpers.columnText(metaStmt, column: 1)
+                else { continue }
+                switch key {
+                case "fingerprint":
+                    fingerprint = value
+                case "scanned_note_hashes":
+                    if let list = try? JSONCoding.decode([String].self, from: Data(value.utf8)) {
+                        scannedNoteHashes = Set(list)
                     }
+                case "dismissed_edge_ids":
+                    if let list = try? JSONCoding.decode([String].self, from: Data(value.utf8)) {
+                        dismissedEdgeIDs = Set(list)
+                    }
+                default:
+                    break
                 }
             }
             var nodes: [KnowledgeGraphNode] = []
-            try SQLiteHelpers.prepare(db, "SELECT payload FROM kg_nodes") { stmt in
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    guard let data = SQLiteHelpers.columnBlob(stmt, column: 0), !data.isEmpty,
-                        let node = try? JSONCoding.decode(KnowledgeGraphNode.self, from: data)
-                    else { continue }
-                    nodes.append(node)
-                }
+            let nodeStmt = try cache.statement(.selectNodes, in: db)
+            defer { sqlite3_reset(nodeStmt) }
+            while sqlite3_step(nodeStmt) == SQLITE_ROW {
+                guard let data = SQLiteHelpers.columnBlob(nodeStmt, column: 0), !data.isEmpty,
+                    let node = try? JSONCoding.decode(KnowledgeGraphNode.self, from: data)
+                else { continue }
+                nodes.append(node)
             }
             var edges: [KnowledgeGraphEdge] = []
-            try SQLiteHelpers.prepare(db, "SELECT payload FROM kg_edges") { stmt in
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    guard let data = SQLiteHelpers.columnBlob(stmt, column: 0), !data.isEmpty,
-                        let edge = try? JSONCoding.decode(KnowledgeGraphEdge.self, from: data)
-                    else { continue }
-                    edges.append(edge)
-                }
+            let edgeStmt = try cache.statement(.selectEdges, in: db)
+            defer { sqlite3_reset(edgeStmt) }
+            while sqlite3_step(edgeStmt) == SQLITE_ROW {
+                guard let data = SQLiteHelpers.columnBlob(edgeStmt, column: 0), !data.isEmpty,
+                    let edge = try? JSONCoding.decode(KnowledgeGraphEdge.self, from: data)
+                else { continue }
+                edges.append(edge)
             }
             return KnowledgeGraphSnapshot(
                 nodes: nodes.sorted { $0.id < $1.id },
@@ -115,6 +247,8 @@ public actor KnowledgeGraphStore {
                 scannedNoteHashes: scannedNoteHashes,
                 dismissedEdgeIDs: dismissedEdgeIDs)
         }
+        cachedSnapshot = loaded
+        return loaded
     }
 
     /// Replaces the deterministic structural layer atomically while preserving valid semantic edges
@@ -231,6 +365,7 @@ public actor KnowledgeGraphStore {
 
     /// Records note revision hashes that were scanned for semantic claims (including empty results)
     /// so repeated extraction triggers never burn tokens on already-inspected notes.
+    /// Uses a targeted single-row `kg_meta` SQL upsert instead of rewriting node/edge tables.
     public func recordScannedNoteHashes(
         _ hashes: Set<String>,
         validNoteHashes: [UUID: String]
@@ -239,18 +374,39 @@ public actor KnowledgeGraphStore {
         let current = try loadSnapshot()
         let liveNoteHashValues = Set(validNoteHashes.values)
         let retainedScanned = current.scannedNoteHashes.union(hashes).intersection(liveNoteHashValues)
+        guard retainedScanned != current.scannedNoteHashes else { return current }
         let updated = KnowledgeGraphSnapshot(
             nodes: current.nodes,
             edges: current.edges,
             fingerprint: current.fingerprint,
             scannedNoteHashes: retainedScanned,
             dismissedEdgeIDs: current.dismissedEdgeIDs)
-        try persistSnapshot(updated, from: current)
+        let scannedJSON = String(
+            decoding: (try? JSONCoding.encode(retainedScanned.sorted())) ?? Data("[]".utf8),
+            as: UTF8.self)
+        do {
+            try withDatabase { db, cache in
+                if cache.needsLegacyBlobRewrite(db) {
+                    throw LibraryRecords.writeFailure
+                }
+                try SQLiteHelpers.withImmediateTransaction(db) {
+                    let stmt = try cache.statement(.upsertMeta, in: db)
+                    try SQLiteHelpers.bindText("scanned_note_hashes", to: 1, in: stmt)
+                    try SQLiteHelpers.bindText(scannedJSON, to: 2, in: stmt)
+                    guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                    sqlite3_reset(stmt)
+                }
+            }
+            cachedSnapshot = updated
+        } catch {
+            try persistSnapshot(updated, from: nil)
+        }
         return updated
     }
 
     /// Permanently dismisses a semantic edge via a tombstone ID so it is removed immediately and
     /// cannot be resurrected by future extraction passes.
+    /// Executes targeted SQL deletes & meta update without full-table serialization.
     public func dismissSemanticEdge(id edgeID: String) throws -> KnowledgeGraphSnapshot {
         let current = try loadSnapshot()
         var dismissed = current.dismissedEdgeIDs
@@ -260,18 +416,124 @@ public actor KnowledgeGraphStore {
         }
         let remainingEdges = current.edges.filter { $0.id != edgeID }
         let activeNodeIDs = Set(remainingEdges.filter(\.isActive).flatMap { [$0.sourceID, $0.targetID] })
-        let remainingNodes = current.nodes.filter { $0.kind != .entity || activeNodeIDs.contains($0.id) }
+        var orphanedEntityIDs: [String] = []
+        var remainingNodes: [KnowledgeGraphNode] = []
+        remainingNodes.reserveCapacity(current.nodes.count)
+        for node in current.nodes {
+            if node.kind == .entity && !activeNodeIDs.contains(node.id) {
+                orphanedEntityIDs.append(node.id)
+            } else {
+                remainingNodes.append(node)
+            }
+        }
         let updated = KnowledgeGraphSnapshot(
-            nodes: remainingNodes.sorted { $0.id < $1.id },
-            edges: remainingEdges.sorted { $0.id < $1.id },
+            nodes: remainingNodes,
+            edges: remainingEdges,
             fingerprint: current.fingerprint,
             scannedNoteHashes: current.scannedNoteHashes,
             dismissedEdgeIDs: dismissed)
-        try persistSnapshot(updated, from: current)
+        let dismissedJSON = String(
+            decoding: (try? JSONCoding.encode(dismissed.sorted())) ?? Data("[]".utf8),
+            as: UTF8.self)
+        do {
+            try withDatabase { db, cache in
+                if cache.needsLegacyBlobRewrite(db) {
+                    throw LibraryRecords.writeFailure
+                }
+                try SQLiteHelpers.withImmediateTransaction(db) {
+                    let metaStmt = try cache.statement(.upsertMeta, in: db)
+                    try SQLiteHelpers.bindText("dismissed_edge_ids", to: 1, in: metaStmt)
+                    try SQLiteHelpers.bindText(dismissedJSON, to: 2, in: metaStmt)
+                    guard sqlite3_step(metaStmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                    sqlite3_reset(metaStmt)
+
+                    let edgeStmt = try cache.statement(.deleteEdge, in: db)
+                    try SQLiteHelpers.bindText(edgeID, to: 1, in: edgeStmt)
+                    guard sqlite3_step(edgeStmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                    sqlite3_reset(edgeStmt)
+
+                    if !orphanedEntityIDs.isEmpty {
+                        let nodeStmt = try cache.statement(.deleteNode, in: db)
+                        for orphanID in orphanedEntityIDs {
+                            try SQLiteHelpers.bindText(orphanID, to: 1, in: nodeStmt)
+                            guard sqlite3_step(nodeStmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                            sqlite3_reset(nodeStmt)
+                        }
+                    }
+                }
+            }
+            cachedSnapshot = updated
+        } catch {
+            try persistSnapshot(updated, from: nil)
+        }
         return updated
     }
 
+    /// Loads persisted trailing-page PDF reference entries for papers whose content digest still matches,
+    /// avoiding expensive cold-start `PDFDocument` opens across app launches.
+    public func loadPDFReferenceCache(validPaperDigests: [UUID: String]) -> [UUID: [String]] {
+        guard !validPaperDigests.isEmpty else { return [:] }
+        let entries =
+            (try? withDatabase { db, cache -> [UUID: [String]] in
+                var result: [UUID: [String]] = [:]
+                result.reserveCapacity(validPaperDigests.count)
+                let stmt = try cache.statement(.selectAllPDFRefs, in: db)
+                defer { sqlite3_reset(stmt) }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let paperIDRaw = SQLiteHelpers.columnText(stmt, column: 0),
+                        let paperID = UUID(uuidString: paperIDRaw),
+                        let storedDigest = SQLiteHelpers.columnText(stmt, column: 1),
+                        validPaperDigests[paperID] == storedDigest,
+                        let payload = SQLiteHelpers.columnText(stmt, column: 2),
+                        let refs = try? JSONCoding.decode([String].self, from: Data(payload.utf8))
+                    else { continue }
+                    result[paperID] = refs
+                }
+                return result
+            }) ?? [:]
+        return entries
+    }
+
+    /// Queries persisted PDF reference entries for a single paper if its content digest matches.
+    public func cachedPDFReferences(for paperID: UUID, digest: String) -> [String]? {
+        try? withDatabase { db, cache in
+            let stmt = try cache.statement(.selectPDFRefsByPaper, in: db)
+            defer { sqlite3_reset(stmt) }
+            try SQLiteHelpers.bindText(paperID.uuidString, to: 1, in: stmt)
+            guard sqlite3_step(stmt) == SQLITE_ROW,
+                let storedDigest = SQLiteHelpers.columnText(stmt, column: 0),
+                storedDigest == digest,
+                let payload = SQLiteHelpers.columnText(stmt, column: 1),
+                let refs = try? JSONCoding.decode([String].self, from: Data(payload.utf8))
+            else { return nil }
+            return refs
+        }
+    }
+
+    /// Persists extracted trailing-page PDF reference entries in a single transaction.
+    public func savePDFReferenceCache(_ entries: [(paperID: UUID, digest: String, references: [String])]) {
+        guard !entries.isEmpty else { return }
+        try? withDatabase { db, cache in
+            try SQLiteHelpers.withImmediateTransaction(db) {
+                let stmt = try cache.statement(.upsertPDFRefs, in: db)
+                defer { sqlite3_reset(stmt) }
+                for entry in entries {
+                    let payload = String(
+                        decoding: (try? JSONCoding.encode(entry.references)) ?? Data("[]".utf8),
+                        as: UTF8.self)
+                    try SQLiteHelpers.bindText(entry.paperID.uuidString, to: 1, in: stmt)
+                    try SQLiteHelpers.bindText(entry.digest, to: 2, in: stmt)
+                    try SQLiteHelpers.bindText(payload, to: 3, in: stmt)
+                    guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                    sqlite3_reset(stmt)
+                }
+            }
+        }
+    }
+
     public func reset() {
+        statementCache.reset()
+        cachedSnapshot = nil
         connection.resetAndDeleteBackingFiles()
     }
 
@@ -283,6 +545,7 @@ public actor KnowledgeGraphStore {
             reset()
             try writeSnapshotRows(snapshot, from: nil)
         }
+        cachedSnapshot = snapshot
     }
 
     private static func hasLegacyBlobKeys(_ db: OpaquePointer) -> Bool {
@@ -300,9 +563,10 @@ public actor KnowledgeGraphStore {
     }
 
     private func writeSnapshotRows(_ snapshot: KnowledgeGraphSnapshot, from previous: KnowledgeGraphSnapshot?) throws {
-        try withDatabase { db in
+        try withDatabase { db, cache in
             try SQLiteHelpers.withImmediateTransaction(db) {
-                let effectivePrevious = (previous != nil && !Self.hasLegacyBlobKeys(db)) ? previous : nil
+                let needsFullRewrite = previous == nil || cache.needsLegacyBlobRewrite(db)
+                let effectivePrevious = needsFullRewrite ? nil : previous
                 if effectivePrevious == nil {
                     try SQLiteHelpers.execute(db, "DELETE FROM kg_meta")
                     try SQLiteHelpers.execute(db, "DELETE FROM kg_nodes")
@@ -327,13 +591,13 @@ public actor KnowledgeGraphStore {
                     metaUpdates.append(("dismissed_edge_ids", dismissedJSON))
                 }
                 if !metaUpdates.isEmpty {
-                    try SQLiteHelpers.prepare(db, "INSERT OR REPLACE INTO kg_meta(key, value) VALUES(?, ?)") { stmt in
-                        for (key, value) in metaUpdates {
-                            try SQLiteHelpers.bindText(key, to: 1, in: stmt)
-                            try SQLiteHelpers.bindText(value, to: 2, in: stmt)
-                            guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
-                            sqlite3_reset(stmt)
-                        }
+                    let stmt = try cache.statement(.upsertMeta, in: db)
+                    defer { sqlite3_reset(stmt) }
+                    for (key, value) in metaUpdates {
+                        try SQLiteHelpers.bindText(key, to: 1, in: stmt)
+                        try SQLiteHelpers.bindText(value, to: 2, in: stmt)
+                        guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                        sqlite3_reset(stmt)
                     }
                 }
 
@@ -356,23 +620,23 @@ public actor KnowledgeGraphStore {
                 }
 
                 if !nodeIDsToDelete.isEmpty {
-                    try SQLiteHelpers.prepare(db, "DELETE FROM kg_nodes WHERE id = ?") { stmt in
-                        for id in nodeIDsToDelete {
-                            try SQLiteHelpers.bindText(id, to: 1, in: stmt)
-                            guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
-                            sqlite3_reset(stmt)
-                        }
+                    let stmt = try cache.statement(.deleteNode, in: db)
+                    defer { sqlite3_reset(stmt) }
+                    for id in nodeIDsToDelete {
+                        try SQLiteHelpers.bindText(id, to: 1, in: stmt)
+                        guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                        sqlite3_reset(stmt)
                     }
                 }
                 if !nodesToUpsert.isEmpty {
-                    try SQLiteHelpers.prepare(db, "INSERT OR REPLACE INTO kg_nodes(id, payload) VALUES(?, ?)") { stmt in
-                        for node in nodesToUpsert {
-                            let data = try JSONCoding.encode(node)
-                            try SQLiteHelpers.bindText(node.id, to: 1, in: stmt)
-                            try SQLiteHelpers.bindBlob(data, to: 2, in: stmt)
-                            guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
-                            sqlite3_reset(stmt)
-                        }
+                    let stmt = try cache.statement(.upsertNode, in: db)
+                    defer { sqlite3_reset(stmt) }
+                    for node in nodesToUpsert {
+                        let data = try JSONCoding.encode(node)
+                        try SQLiteHelpers.bindText(node.id, to: 1, in: stmt)
+                        try SQLiteHelpers.bindBlob(data, to: 2, in: stmt)
+                        guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                        sqlite3_reset(stmt)
                     }
                 }
 
@@ -395,41 +659,38 @@ public actor KnowledgeGraphStore {
                 }
 
                 if !edgeIDsToDelete.isEmpty {
-                    try SQLiteHelpers.prepare(db, "DELETE FROM kg_edges WHERE id = ?") { stmt in
-                        for id in edgeIDsToDelete {
-                            try SQLiteHelpers.bindText(id, to: 1, in: stmt)
-                            guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
-                            sqlite3_reset(stmt)
-                        }
+                    let stmt = try cache.statement(.deleteEdge, in: db)
+                    defer { sqlite3_reset(stmt) }
+                    for id in edgeIDsToDelete {
+                        try SQLiteHelpers.bindText(id, to: 1, in: stmt)
+                        guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                        sqlite3_reset(stmt)
                     }
                 }
                 if !edgesToUpsert.isEmpty {
-                    try SQLiteHelpers.prepare(
-                        db,
-                        """
-                        INSERT OR REPLACE INTO kg_edges(
-                            id, layer, source_id, target_id, evidence_paper, evidence_note, invalid_at, payload
-                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-                        """
-                    ) { stmt in
-                        for edge in edgesToUpsert {
-                            let data = try JSONCoding.encode(edge)
-                            try SQLiteHelpers.bindText(edge.id, to: 1, in: stmt)
-                            try SQLiteHelpers.bindText(edge.layer.rawValue, to: 2, in: stmt)
-                            try SQLiteHelpers.bindText(edge.sourceID, to: 3, in: stmt)
-                            try SQLiteHelpers.bindText(edge.targetID, to: 4, in: stmt)
-                            try SQLiteHelpers.bindOptionalText(edge.evidencePaperID?.uuidString, to: 5, in: stmt)
-                            try SQLiteHelpers.bindOptionalText(edge.evidenceNoteID?.uuidString, to: 6, in: stmt)
-                            if let invalidAt = edge.invalidAt {
-                                sqlite3_bind_double(stmt, 7, invalidAt.timeIntervalSince1970)
-                            } else {
-                                sqlite3_bind_null(stmt, 7)
-                            }
-                            try SQLiteHelpers.bindBlob(data, to: 8, in: stmt)
-                            guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
-                            sqlite3_reset(stmt)
+                    let stmt = try cache.statement(.upsertEdge, in: db)
+                    defer { sqlite3_reset(stmt) }
+                    for edge in edgesToUpsert {
+                        let data = try JSONCoding.encode(edge)
+                        try SQLiteHelpers.bindText(edge.id, to: 1, in: stmt)
+                        try SQLiteHelpers.bindText(edge.layer.rawValue, to: 2, in: stmt)
+                        try SQLiteHelpers.bindText(edge.sourceID, to: 3, in: stmt)
+                        try SQLiteHelpers.bindText(edge.targetID, to: 4, in: stmt)
+                        try SQLiteHelpers.bindOptionalText(edge.evidencePaperID?.uuidString, to: 5, in: stmt)
+                        try SQLiteHelpers.bindOptionalText(edge.evidenceNoteID?.uuidString, to: 6, in: stmt)
+                        if let invalidAt = edge.invalidAt {
+                            sqlite3_bind_double(stmt, 7, invalidAt.timeIntervalSince1970)
+                        } else {
+                            sqlite3_bind_null(stmt, 7)
                         }
+                        try SQLiteHelpers.bindBlob(data, to: 8, in: stmt)
+                        guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRecords.writeFailure }
+                        sqlite3_reset(stmt)
                     }
+                }
+
+                if effectivePrevious == nil {
+                    cache.hasLegacyBlobKeys = false
                 }
             }
         }

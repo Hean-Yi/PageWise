@@ -53,15 +53,35 @@ public enum PDFSentenceExtractor {
         guard let page = document.page(at: pageIndex) else {
             return PDFSentenceExtraction(sentences: [], notice: "本页无法读取，请检查原始 PDF。")
         }
-        var regions: [PDFCaptionRegion]?
-        func captionRegions() throws -> [PDFCaptionRegion] {
-            if let regions { return regions }
-            let detected = try PDFCaptionRegionDetector.regions(on: page)
-            regions = detected
-            return detected
+        final class CaptionContext {
+            var preextracted: PDFCaptionRegionDetector.ExtractedLines?
+            var sharedLineSelections: (source: NSString, selections: [PDFSelection])?
+            private var cachedRegions: [PDFCaptionRegion]?
+
+            func regions(on page: PDFPage) throws -> [PDFCaptionRegion] {
+                if let cachedRegions { return cachedRegions }
+                let detected: [PDFCaptionRegion]
+                if let preextracted {
+                    detected = try PDFCaptionRegionDetector.regions(on: page, preextracted: preextracted)
+                } else if let sharedLineSelections {
+                    detected = try PDFCaptionRegionDetector.regions(
+                        on: page, source: sharedLineSelections.source, lineSelections: sharedLineSelections.selections)
+                } else {
+                    detected = try PDFCaptionRegionDetector.regions(on: page)
+                }
+                cachedRegions = detected
+                return detected
+            }
+        }
+        let captionContext = CaptionContext()
+        let captionRegions: () throws -> [PDFCaptionRegion] = {
+            try captionContext.regions(on: page)
         }
         let text = try extractText(
-            on: page, document: document, pageIndex: pageIndex, captionRegions: captionRegions, allowOCR: allowOCR)
+            on: page, document: document, pageIndex: pageIndex, captionRegions: captionRegions,
+            onPreextractedCaptions: { captionContext.preextracted = $0 },
+            onSharedLineSelections: { captionContext.sharedLineSelections = $0 },
+            allowOCR: allowOCR)
         guard illustrations != .none else { return text }
         return try PDFIllustratedPage.compose(
             text: text, on: page, pageIndex: pageIndex, includeSourceReading: illustrations == .reading,
@@ -70,6 +90,8 @@ public enum PDFSentenceExtractor {
 
     private static func extractText(
         on page: PDFPage, document: PDFDocument, pageIndex: Int, captionRegions: () throws -> [PDFCaptionRegion],
+        onPreextractedCaptions: (PDFCaptionRegionDetector.ExtractedLines) -> Void,
+        onSharedLineSelections: ((source: NSString, selections: [PDFSelection])) -> Void,
         allowOCR: Bool = false
     ) throws
         -> PDFSentenceExtraction
@@ -77,6 +99,7 @@ public enum PDFSentenceExtractor {
         let empty = PDFSentenceExtraction(sentences: [], notice: "本页没有可提取的正文，请查看原页。")
         let uncertain = PDFSentenceExtraction(sentences: [], notice: "本页文字位置或分栏顺序无法可靠核对，请查看原页或手动选译。")
         guard let string = page.string, !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            onPreextractedCaptions(.init())
             if allowOCR, let recognized = try? PDFScannedPageOCR.recognize(on: page, pageIndex: pageIndex),
                 !recognized.isEmpty
             {
@@ -87,16 +110,30 @@ public enum PDFSentenceExtractor {
         let source = string as NSString
         guard source.length == page.numberOfCharacters, source.length <= 70_000, page.rotation % 360 == 0,
             let selection = page.selection(for: NSRange(location: 0, length: source.length))
-        else { return uncertain }
+        else {
+            onPreextractedCaptions(.init())
+            return uncertain
+        }
 
         var omitted = false
         var remainder = PDFSourceRemainder()
         var runs = [Run]()
         let crop = page.bounds(for: .cropBox)
         var seen = IndexSet()
-        for line in selection.selectionsByLine() {
+        let lineSelections = selection.selectionsByLine()
+        onSharedLineSelections((source, lineSelections))
+        let collectCaptions = lineSelections.count <= 2_000
+        var extractedCaptions = PDFCaptionRegionDetector.ExtractedLines()
+        for line in lineSelections {
             try Task.checkCancellation()
-            for index in 0..<line.numberOfTextRanges(on: page) {
+            let rangeCount = line.numberOfTextRanges(on: page)
+            let bounds = line.bounds(for: page)
+            if collectCaptions, rangeCount == 1 {
+                PDFCaptionRegionDetector.appendLine(
+                    range: line.range(at: 0, on: page), bounds: bounds, source: source, box: crop,
+                    into: &extractedCaptions)
+            }
+            for index in 0..<rangeCount {
                 let range = line.range(at: index, on: page)
                 guard range.location >= 0, range.location != NSNotFound, range.length > 0,
                     NSMaxRange(range) <= source.length
@@ -104,8 +141,7 @@ public enum PDFSentenceExtractor {
                 let indices = range.location..<NSMaxRange(range)
                 guard !seen.intersects(integersIn: indices) else { return uncertain }
                 seen.insert(integersIn: indices)
-                let bounds = line.bounds(for: page)
-                if bounds.isEmpty || bounds.isInfinite || !bounds.minX.isFinite || !bounds.minY.isFinite {
+                if !bounds.isFiniteNonEmpty {
                     remainder.add(range.location..<NSMaxRange(range), on: page, source: source, within: crop)
                     continue
                 }
@@ -124,6 +160,7 @@ public enum PDFSentenceExtractor {
                 if damaged { remainder.add(bounds, within: crop) }
             }
         }
+        onPreextractedCaptions(extractedCaptions)
         guard !runs.isEmpty, runs.count <= 2_000 else { return uncertain }
         if seen.count < source.length {
             var missing = IndexSet(integersIn: 0..<source.length)
@@ -393,9 +430,7 @@ public enum PDFSentenceExtractor {
                 return []
             }
             let box = selected.bounds(for: page)
-            guard !box.isEmpty, box.minX.isFinite, box.minY.isFinite, box.maxX.isFinite, box.maxY.isFinite,
-                crop.contains(CGPoint(x: box.midX, y: box.midY))
-            else {
+            guard box.isFiniteNonEmpty, crop.contains(CGPoint(x: box.midX, y: box.midY)) else {
                 omitted = true
                 return []
             }
@@ -415,20 +450,7 @@ public enum PDFSentenceExtractor {
     }
 
     private static func physicalRows(_ runs: [Run]) -> [[Line]] {
-        let descending = runs.sorted {
-            if $0.bounds.midY == $1.bounds.midY { return $0.bounds.minX < $1.bounds.minX }
-            return $0.bounds.midY > $1.bounds.midY
-        }
-        var baselines = [[Run]]()
-        for run in descending {
-            if let first = baselines.last?.first,
-                abs(first.bounds.midY - run.bounds.midY) <= max(1.3, min(first.bounds.height, run.bounds.height) * 0.48)
-            {
-                baselines[baselines.count - 1].append(run)
-            } else {
-                baselines.append([run])
-            }
-        }
+        let baselines = runs.clusterByBaseline(bounds: \.bounds) { max(1.3, min($0.height, $1.height) * 0.48) }
         return baselines.map { row in
             var lines = [Line]()
             for run in row.sorted(by: { $0.bounds.minX < $1.bounds.minX }) {

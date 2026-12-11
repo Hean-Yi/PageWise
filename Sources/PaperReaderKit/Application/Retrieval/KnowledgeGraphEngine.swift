@@ -1,3 +1,4 @@
+import Accelerate
 import CryptoKit
 import Foundation
 
@@ -187,40 +188,57 @@ public enum KnowledgeGraphEngine {
         }
 
         // 2. Bibliographic coupling (`bib_coupled`): two library papers citing >= 2 shared references.
+        // Inverted index (`refKey -> sorted paper indices`) reduces complexity from O(N^2 * R) to O(sum d^2).
         let coupledPaperIDs = externalRefsByPaper.keys.sorted { $0.uuidString < $1.uuidString }
-        for i in 0..<coupledPaperIDs.count {
-            let leftID = coupledPaperIDs[i]
-            guard let leftRefs = externalRefsByPaper[leftID] else { continue }
-            for j in (i + 1)..<coupledPaperIDs.count {
-                let rightID = coupledPaperIDs[j]
-                guard let rightRefs = externalRefsByPaper[rightID] else { continue }
-                let sharedCount = leftRefs.intersection(rightRefs).count
-                guard sharedCount >= 2 else { continue }
-                let unionCount = max(1, leftRefs.count + rightRefs.count - sharedCount)
-                let jaccard = Double(sharedCount) / Double(unionCount)
-                let weight = min(1.15, 0.55 + Double(sharedCount) * 0.1 + jaccard * 0.4)
-                let quote = "共同引用 \(sharedCount) 篇文献"
-                let forward = KnowledgeGraphEdge(
-                    sourceID: KnowledgeGraphNode.paperNodeID(leftID),
-                    targetID: KnowledgeGraphNode.paperNodeID(rightID),
-                    layer: .structural,
-                    relation: .bibliographicCoupling,
-                    weight: weight,
-                    evidencePaperID: leftID,
-                    evidenceQuote: quote,
-                    validFrom: now)
-                let backward = KnowledgeGraphEdge(
-                    sourceID: KnowledgeGraphNode.paperNodeID(rightID),
-                    targetID: KnowledgeGraphNode.paperNodeID(leftID),
-                    layer: .structural,
-                    relation: .bibliographicCoupling,
-                    weight: weight,
-                    evidencePaperID: rightID,
-                    evidenceQuote: quote,
-                    validFrom: now)
-                edgesByID[forward.id] = forward
-                edgesByID[backward.id] = backward
+        var refCounts = [Int](repeating: 0, count: coupledPaperIDs.count)
+        var invertedIndex: [String: [Int]] = [:]
+        invertedIndex.reserveCapacity(coupledPaperIDs.count * 12)
+        for (paperIdx, paperID) in coupledPaperIDs.enumerated() {
+            guard let refs = externalRefsByPaper[paperID] else { continue }
+            refCounts[paperIdx] = refs.count
+            for refKey in refs {
+                invertedIndex[refKey, default: []].append(paperIdx)
             }
+        }
+        var sharedCounts: [UInt64: Int] = [:]
+        for posting in invertedIndex.values where posting.count >= 2 {
+            let count = posting.count
+            for a in 0..<(count - 1) {
+                let leftHi = UInt64(posting[a]) << 32
+                for b in (a + 1)..<count {
+                    sharedCounts[leftHi | UInt64(posting[b]), default: 0] += 1
+                }
+            }
+        }
+        for (pairKey, sharedCount) in sharedCounts where sharedCount >= 2 {
+            let leftIdx = Int(pairKey >> 32)
+            let rightIdx = Int(pairKey & 0xFFFF_FFFF)
+            let leftID = coupledPaperIDs[leftIdx]
+            let rightID = coupledPaperIDs[rightIdx]
+            let unionCount = max(1, refCounts[leftIdx] + refCounts[rightIdx] - sharedCount)
+            let jaccard = Double(sharedCount) / Double(unionCount)
+            let weight = min(1.15, 0.55 + Double(sharedCount) * 0.1 + jaccard * 0.4)
+            let quote = "共同引用 \(sharedCount) 篇文献"
+            let forward = KnowledgeGraphEdge(
+                sourceID: KnowledgeGraphNode.paperNodeID(leftID),
+                targetID: KnowledgeGraphNode.paperNodeID(rightID),
+                layer: .structural,
+                relation: .bibliographicCoupling,
+                weight: weight,
+                evidencePaperID: leftID,
+                evidenceQuote: quote,
+                validFrom: now)
+            let backward = KnowledgeGraphEdge(
+                sourceID: KnowledgeGraphNode.paperNodeID(rightID),
+                targetID: KnowledgeGraphNode.paperNodeID(leftID),
+                layer: .structural,
+                relation: .bibliographicCoupling,
+                weight: weight,
+                evidencePaperID: rightID,
+                evidenceQuote: quote,
+                validFrom: now)
+            edgesByID[forward.id] = forward
+            edgesByID[backward.id] = backward
         }
 
         // 3. Cross-paper reading note citations & `pagewise://open?paper=` deep links (`note_links` / `compared_with`).
@@ -292,8 +310,127 @@ public enum KnowledgeGraphEngine {
             fingerprint: libraryFingerprint(for: state, excluding: pending))
     }
 
+    /// Prebuilt Compressed Sparse Row (CSR) adjacency index over an active `KnowledgeGraphSnapshot`.
+    /// Preserves exact `edge.id`-sorted insertion order per node for bitwise-deterministic PPR while
+    /// enabling cache-friendly traversal and zero-allocation power iteration across repeated queries.
+    public struct CompactGraphIndex: Sendable {
+        public let nodes: [KnowledgeGraphNode]
+        public let indexByID: [String: Int]
+        public let fingerprint: String
+        let rowOffsets: [Int]
+        let targets: [Int]
+        let rawWeights: [Double]
+        let relations: [KnowledgeGraphEdge.Relation]
+        let isReverse: [Bool]
+        let defaultWeights: [Double]
+        let defaultOutgoingWeightSum: [Double]
+
+        public init(snapshot: KnowledgeGraphSnapshot) {
+            let orderedNodes: [KnowledgeGraphNode]
+            if Self.isSortedByID(snapshot.nodes) {
+                orderedNodes = snapshot.nodes
+            } else {
+                orderedNodes = snapshot.nodes.sorted { $0.id < $1.id }
+            }
+            self.nodes = orderedNodes
+            self.fingerprint = snapshot.fingerprint
+
+            let nodeCount = orderedNodes.count
+            var indexByID: [String: Int] = Dictionary(minimumCapacity: nodeCount)
+            for (idx, node) in orderedNodes.enumerated() {
+                indexByID[node.id] = idx
+            }
+            self.indexByID = indexByID
+
+            let active = snapshot.activeEdges
+            let orderedEdges = Self.isSortedByID(active) ? active : active.sorted { $0.id < $1.id }
+
+            struct ResolvedEdge {
+                let src: Int
+                let tgt: Int
+                let weight: Double
+                let relation: KnowledgeGraphEdge.Relation
+            }
+
+            var resolved: [ResolvedEdge] = []
+            resolved.reserveCapacity(orderedEdges.count)
+            var degrees = [Int](repeating: 0, count: nodeCount)
+            for edge in orderedEdges {
+                guard edge.weight > 0,
+                    let srcIdx = indexByID[edge.sourceID],
+                    let tgtIdx = indexByID[edge.targetID]
+                else { continue }
+                resolved.append(ResolvedEdge(src: srcIdx, tgt: tgtIdx, weight: edge.weight, relation: edge.relation))
+                degrees[srcIdx] += 1
+                degrees[tgtIdx] += 1
+            }
+
+            var rowOffsets = [Int](repeating: 0, count: nodeCount + 1)
+            for i in 0..<nodeCount {
+                rowOffsets[i + 1] = rowOffsets[i] + degrees[i]
+            }
+            let totalDirected = rowOffsets[nodeCount]
+            var targets = [Int](repeating: 0, count: totalDirected)
+            var rawWeights = [Double](repeating: 0, count: totalDirected)
+            var relations = [KnowledgeGraphEdge.Relation](repeating: .cites, count: totalDirected)
+            var isReverse = [Bool](repeating: false, count: totalDirected)
+            var defaultWeights = [Double](repeating: 0, count: totalDirected)
+            var defaultOutgoingWeightSum = [Double](repeating: 0, count: nodeCount)
+
+            var cursor = rowOffsets
+            for edge in resolved {
+                let fwdPos = cursor[edge.src]
+                cursor[edge.src] = fwdPos + 1
+                targets[fwdPos] = edge.tgt
+                rawWeights[fwdPos] = edge.weight
+                relations[fwdPos] = edge.relation
+                isReverse[fwdPos] = false
+                defaultWeights[fwdPos] = edge.weight
+                defaultOutgoingWeightSum[edge.src] += edge.weight
+
+                let revPos = cursor[edge.tgt]
+                cursor[edge.tgt] = revPos + 1
+                targets[revPos] = edge.src
+                rawWeights[revPos] = edge.weight
+                relations[revPos] = edge.relation
+                isReverse[revPos] = true
+                let revWeight = edge.weight * 0.7
+                defaultWeights[revPos] = revWeight
+                defaultOutgoingWeightSum[edge.tgt] += revWeight
+            }
+
+            self.rowOffsets = rowOffsets
+            self.targets = targets
+            self.rawWeights = rawWeights
+            self.relations = relations
+            self.isReverse = isReverse
+            self.defaultWeights = defaultWeights
+            self.defaultOutgoingWeightSum = defaultOutgoingWeightSum
+        }
+
+        private static func isSortedByID(_ nodes: [KnowledgeGraphNode]) -> Bool {
+            guard nodes.count > 1 else { return true }
+            for i in 1..<nodes.count where nodes[i - 1].id > nodes[i].id {
+                return false
+            }
+            return true
+        }
+
+        private static func isSortedByID(_ edges: [KnowledgeGraphEdge]) -> Bool {
+            guard edges.count > 1 else { return true }
+            for i in 1..<edges.count where edges[i - 1].id > edges[i].id {
+                return false
+            }
+            return true
+        }
+    }
+
+    public static func buildCompactIndex(for snapshot: KnowledgeGraphSnapshot) -> CompactGraphIndex {
+        CompactGraphIndex(snapshot: snapshot)
+    }
+
     /// Personalized PageRank (HippoRAG 2 style) over the sparse active graph.
-    /// Runs in pure Swift in-memory (< 2 ms for thousands of papers) with zero LLM calls.
+    /// Runs in pure Swift in-memory (< 1 ms for hundreds of papers) with zero LLM calls.
     public static func personalizedPageRank(
         seeds: [String: Double],
         in snapshot: KnowledgeGraphSnapshot,
@@ -305,15 +442,39 @@ public enum KnowledgeGraphEngine {
         preferredShelfID: UUID? = nil,
         limit: Int = 12
     ) -> [KnowledgeGraphPPRHit] {
-        let orderedNodes = snapshot.nodes.sorted { $0.id < $1.id }
-        var indexByID: [String: Int] = Dictionary(minimumCapacity: orderedNodes.count)
-        for (idx, node) in orderedNodes.enumerated() {
-            indexByID[node.id] = idx
-        }
+        personalizedPageRank(
+            seeds: seeds,
+            in: CompactGraphIndex(snapshot: snapshot),
+            alpha: alpha,
+            iterations: iterations,
+            maxHops: maxHops,
+            allowedRelations: allowedRelations,
+            relationWeightMultipliers: relationWeightMultipliers,
+            preferredShelfID: preferredShelfID,
+            limit: limit)
+    }
+
+    /// Personalized PageRank executing over a prebuilt `CompactGraphIndex` with preallocated
+    /// double-buffered power iteration (zero per-iteration heap allocations).
+    public static func personalizedPageRank(
+        seeds: [String: Double],
+        in index: CompactGraphIndex,
+        alpha: Double = 0.5,
+        iterations: Int = 18,
+        maxHops: Int = 2,
+        allowedRelations: Set<KnowledgeGraphEdge.Relation>? = nil,
+        relationWeightMultipliers: [KnowledgeGraphEdge.Relation: Double] = [:],
+        preferredShelfID: UUID? = nil,
+        limit: Int = 12
+    ) -> [KnowledgeGraphPPRHit] {
+        let orderedNodes = index.nodes
+        let nodeCount = orderedNodes.count
+        guard nodeCount > 0 else { return [] }
+
         let sortedValidSeeds: [(index: Int, id: String, weight: Double)] =
             seeds
             .compactMap { id, weight -> (Int, String, Double)? in
-                guard let idx = indexByID[id], weight > 0 else { return nil }
+                guard let idx = index.indexByID[id], weight > 0 else { return nil }
                 return (idx, id, weight)
             }
             .sorted { $0.0 < $1.0 }
@@ -322,7 +483,8 @@ public enum KnowledgeGraphEngine {
         let normalizedSeeds: [(index: Int, weight: Double)] = sortedValidSeeds.map {
             ($0.index, $0.weight / seedSum)
         }
-        let seedIndexSet = Set(normalizedSeeds.map(\.index))
+        var isSeed = [Bool](repeating: false, count: nodeCount)
+        for seed in normalizedSeeds { isSeed[seed.index] = true }
 
         // When filtering by semantic claim relations (e.g. `conflicts_with`, `improves_over`),
         // automatically allow `.mentions` bridge edges so paper nodes remain connected to entities.
@@ -330,66 +492,88 @@ public enum KnowledgeGraphEngine {
             set.contains(where: \.isSemantic) ? set.union([.mentions]) : set
         }
 
-        // Build weighted undirected-friendly adjacency (outgoing gets full weight, reverse gets 0.7x
-        // so citing papers and cited papers can mutually discover each other in multi-hop search).
-        let nodeCount = orderedNodes.count
-        var adjacency = [[(target: Int, weight: Double, relation: KnowledgeGraphEdge.Relation)]](
-            repeating: [], count: nodeCount)
-        var outgoingWeightSum = [Double](repeating: 0, count: nodeCount)
-        for edge in snapshot.activeEdges.sorted(by: { $0.id < $1.id }) {
-            if let effectiveAllowed, !effectiveAllowed.contains(edge.relation) { continue }
-            guard let srcIdx = indexByID[edge.sourceID], let tgtIdx = indexByID[edge.targetID],
-                edge.weight > 0
-            else { continue }
-            let srcNode = orderedNodes[srcIdx]
-            let tgtNode = orderedNodes[tgtIdx]
-            let relBoost = max(0.5, min(1.5, relationWeightMultipliers[edge.relation] ?? 1.0))
-            let baseWeight = edge.weight * relBoost
-            let fwdShelfFactor: Double =
-                if let preferredShelfID, let tgtShelf = tgtNode.shelfID, tgtShelf != preferredShelfID {
-                    0.35
-                } else {
-                    1.0
+        let rowOffsets = index.rowOffsets
+        let targets = index.targets
+        let relations = index.relations
+        let effectiveWeights: [Double]
+        let outgoingWeightSum: [Double]
+        let hasCustomWeights =
+            effectiveAllowed != nil || !relationWeightMultipliers.isEmpty || preferredShelfID != nil
+
+        if !hasCustomWeights {
+            effectiveWeights = index.defaultWeights
+            outgoingWeightSum = index.defaultOutgoingWeightSum
+        } else {
+            let rawWeights = index.rawWeights
+            let isReverse = index.isReverse
+            var weights = [Double](repeating: 0, count: targets.count)
+            var outSum = [Double](repeating: 0, count: nodeCount)
+            for nodeIdx in 0..<nodeCount {
+                let start = rowOffsets[nodeIdx]
+                let end = rowOffsets[nodeIdx + 1]
+                var sum = 0.0
+                for edgeIdx in start..<end {
+                    let rel = relations[edgeIdx]
+                    if let effectiveAllowed, !effectiveAllowed.contains(rel) { continue }
+                    let relBoost = max(0.5, min(1.5, relationWeightMultipliers[rel] ?? 1.0))
+                    let baseWeight = rawWeights[edgeIdx] * relBoost
+                    let targetIdx = targets[edgeIdx]
+                    let shelfFactor: Double =
+                        if let preferredShelfID,
+                            let targetShelf = orderedNodes[targetIdx].shelfID,
+                            targetShelf != preferredShelfID
+                        {
+                            0.35
+                        } else {
+                            1.0
+                        }
+                    let w = isReverse[edgeIdx] ? (baseWeight * 0.7 * shelfFactor) : (baseWeight * shelfFactor)
+                    weights[edgeIdx] = w
+                    sum += w
                 }
-            let revShelfFactor: Double =
-                if let preferredShelfID, let srcShelf = srcNode.shelfID, srcShelf != preferredShelfID {
-                    0.35
-                } else {
-                    1.0
-                }
-            let fwdWeight = baseWeight * fwdShelfFactor
-            let revWeight = baseWeight * 0.7 * revShelfFactor
-            adjacency[srcIdx].append((tgtIdx, fwdWeight, edge.relation))
-            outgoingWeightSum[srcIdx] += fwdWeight
-            adjacency[tgtIdx].append((srcIdx, revWeight, edge.relation))
-            outgoingWeightSum[tgtIdx] += revWeight
+                outSum[nodeIdx] = sum
+            }
+            effectiveWeights = weights
+            outgoingWeightSum = outSum
         }
 
         // BFS to record hop distance and strongest connecting relation from seeds within `maxHops`.
         var hopDistance = [Int](repeating: -1, count: nodeCount)
         var bestRelations = [[KnowledgeGraphEdge.Relation]](repeating: [], count: nodeCount)
         var frontier = normalizedSeeds.map(\.index)
+        var nextFrontier: [Int] = []
+        nextFrontier.reserveCapacity(min(nodeCount, 64))
         for seedIdx in frontier { hopDistance[seedIdx] = 0 }
         var currentHop = 0
         while !frontier.isEmpty && currentHop < maxHops {
             currentHop += 1
-            var nextFrontier: [Int] = []
+            nextFrontier.removeAll(keepingCapacity: true)
             for sourceIdx in frontier {
                 let priorRels = bestRelations[sourceIdx]
-                for step in adjacency[sourceIdx] where hopDistance[step.target] < 0 {
-                    hopDistance[step.target] = currentHop
-                    bestRelations[step.target] = priorRels + [step.relation]
-                    nextFrontier.append(step.target)
+                let start = rowOffsets[sourceIdx]
+                let end = rowOffsets[sourceIdx + 1]
+                for edgeIdx in start..<end {
+                    if effectiveAllowed != nil, effectiveWeights[edgeIdx] == 0 { continue }
+                    let targetIdx = targets[edgeIdx]
+                    guard hopDistance[targetIdx] < 0 else { continue }
+                    hopDistance[targetIdx] = currentHop
+                    bestRelations[targetIdx] = priorRels + [relations[edgeIdx]]
+                    nextFrontier.append(targetIdx)
                 }
             }
-            frontier = nextFrontier
+            swap(&frontier, &nextFrontier)
         }
 
-        // Power iteration for Personalized PageRank over deterministic index order.
+        // Double-buffered power iteration for Personalized PageRank over deterministic CSR index order.
         var scores = [Double](repeating: 0, count: nodeCount)
+        var next = [Double](repeating: 0, count: nodeCount)
         for seed in normalizedSeeds { scores[seed.index] = seed.weight }
-        for _ in 0..<max(1, iterations) {
-            var next = [Double](repeating: 0, count: nodeCount)
+        let oneMinusAlpha = 1.0 - alpha
+        let totalIterations = max(1, iterations)
+        for _ in 0..<totalIterations {
+            next.withUnsafeMutableBufferPointer { buffer in
+                buffer.update(repeating: 0)
+            }
             for seed in normalizedSeeds {
                 next[seed.index] += alpha * seed.weight
             }
@@ -399,26 +583,30 @@ public enum KnowledgeGraphEngine {
                 let total = outgoingWeightSum[nodeIdx]
                 guard total > 0 else {
                     // Dangling node teleports back to seeds.
-                    let share = (1.0 - alpha) * score
+                    let share = oneMinusAlpha * score
                     for seed in normalizedSeeds {
                         next[seed.index] += share * seed.weight
                     }
                     continue
                 }
-                let share = (1.0 - alpha) * score
-                for step in adjacency[nodeIdx] {
-                    next[step.target] += share * (step.weight / total)
+                let share = oneMinusAlpha * score
+                let start = rowOffsets[nodeIdx]
+                let end = rowOffsets[nodeIdx + 1]
+                for edgeIdx in start..<end {
+                    let w = effectiveWeights[edgeIdx]
+                    guard w > 0 else { continue }
+                    next[targets[edgeIdx]] += share * (w / total)
                 }
             }
-            scores = next
+            swap(&scores, &next)
         }
 
         var hits: [KnowledgeGraphPPRHit] = []
-        hits.reserveCapacity(nodeCount)
+        hits.reserveCapacity(min(nodeCount, max(limit * 2, 16)))
         for idx in 0..<nodeCount {
             let score = scores[idx]
             let hops = hopDistance[idx]
-            guard score > 0, !seedIndexSet.contains(idx), hops >= 1, hops <= maxHops else { continue }
+            guard score > 0, !isSeed[idx], hops >= 1, hops <= maxHops else { continue }
             let node = orderedNodes[idx]
             hits.append(
                 KnowledgeGraphPPRHit(
@@ -655,28 +843,64 @@ public enum KnowledgeGraphEngine {
         else { return snapshot }
 
         let unitVectors: [[Float]] = rawVectors.map { vec in
-            let norm = sqrt(vec.reduce(0) { $0 + $1 * $1 })
+            guard !vec.isEmpty else { return vec }
+            var sumSq: Float = 0
+            vDSP_svesq(vec, 1, &sumSq, vDSP_Length(vec.count))
+            var norm = sqrt(sumSq)
             guard norm > 1e-6 else { return vec }
-            return vec.map { $0 / norm }
+            var normalized = [Float](repeating: 0, count: vec.count)
+            vDSP_vsdiv(vec, 1, &norm, &normalized, 1, vDSP_Length(vec.count))
+            return normalized
         }
+
+        let uniformDim = unitVectors.first?.count ?? 0
+        let hasUniformDim = uniformDim > 0 && unitVectors.allSatisfy { $0.count == uniformDim }
 
         // Greedy union-find by descending label length so canonical fuller names absorb short aliases.
         var canonicalByID: [String: String] = [:]
-        for i in 0..<entities.count {
-            let target = entities[i]
-            if canonicalByID[target.id] != nil { continue }
-            for j in (i + 1)..<entities.count {
-                let candidate = entities[j]
-                guard canonicalByID[candidate.id] == nil,
-                    candidate.entityType == target.entityType,
-                    candidate.shelfID == target.shelfID,
-                    unitVectors[i].count == unitVectors[j].count,
-                    !unitVectors[i].isEmpty
-                else { continue }
-                var dot: Float = 0
-                for k in 0..<unitVectors[i].count { dot += unitVectors[i][k] * unitVectors[j][k] }
-                if dot >= similarityThreshold {
-                    canonicalByID[candidate.id] = target.id
+        if hasUniformDim {
+            var flatVectors = [Float](repeating: 0, count: entities.count * uniformDim)
+            for (idx, vec) in unitVectors.enumerated() {
+                flatVectors.replaceSubrange((idx * uniformDim)..<((idx + 1) * uniformDim), with: vec)
+            }
+            let dimLength = vDSP_Length(uniformDim)
+            flatVectors.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                for i in 0..<entities.count {
+                    let target = entities[i]
+                    if canonicalByID[target.id] != nil { continue }
+                    let lhsPtr = base.advanced(by: i * uniformDim)
+                    for j in (i + 1)..<entities.count {
+                        let candidate = entities[j]
+                        guard canonicalByID[candidate.id] == nil,
+                            candidate.entityType == target.entityType,
+                            candidate.shelfID == target.shelfID
+                        else { continue }
+                        var dot: Float = 0
+                        vDSP_dotpr(lhsPtr, 1, base.advanced(by: j * uniformDim), 1, &dot, dimLength)
+                        if dot >= similarityThreshold {
+                            canonicalByID[candidate.id] = target.id
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..<entities.count {
+                let target = entities[i]
+                if canonicalByID[target.id] != nil { continue }
+                for j in (i + 1)..<entities.count {
+                    let candidate = entities[j]
+                    guard canonicalByID[candidate.id] == nil,
+                        candidate.entityType == target.entityType,
+                        candidate.shelfID == target.shelfID,
+                        unitVectors[i].count == unitVectors[j].count,
+                        !unitVectors[i].isEmpty
+                    else { continue }
+                    var dot: Float = 0
+                    vDSP_dotpr(unitVectors[i], 1, unitVectors[j], 1, &dot, vDSP_Length(unitVectors[i].count))
+                    if dot >= similarityThreshold {
+                        canonicalByID[candidate.id] = target.id
+                    }
                 }
             }
         }

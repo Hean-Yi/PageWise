@@ -30,8 +30,7 @@ public enum Retriever {
                     query, passages: passages, allowed: Set(passages.map(\.sourceID)), limit: 24)) ?? []
             for (rank, match) in matches.enumerated() {
                 let boost = Double(matches.count - rank) / Double(max(1, matches.count))
-                semanticScores[match.passage.sourceID] = max(
-                    semanticScores[match.passage.sourceID] ?? 0, boost)
+                semanticScores[match.passage.sourceID] = max(semanticScores[match.passage.sourceID] ?? 0, boost)
             }
         }
         return context(
@@ -54,10 +53,7 @@ public enum Retriever {
         }
         let characterBudget = 18_000
         var total = 0
-        for block in current.blocks {
-            total += block.text.count
-            if total > characterBudget { break }
-        }
+        for block in current.blocks where total <= characterBudget { total += block.text.count }
         var indices = pinned
         var included = Set(pinned)
         func add(_ index: Int) {
@@ -70,12 +66,8 @@ public enum Retriever {
         if total <= characterBudget {
             for index in current.blocks.indices { add(index) }
         } else {
-            let scores = current.blocks.map {
-                rank($0.text) + (semanticScores[$0.id] ?? 0)
-            }
-            let ranked = current.blocks.indices.sorted { lhs, rhs in
-                scores[lhs] == scores[rhs] ? lhs < rhs : scores[lhs] > scores[rhs]
-            }
+            let scores = current.blocks.map { rank($0.text) + (semanticScores[$0.id] ?? 0) }
+            let ranked = current.blocks.indices.sorted { scores[$0] == scores[$1] ? $0 < $1 : scores[$0] > scores[$1] }
             for index in ranked.prefix(12) { add(index) }
             add(0)
         }
@@ -129,12 +121,16 @@ public enum Retriever {
     /// fallback for note/memory retrieval; it is not a substitute for a semantic model.
     public static func expandedTokens(_ value: String) -> Set<String> {
         let base = tokens(value)
-        var result = base
-        result.formUnion(LocalSemanticLexicon.phraseConcepts(in: value))
-        for token in base {
-            result.formUnion(LocalSemanticLexicon.concepts(for: token))
-        }
+        var result = base.union(LocalSemanticLexicon.phraseConcepts(in: value))
+        for token in base { result.formUnion(LocalSemanticLexicon.concepts(for: token)) }
         return result
+    }
+
+    /// Expanded lexical tokens filtered to alphanumeric non-stop-word search terms.
+    public static func searchTerms(_ value: String) -> Set<String> {
+        expandedTokens(value).filter {
+            $0.contains(where: { $0.isLetter || $0.isNumber }) && !TextNormalization.commonStopWords.contains($0)
+        }
     }
 
     public static func tokens(_ value: String) -> Set<String> {

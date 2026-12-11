@@ -89,6 +89,8 @@ public actor SemanticPassageIndex {
     private var readyKeys = 0
     private var rowsDirty = true
     private var generation: UInt64 = 0
+    private var lastCorpusRevision: UInt64?
+    private(set) var reconcileCount = 0
     private var cancelledWarmups = 0
     private var warmer: Task<Void, Error>?
     private let minimumScore: Float?
@@ -104,14 +106,19 @@ public actor SemanticPassageIndex {
         self.minimumScore = minimumScore
     }
 
-    private func reconcile(_ next: [SemanticPassage], encoderID: String) {
+    private func reconcile(_ next: [SemanticPassage], encoderID: String, corpusRevision: UInt64? = nil) {
         if !opened {
             vectors = (try? disk?.load(writer: writer)) ?? SemanticVectorMatrix()
             opened = true
             rowsDirty = true
+        } else if let corpusRevision, corpusRevision == lastCorpusRevision, next.count == passages.count {
+            return
         } else if next == passages {
+            if let corpusRevision { lastCorpusRevision = corpusRevision }
             return
         }
+        reconcileCount += 1
+        lastCorpusRevision = corpusRevision
         rowsDirty = true
         if let existing = warmer {
             existing.cancel()
@@ -169,9 +176,9 @@ public actor SemanticPassageIndex {
         reconcile(passages.filter { !ids.contains($0.sourceID) }, encoderID: encoder.identifier)
     }
 
-    public func prepare(_ passages: [SemanticPassage]) async throws {
+    public func prepare(_ passages: [SemanticPassage], corpusRevision: UInt64? = nil) async throws {
         guard let encoder else { return }
-        reconcile(passages, encoderID: encoder.identifier)
+        reconcile(passages, encoderID: encoder.identifier, corpusRevision: corpusRevision)
         let version = generation
         guard await encoder.isInstalled(), version == generation else { return }
         try await warmup(encoder, version: version).value
@@ -246,11 +253,12 @@ public actor SemanticPassageIndex {
         rowsDirty = false
     }
 
-    public func matches(_ query: String, passages: [SemanticPassage], allowed: Set<UUID>, limit: Int) async throws
-        -> [SemanticMatch]
-    {
+    public func matches(
+        _ query: String, passages: [SemanticPassage], allowed: Set<UUID>, limit: Int,
+        corpusRevision: UInt64? = nil
+    ) async throws -> [SemanticMatch] {
         guard let encoder else { return [] }
-        reconcile(passages, encoderID: encoder.identifier)
+        reconcile(passages, encoderID: encoder.identifier, corpusRevision: corpusRevision)
         let version = generation
         guard !allowed.isEmpty, limit > 0, !query.isEmpty, await encoder.isInstalled(), version == generation else {
             return []

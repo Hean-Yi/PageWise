@@ -15,19 +15,6 @@ public enum CloseReadingPaperGenre: String, Sendable, Equatable {
             return "\n\n【自动识别论文类型：系统/架构工程】优先聚焦系统瓶颈（计算、显存、通信或 I/O）、关键调度或存储设计带来的吞吐/延迟权衡、扩展性边界以及真实负载下的开销来源。"
         }
     }
-
-    var synthesisLens: String {
-        switch self {
-        case .empirical:
-            return "\n补充组织视角：围绕「核心主张 → 关键对照与消融 → 成立条件与局限」串起全文证据。"
-        case .theoretical:
-            return "\n补充组织视角：围绕「核心命题与假设 → 证明/推导主线 → 理论界限与适用前提」组织文末总结。"
-        case .survey:
-            return "\n补充组织视角：围绕「分类框架 → 主要技术路线对比 → 开放问题与研究空白」组织文末总结。"
-        case .systems:
-            return "\n补充组织视角：围绕「系统瓶颈 → 核心架构与优化机制 → 性能/开销权衡与扩展边界」组织文末总结。"
-        }
-    }
 }
 
 extension CloseReadingEngine {
@@ -68,10 +55,6 @@ extension CloseReadingEngine {
 
     static func windowPrompt(for genre: CloseReadingPaperGenre) -> String {
         windowPrompt + genre.windowLens
-    }
-
-    static func synthesisPrompt(for genre: CloseReadingPaperGenre) throws -> String {
-        try synthesisPrompt() + genre.synthesisLens
     }
 
     static let windowPrompt = """

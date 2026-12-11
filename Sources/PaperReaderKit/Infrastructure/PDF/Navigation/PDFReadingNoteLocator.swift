@@ -184,8 +184,7 @@ public actor PDFReadingNoteLocator {
             let rects = try lines.compactMap { line -> [Double]? in
                 let rect = line.bounds(for: page)
                 if whitespace && rect.isEmpty { return nil }
-                guard rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite, !rect.isEmpty
-                else { throw notFound }
+                guard rect.isFiniteNonEmpty else { throw notFound }
                 return [rect.minX, rect.minY, rect.width, rect.height]
             }
             guard !rects.isEmpty || whitespace else { throw notFound }

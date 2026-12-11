@@ -124,6 +124,18 @@ public enum CloseReadingEngine {
             }
         }
         var fallbackReason: ResponseIssue?
+        func saveCheckpoint(completed: Int) async {
+            guard let onCheckpoint else { return }
+            await onCheckpoint(
+                CloseReadingCheckpoint(
+                    version: version, focus: focus, totalWindows: corpus.windows.count,
+                    coverage: corpus.coverage, completedWindows: completed, notes: notes,
+                    seenAnalyses: Array(seenAnalyses), stages: stages,
+                    supplementaryWindows: supplementaryWindows, missedSupplement: missedSupplement,
+                    annotatedSources: Array(annotatedSources), rejected: rejected,
+                    skippedWindows: Dictionary(
+                        uniqueKeysWithValues: skippedWindows.map { ($0.key.rawValue, $0.value) })))
+        }
         let startWindow = resumable?.completedWindows ?? 0
         for index in startWindow..<corpus.windows.count {
             let passages = corpus.windows[index]
@@ -159,17 +171,7 @@ public enum CloseReadingEngine {
                     })
             } catch let issue as ResponseIssue {
                 skippedWindows[issue, default: []].append(index + 1)
-                if let onCheckpoint {
-                    let nextCheckpoint = CloseReadingCheckpoint(
-                        version: version, focus: focus, totalWindows: corpus.windows.count,
-                        coverage: corpus.coverage, completedWindows: index + 1, notes: notes,
-                        seenAnalyses: Array(seenAnalyses), stages: stages,
-                        supplementaryWindows: supplementaryWindows, missedSupplement: missedSupplement,
-                        annotatedSources: Array(annotatedSources), rejected: rejected,
-                        skippedWindows: Dictionary(
-                            uniqueKeysWithValues: skippedWindows.map { ($0.key.rawValue, $0.value) }))
-                    await onCheckpoint(nextCheckpoint)
-                }
+                await saveCheckpoint(completed: index + 1)
                 continue
             }
             let registry = Dictionary(uniqueKeysWithValues: (passages + memory).map { ($0.evidence.id, $0) })
@@ -238,10 +240,7 @@ public enum CloseReadingEngine {
                         accept: { (value: Batch) in value.annotations == nil ? nil : value })
                     registerAnnotations(extra)
                 } catch {
-                    try Task.checkCancellation()
-                    if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                        throw CancellationError()
-                    }
+                    try rethrowIfCancelled(error)
                     missedSupplement += 1
                 }
             }
@@ -259,17 +258,7 @@ public enum CloseReadingEngine {
                 stages.append(
                     .init(stage: item.stage, text: readerProse(text, citing: refs.map(\.evidence)), references: refs))
             }
-            if let onCheckpoint {
-                let nextCheckpoint = CloseReadingCheckpoint(
-                    version: version, focus: focus, totalWindows: corpus.windows.count,
-                    coverage: corpus.coverage, completedWindows: index + 1, notes: notes,
-                    seenAnalyses: Array(seenAnalyses), stages: stages,
-                    supplementaryWindows: supplementaryWindows, missedSupplement: missedSupplement,
-                    annotatedSources: Array(annotatedSources), rejected: rejected,
-                    skippedWindows: Dictionary(
-                        uniqueKeysWithValues: skippedWindows.map { ($0.key.rawValue, $0.value) }))
-                await onCheckpoint(nextCheckpoint)
-            }
+            await saveCheckpoint(completed: index + 1)
         }
         let incomplete = ResponseIssue.allCases.compactMap { issue -> String? in
             guard let windows = skippedWindows[issue] else { return nil }
@@ -534,6 +523,13 @@ public enum CloseReadingEngine {
             }
         }
         return table + "\n" + percentages.joined(separator: " ")
+    }
+
+    static func rethrowIfCancelled(_ error: Error) throws {
+        try Task.checkCancellation()
+        if error is CancellationError || (error as? URLError)?.code == .cancelled {
+            throw CancellationError()
+        }
     }
 
     static func json<T: Encodable>(_ object: T) throws -> String {

@@ -12,7 +12,7 @@ final class PaperSearchWarmup {
         index = LibraryAgentSearchIndex(root: root, encoder: encoder, minimumScore: minimumScore)
     }
     private var pending: [UUID: Paper] = [:]
-    private var activeID: UUID?
+    private var activeBatch: [UUID: Paper] = [:]
     private(set) var worker: Task<Void, Never>?
 
     func enqueue(_ papers: [Paper]) {
@@ -22,24 +22,38 @@ final class PaperSearchWarmup {
 
     func discard(_ id: UUID) async {
         pending[id] = nil
-        if activeID == id {
+        if activeBatch.removeValue(forKey: id) != nil {
             worker?.cancel()
             worker = nil
-            activeID = nil
+            // Re-queue remaining papers from the interrupted batch so they are not dropped.
+            for (paperID, paper) in activeBatch where pending[paperID] == nil {
+                pending[paperID] = paper
+            }
+            activeBatch.removeAll(keepingCapacity: true)
         }
         await index.discard(id)
         start()
     }
 
+    private func takeBatch() -> [Paper] {
+        guard !pending.isEmpty else { return [] }
+        let batch = pending
+        pending.removeAll(keepingCapacity: true)
+        activeBatch = batch
+        return Array(batch.values)
+    }
+
     private func start() {
         guard worker == nil, !pending.isEmpty else { return }
         worker = Task(priority: .utility) { [weak self, index] in
-            while !Task.isCancelled, let paper = self?.pending.popFirst()?.value {
-                self?.activeID = paper.id
-                try? await index.prepareIfAbsent(paper)
+            while !Task.isCancelled, let batch = self?.takeBatch(), !batch.isEmpty {
+                try? await index.prepareBatchIfAbsent(batch)
+                if !Task.isCancelled {
+                    self?.activeBatch.removeAll(keepingCapacity: true)
+                }
             }
             if !Task.isCancelled {
-                self?.activeID = nil
+                self?.activeBatch.removeAll(keepingCapacity: true)
                 try? await index.warmVectors()
                 guard !Task.isCancelled else { return }
                 self?.worker = nil

@@ -10,20 +10,15 @@ extension ModelClient {
         onDraft: @escaping @Sendable (TextBlock, String) async throws -> Void,
         onBlock: @escaping @Sendable (BilingualBlock, [UUID]) async throws -> Void
     ) async throws {
-        let evidence = try AIReflowEvidence(sources)
-        let requestID = UUID()
-        let windowID = acceptedPlan?.windowID ?? UUID()
-        let stream = try AIReflowStream(
-            evidence: evidence, requestID: requestID, windowID: windowID,
-            configurationDigest: AIReflowEvidence.configurationDigest(settings),
-            acceptedPlan: acceptedPlan, committed: committedPlanBlockIDs, compactEvents: true,
+        let session = try makeReflowSession(
+            sources: sources, settings: settings, acceptedPlan: acceptedPlan, committed: committedPlanBlockIDs,
             onPlan: onPlan, onDraft: onDraft, onBlock: onBlock)
         let plan: AIReflowPlan
         if let acceptedPlan {
             plan = acceptedPlan
         } else {
             let input = try Self.reflowInput(
-                evidence, title: title, requestID: requestID, windowID: windowID,
+                session.evidence, title: title, requestID: session.requestID, windowID: session.windowID,
                 acceptedPlan: nil, committed: [], translationBlockLimit: nil)
             let response = try await completeStream(
                 settings: settings, key: key, maxOutputTokens: maxOutputTokens,
@@ -34,17 +29,17 @@ extension ModelClient {
             else { throw AIReflowEvidence.invalid() }
             // Identity, sequence, counts, ranges, and object ownership are local facts.
             let event: [String: Any] = [
-                "v": 1, "request_id": requestID.uuidString, "window_id": windowID.uuidString,
+                "v": 1, "request_id": session.requestID.uuidString, "window_id": session.windowID.uuidString,
                 "seq": 0, "type": "window_plan", "blocks": blocks, "dispositions": [], "carry": [],
             ]
-            try await stream.consumeEvent(JSONSerialization.data(withJSONObject: event))
-            guard let accepted = await stream.planningResult() else { throw AIReflowEvidence.invalid() }
+            try await session.stream.consumeEvent(JSONSerialization.data(withJSONObject: event))
+            guard let accepted = await session.stream.planningResult() else { throw AIReflowEvidence.invalid() }
             plan = accepted
         }
         var translated = 0
         for planned in plan.blocks.dropFirst(committedPlanBlockIDs.count) {
             try Task.checkCancellation()
-            let (block, _, translates) = try evidence.assemble(planned)
+            let (block, _, translates) = try session.evidence.assemble(planned)
             var translation: String?
             if translates {
                 // The response contains one complete paragraph, with no JSON event schema to reproduce.

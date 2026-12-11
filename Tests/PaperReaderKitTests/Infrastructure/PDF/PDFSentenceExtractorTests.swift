@@ -671,3 +671,75 @@ private func sentenceFixture(
     #expect(parts.flatMap(\.rects).allSatisfy { $0.count == 4 && $0[0] + $0[2] < 310 && $0[3] > 0 })
     #expect(try Data(contentsOf: url) == data)
 }
+
+@Test func pdfScannedPageOCRCachesByContentFingerprintAndPreservesOptInFallback() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
+    defer { try? FileManager.default.removeItem(at: url) }
+    // Render crisp text into a raster CGImage and embed only that bitmap so the PDF has no text layer.
+    let width = 800
+    let height = 400
+    let bitmap = try #require(
+        CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    bitmap.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let font = CTFontCreateWithName("Helvetica" as CFString, 32, nil)
+    let attributed = NSAttributedString(
+        string: "Scanned neural network paper abstract.",
+        attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(
+                red: 0, green: 0, blue: 0, alpha: 1),
+        ])
+    bitmap.textMatrix = .identity
+    bitmap.textPosition = CGPoint(x: 60, y: 200)
+    CTLineDraw(CTLineCreateWithAttributedString(attributed), bitmap)
+    let raster = try #require(bitmap.makeImage())
+
+    var box = CGRect(x: 0, y: 0, width: 600, height: 300)
+    let consumer = try #require(CGDataConsumer(url: url as CFURL))
+    let pdf = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
+    pdf.beginPDFPage(nil)
+    pdf.draw(raster, in: box)
+    pdf.endPDFPage()
+    pdf.closePDF()
+
+    // Opt-in semantics: without allowOCR, raster-only pages retain the deterministic fallback.
+    let fallback = try PDFSentenceExtractor.extractPage(url: url, pageIndex: 0, allowOCR: false)
+    #expect(fallback.sentences.isEmpty)
+
+    let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "ocr-cache-" + UUID().uuidString, isDirectory: true)
+    defer {
+        PDFScannedPageOCR.configureDiskCache(directory: nil)
+        try? FileManager.default.removeItem(at: cacheDir)
+    }
+    PDFScannedPageOCR.configureDiskCache(directory: cacheDir)
+    PDFScannedPageOCR.clearCache()
+    let clock = ContinuousClock()
+    var first = PDFSentenceExtraction(sentences: [], notice: nil)
+    let coldDuration = try clock.measure {
+        first = try PDFSentenceExtractor.extractPage(url: url, pageIndex: 0, allowOCR: true)
+    }
+    #expect(!first.sentences.isEmpty)
+    #expect(PDFScannedPageOCR.cachedPageCount >= 1)
+
+    var second = PDFSentenceExtraction(sentences: [], notice: nil)
+    let warmDuration = try clock.measure {
+        second = try PDFSentenceExtractor.extractPage(url: url, pageIndex: 0, allowOCR: true)
+    }
+    #expect(second.sentences == first.sentences)
+    #expect(warmDuration < coldDuration / 10)
+
+    // Clear in-memory LRU and verify optional disk cache restores the page without re-running Vision OCR.
+    PDFScannedPageOCR.clearCache()
+    #expect(PDFScannedPageOCR.cachedPageCount == 0)
+    var fromDisk = PDFSentenceExtraction(sentences: [], notice: nil)
+    let diskDuration = try clock.measure {
+        fromDisk = try PDFSentenceExtractor.extractPage(url: url, pageIndex: 0, allowOCR: true)
+    }
+    #expect(fromDisk.sentences == first.sentences)
+    #expect(PDFScannedPageOCR.cachedPageCount >= 1)
+    #expect(diskDuration < coldDuration / 5)
+}

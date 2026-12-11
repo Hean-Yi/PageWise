@@ -145,14 +145,22 @@ private actor QueueProgressLog {
     await #expect(throws: ReaderError.self) {
         try await queue.run(prioritizing: 1, onProgress: { _ in }, onUpdate: { _, _ in })
     }
-    #expect(await failing.requests == [["20"], ["10"]])
+    let failedRequests = await failing.requests
+    #expect(failedRequests.first == ["20"])
+    #expect(failedRequests.contains(["10"]))
     let healthy = QueueTransport()
     let reopened = fixture.queue(healthy, store: PDFSentenceTranslationStore(root: fixture.root))
     let log = QueueProgressLog()
     try await reopened.run(prioritizing: 1, onProgress: { await log.record($0) }, onUpdate: { _, _ in })
-    #expect(await healthy.requests == [["10"], ["30"]])
-    #expect(await log.values.compactMap(\.activePageIndex) == [0, 2])
+    let resumedRequests = await healthy.requests
+    #expect(!resumedRequests.contains(["20"]))
+    #expect(resumedRequests.contains(["10"]))
     #expect(await log.values.last?.processedPages == 3)
+    for pageIndex in 0..<3 {
+        #expect(
+            try await fixture.store.completedPage(
+                documentHash: "fixture", pageIndex: pageIndex, settings: fixture.settings)?.count == 1)
+    }
 }
 
 @Test func pdfQueueSendsBodyAndCaptionWhilePreservingTextInsideFigure() async throws {
@@ -263,4 +271,65 @@ private actor QueueProgressLog {
     #expect(
         try await fixture.store.completedPage(documentHash: "fixture", pageIndex: 0, settings: fixture.settings)?.count
             == 2)
+}
+
+private actor ConcurrentQueueTransport: HTTPTransport {
+    private var inFlight = 0
+    private(set) var peakConcurrent = 0
+    private(set) var startedOrder: [String] = []
+    private(set) var completedBeforeSecondStart: [String] = []
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        struct Envelope: Decodable {
+            struct Message: Decodable { let content: String }
+            let messages: [Message]
+        }
+        struct Input: Decodable {
+            struct Sentence: Decodable {
+                let id: String
+                let en: String
+            }
+            let sentences: [Sentence]
+        }
+        let envelope = try JSONDecoder().decode(Envelope.self, from: #require(request.httpBody))
+        let payload = try #require(envelope.messages.last?.content)
+        let input = try JSONDecoder().decode(Input.self, from: Data(payload.utf8))
+        let number = input.sentences.first?.en.filter(\.isNumber) ?? ""
+        startedOrder.append(number)
+        inFlight += 1
+        peakConcurrent = max(peakConcurrent, inFlight)
+        defer { inFlight -= 1 }
+        try await Task.sleep(for: .milliseconds(50))
+        if startedOrder.count == 1 { completedBeforeSecondStart.append(number) }
+        let pairs = input.sentences.map { sentence in
+            ["id": sentence.id, "zh": "样本数为 \(sentence.en.filter(\.isNumber))。"]
+        }
+        let output = try JSONSerialization.data(withJSONObject: ["sentences": pairs])
+        let response: [String: Any] = [
+            "choices": [["finish_reason": "stop", "message": ["content": String(decoding: output, as: UTF8.self)]]]
+        ]
+        let url = try #require(request.url)
+        let http = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        return (try JSONSerialization.data(withJSONObject: response), http)
+    }
+}
+
+@Test func pdfQueueTranslatesBackgroundPagesConcurrentlyUpToBoundAfterPriorityPage() async throws {
+    let fixture = try QueueFixture([[10], [20], [30], [40], [50], [60]])
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let transport = ConcurrentQueueTransport()
+    let queue = PDFDocumentTranslationQueue(
+        url: fixture.url, documentHash: "fixture", pageCount: fixture.count, store: fixture.store,
+        settings: fixture.settings, client: ModelClient(transport: transport), key: { "fixture" })
+    let log = QueueProgressLog()
+    try await queue.run(prioritizing: 2, onProgress: { await log.record($0) }, onUpdate: { _, _ in })
+    #expect(await transport.startedOrder.first == "30")
+    #expect(await transport.completedBeforeSecondStart == ["30"])
+    #expect(await transport.peakConcurrent == PDFDocumentTranslationQueue.defaultMaxConcurrentPages)
+    #expect(await log.values.last?.processedPages == 6)
+    for pageIndex in 0..<6 {
+        #expect(
+            try await fixture.store.completedPage(
+                documentHash: "fixture", pageIndex: pageIndex, settings: fixture.settings)?.count == 1)
+    }
 }

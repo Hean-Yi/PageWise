@@ -88,7 +88,7 @@ public actor ReadingNoteMemoryIndex {
             remove(note.id)
             cachedCorpus = nil
             let chunks = Self.chunks(from: Self.searchableBody(note.markdown))
-            let titleTerms = Self.terms(in: title)
+            let titleTerms = Retriever.searchTerms(title)
             let terms = chunks.reduce(into: titleTerms) { $0.formUnion($1.terms) }
             entries[note.id] = Entry(
                 paperID: note.paperID, title: title, markdown: note.markdown, titleTerms: titleTerms,
@@ -117,9 +117,9 @@ public actor ReadingNoteMemoryIndex {
             return []
         }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let browsing = trimmed.isEmpty
         let identifier = mode != .semantic && SearchTermMatches.isIdentifierQuery(trimmed)
-        let terms = Self.terms(in: String(query.prefix(4_000)))
-        let browsing = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let terms = Retriever.searchTerms(String(query.prefix(4_000)))
         var weights: [String: Double] = [:]
         var candidates = Set<UUID>()
         let eligibleCount = unavailable.isEmpty ? liveIDs.count : liveIDs.subtracting(unavailable).count
@@ -135,13 +135,21 @@ public actor ReadingNoteMemoryIndex {
             if terms.count < weights.count { return terms.reduce(0) { $0 + (weights[$1] ?? 0) } }
             return weights.reduce(0) { $0 + (terms.contains($1.key) ? $1.value : 0) }
         }
+        let eligible = active.filter {
+            !unavailable.contains($0.id) && $0.paperID != excluding && (paperID == nil || $0.paperID == paperID)
+                && (allowedPaperIDs?.contains($0.paperID) ?? true)
+        }
+        func makeEvidence(
+            note: ReadingNote, title: String, text: String, matchedLexical: Bool? = nil, matchedSemantic: Bool? = nil
+        ) -> Evidence {
+            Evidence(
+                id: note.id.uuidString, title: title, text: text, paperID: note.paperID,
+                sourcePage: note.anchors.first?.readingPageIndex, readingNoteID: note.id,
+                matchedLexical: matchedLexical, matchedSemantic: matchedSemantic)
+        }
         var results: [(evidence: Evidence, score: Double, modified: Date)] = []
-        for note in active
-        where !unavailable.contains(note.id) && note.paperID != excluding && (paperID == nil || note.paperID == paperID)
-            && (allowedPaperIDs?.contains(note.paperID) ?? true)
-        {
-            guard browsing || candidates.contains(note.id), let entry = entries[note.id],
-                let first = entry.chunks.first
+        for note in eligible {
+            guard browsing || candidates.contains(note.id), let entry = entries[note.id], let first = entry.chunks.first
             else { continue }
             var best = first
             var bodyScore = weight(first.terms)
@@ -161,9 +169,7 @@ public actor ReadingNoteMemoryIndex {
                     continue
                 }
             }
-            let hit = Evidence(
-                id: note.id.uuidString, title: entry.title, text: best.text,
-                paperID: note.paperID, sourcePage: note.anchors.first?.readingPageIndex, readingNoteID: note.id)
+            let hit = makeEvidence(note: note, title: entry.title, text: best.text)
             results.append((hit, bodyScore + 0.55 * weight(entry.titleTerms), note.modifiedAt))
         }
         let lexical = results.sorted {
@@ -174,20 +180,16 @@ public actor ReadingNoteMemoryIndex {
         guard !browsing, !identifier, mode != .lexical, hasModel else {
             return mode == .semantic && !browsing ? [] : Array(lexical.prefix(limit))
         }
-        let eligible = active.filter {
-            !unavailable.contains($0.id) && $0.paperID != excluding && (paperID == nil || $0.paperID == paperID)
-                && (allowedPaperIDs?.contains($0.paperID) ?? true)
-        }
         let byID = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, $0) })
         let matches = try await semantic.matches(query, passages: semanticPassages, allowed: Set(byID.keys), limit: 64)
         let semanticIDs = matches.map(\.passage.sourceID)
+        let lexicalIDs = lexical.compactMap(\.readingNoteID)
         // In a full question, a single shared word is weak corroboration. Preserve full
         // reciprocal-rank weight for short lookups and multiple matching terms.
         var lexicalSupport: [UUID: Double] = [:]
         if !semanticIDs.isEmpty && mode == .hybrid && terms.count > 2 {
-            for hit in lexical {
-                guard let id = hit.readingNoteID, let entry = entries[id] else { continue }
-                if terms.intersection(entry.terms).count == 1 {
+            for id in lexicalIDs {
+                if let entry = entries[id], terms.intersection(entry.terms).count == 1 {
                     lexicalSupport[id] = 1 / Double(terms.count)
                 }
             }
@@ -196,30 +198,30 @@ public actor ReadingNoteMemoryIndex {
             mode == .semantic
             ? semanticIDs
             : SemanticPassageIndex.fused(
-                lexical: lexical.compactMap(\.readingNoteID), semantic: semanticIDs, lexicalSupport: lexicalSupport,
+                lexical: lexicalIDs, semantic: semanticIDs, lexicalSupport: lexicalSupport,
                 lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
-        let lexicalSet = Set(lexical.compactMap(\.readingNoteID))
+        let lexicalSet = Set(lexicalIDs)
         let semanticSet = Set(semanticIDs)
         var evidence = Dictionary(
-            uniqueKeysWithValues: lexical.compactMap { hit in
-                hit.readingNoteID.map { id -> (UUID, Evidence) in
-                    var tagged = hit
-                    tagged.matchedLexical = true
-                    tagged.matchedSemantic = semanticSet.contains(id)
-                    return (id, tagged)
-                }
+            uniqueKeysWithValues: lexical.compactMap { hit -> (UUID, Evidence)? in
+                guard let id = hit.readingNoteID else { return nil }
+                var tagged = hit
+                tagged.matchedLexical = true
+                tagged.matchedSemantic = semanticSet.contains(id)
+                return (id, tagged)
             })
         for match in matches {
-            let p = match.passage
-            guard let note = byID[p.sourceID], let title = paperTitles[note.paperID] else { continue }
+            let passage = match.passage
+            guard let note = byID[passage.sourceID], let title = paperTitles[note.paperID] else { continue }
             // Preserve an exact match in the source text. A title-only hit can use a better semantic excerpt.
-            if mode != .semantic, let hit = evidence[p.sourceID], !Self.terms(in: hit.text).isDisjoint(with: terms) {
+            if mode != .semantic, let hit = evidence[passage.sourceID],
+                !Retriever.searchTerms(hit.text).isDisjoint(with: terms)
+            {
                 continue
             }
-            evidence[p.sourceID] = Evidence(
-                id: p.sourceID.uuidString, title: title, text: p.text, paperID: note.paperID,
-                sourcePage: note.anchors.first?.readingPageIndex, readingNoteID: p.sourceID,
-                matchedLexical: lexicalSet.contains(p.sourceID), matchedSemantic: true)
+            evidence[passage.sourceID] = makeEvidence(
+                note: note, title: title, text: passage.text,
+                matchedLexical: lexicalSet.contains(passage.sourceID), matchedSemantic: true)
         }
         return ordered.prefix(min(limit, 64)).compactMap { evidence[$0] }
     }
@@ -245,12 +247,6 @@ public actor ReadingNoteMemoryIndex {
         }
     }
 
-    private static func terms(in text: String) -> Set<String> {
-        Retriever.expandedTokens(text).filter {
-            $0.contains(where: { $0.isLetter || $0.isNumber }) && !TextNormalization.commonStopWords.contains($0)
-        }
-    }
-
     /// Chunk long Markdown so an observation near the end of a note remains citable verbatim.
     private static func chunks(from text: String) -> [Chunk] {
         var rest = text[...]
@@ -264,7 +260,7 @@ public actor ReadingNoteMemoryIndex {
                 }
             }
             let snippet = rest[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !snippet.isEmpty { result.append(Chunk(text: snippet, terms: terms(in: snippet))) }
+            if !snippet.isEmpty { result.append(Chunk(text: snippet, terms: Retriever.searchTerms(snippet))) }
             rest = rest[end...]
         }
         return result

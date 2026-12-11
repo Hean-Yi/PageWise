@@ -563,6 +563,14 @@ public final class ReaderModel {
         var noteRevisionMutation: NoteRevisionMutation?
         var preferenceChange: ReaderPreferenceChange?
         var bibliographyMutation: BibliographyMutation?
+
+        var hasAnyMutation: Bool {
+            importedPaper != nil || deletingPaper != nil || shelfChange != nil || orderChange != nil
+                || publication != nil || link != nil || fillingSourceAbstract != nil || presentingReflow != nil
+                || insertingNote != nil || closeReading != nil || obsidianBinding != nil || proposingQuestion != nil
+                || proposingMemory != nil || memoryMutation != nil || !memoryMutations.isEmpty
+                || noteRevisionMutation != nil || preferenceChange != nil || bibliographyMutation != nil
+        }
     }
 
     private struct PreparedSaveWork {
@@ -666,28 +674,24 @@ public final class ReaderModel {
         if let publication = mutations.publication {
             if !isCommitPhase {
                 guard lastPaperDeletion[publication.id] == mutations.priorDeletion else { throw CancellationError() }
-                guard let index = target.papers.firstIndex(where: { $0.id == publication.id }) else {
-                    throw ReaderError.message("论文已不在书库中，未发布页面。")
-                }
-                Self.applyReflow(publication, to: &target.papers[index])
-            } else if let index = target.papers.firstIndex(where: { $0.id == publication.id }) {
-                let wasLocal = !target.papers[index].usesSourceReflow
+            }
+            if let index = target.papers.firstIndex(where: { $0.id == publication.id }) {
+                let wasLocal = isCommitPhase && !target.papers[index].usesSourceReflow
                 Self.applyReflow(publication, to: &target.papers[index])
                 if wasLocal, target.papers[index].usesSourceReflow {
                     prepared.switchedToSourceReflowID = publication.id
                 }
+            } else if !isCommitPhase {
+                throw ReaderError.message("论文已不在书库中，未发布页面。")
             }
         }
         if let presentingReflow = mutations.presentingReflow {
-            if !isCommitPhase {
-                guard let index = target.papers.firstIndex(where: { $0.id == presentingReflow.paperID }),
-                    target.papers[index].reflowJob?.id == presentingReflow.jobID
-                else { throw CancellationError() }
-                target.papers[index].reflowJob?.hasPresentedContent = true
-            } else if let index = target.papers.firstIndex(where: { $0.id == presentingReflow.paperID }),
+            if let index = target.papers.firstIndex(where: { $0.id == presentingReflow.paperID }),
                 target.papers[index].reflowJob?.id == presentingReflow.jobID
             {
                 target.papers[index].reflowJob?.hasPresentedContent = true
+            } else if !isCommitPhase {
+                throw CancellationError()
             }
         }
         if isCommitPhase {
@@ -791,15 +795,50 @@ public final class ReaderModel {
                 self.flushPendingWorkspaceUpdates()
                 var snapshot = self.state
                 var prepared = PreparedSaveWork()
-                guard try self.applySaveMutations(to: &snapshot, mutations, prepared: &prepared, isCommitPhase: false)
-                else { return false }
+                let hasMutation = mutations.hasAnyMutation
+                if hasMutation {
+                    guard
+                        try self.applySaveMutations(
+                            to: &snapshot, mutations, prepared: &prepared, isCommitPhase: false)
+                    else { return false }
+                }
                 let changes = try await store.save(
                     snapshot, respectingCancellation: cancellable, deleting: prepared.removed)
-                guard try self.applySaveMutations(to: &self.state, mutations, prepared: &prepared, isCommitPhase: true)
-                else {
-                    // Concurrent state changed during disk I/O; reconcile disk with live state.
-                    try await store.save(self.state)
-                    return false
+                var nextState = self.state
+                var stateChanged = false
+                if hasMutation {
+                    guard
+                        try self.applySaveMutations(
+                            to: &nextState, mutations, prepared: &prepared, isCommitPhase: true)
+                    else {
+                        // Concurrent state changed during disk I/O; reconcile disk with live state.
+                        try await store.save(self.state)
+                        return false
+                    }
+                    stateChanged = true
+                }
+                if nextState.shelves != snapshot.shelves {
+                    nextState.shelves = snapshot.shelves
+                    stateChanged = true
+                }
+                if nextState.paperShelfIDs != snapshot.paperShelfIDs {
+                    nextState.paperShelfIDs = snapshot.paperShelfIDs
+                    stateChanged = true
+                }
+                if nextState.paperTags != snapshot.paperTags {
+                    nextState.paperTags = snapshot.paperTags
+                    stateChanged = true
+                }
+                if nextState.manualPaperIDs != snapshot.manualPaperIDs {
+                    nextState.manualPaperIDs = snapshot.manualPaperIDs
+                    stateChanged = true
+                }
+                if nextState.preferredSort != snapshot.preferredSort {
+                    nextState.preferredSort = snapshot.preferredSort
+                    stateChanged = true
+                }
+                if stateChanged {
+                    self.state = nextState
                 }
                 if let removed = prepared.removed { self.didDeletePaper(removed) }
                 if let importedPaper = mutations.importedPaper { self.paperSearchWarmup.enqueue([importedPaper]) }
@@ -817,11 +856,6 @@ public final class ReaderModel {
                     self.researchBriefMaintenance.sourcesChanged()
                     self.memorySleep.sourcesChanged()
                 }
-                self.state.shelves = snapshot.shelves
-                self.state.paperShelfIDs = snapshot.paperShelfIDs
-                self.state.paperTags = snapshot.paperTags
-                self.state.manualPaperIDs = snapshot.manualPaperIDs
-                self.state.preferredSort = snapshot.preferredSort
                 if let removed = prepared.removed { await self.removeDeletedFiles(removed) }
                 return true
             } catch is CancellationError {

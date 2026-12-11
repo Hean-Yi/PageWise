@@ -39,7 +39,8 @@ enum PDFIllustratedPage {
                     let inside = bounds.insetBy(dx: -1, dy: -1)
                     for sentence in text.sentences
                     where !sentence.rects.isEmpty
-                        && sentence.rects.allSatisfy({ line in rect(line).map(inside.contains) == true })
+                        && sentence.rects.allSatisfy({ PDFHighlightCoverage.rectangle($0).map(inside.contains) == true }
+                        )
                     {
                         coveredIDs.insert(sentence.id)
                     }
@@ -142,11 +143,6 @@ enum PDFIllustratedPage {
         return result
     }
 
-    private static func rect(_ components: [Double]) -> CGRect? {
-        guard components.count == 4 else { return nil }
-        return CGRect(x: components[0], y: components[1], width: components[2], height: components[3])
-    }
-
     /// A title-page illustration can share the page width with the byline above it. Require a
     /// visible gap before shortening a crop, and keep the whole source available if ink touches.
     private static func separatingByline(_ byline: CGRect?, from region: PDFCaptionRegion, on page: PDFPage) throws
@@ -207,9 +203,8 @@ enum PDFIllustratedPage {
     {
         var lastAbove: Int?
         for (index, sentence) in sentences.enumerated() {
-            guard let line = sentence.rects.first.flatMap(rect) else { continue }
-            let overlap = min(line.maxX, caption.maxX) - max(line.minX, caption.minX)
-            guard overlap > min(line.width, caption.width) * 0.25 else { continue }
+            guard let line = sentence.rects.first.flatMap(PDFHighlightCoverage.rectangle) else { continue }
+            guard line.horizontalOverlap(with: caption) > min(line.width, caption.width) * 0.25 else { continue }
             if line.midY <= caption.midY + max(2, caption.height * 0.55) { return sentence.id }
             lastAbove = index
         }

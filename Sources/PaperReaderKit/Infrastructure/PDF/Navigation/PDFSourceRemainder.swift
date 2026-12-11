@@ -7,9 +7,7 @@ struct PDFSourceRemainder {
     private(set) var hasUnlocatedText = false
 
     mutating func add(_ rect: CGRect, within crop: CGRect) {
-        guard !rect.isNull, !rect.isInfinite, rect.minX.isFinite, rect.minY.isFinite,
-            rect.width.isFinite, rect.height.isFinite, !rect.isEmpty
-        else {
+        guard rect.isFiniteNonEmpty else {
             hasUnlocatedText = true
             return
         }
@@ -19,7 +17,7 @@ struct PDFSourceRemainder {
 
     mutating func add(_ range: Range<Int>, on page: PDFPage, source: NSString, within crop: CGRect) {
         let characters = source.substring(with: NSRange(range))
-        guard !characters.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !characters.pdfTrimmed.isEmpty else { return }
         guard let selection = page.selection(for: NSRange(range)), selection.string == characters else {
             hasUnlocatedText = true
             return
@@ -37,12 +35,7 @@ struct PDFSourceRemainder {
         let coverage = images.map { $0.insetBy(dx: -1, dy: -1) }
         let remaining = bounds.filter { box in !coverage.contains(where: { $0.contains(box) }) }
         guard !remaining.isEmpty else { return [] }
-        let body = sentences.flatMap { sentence in
-            sentence.rects.compactMap { r -> CGRect? in
-                guard r.count == 4 else { return nil }
-                return CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
-            }
-        }
+        let body = sentences.flatMap { $0.rects.compactMap(PDFHighlightCoverage.rectangle) }
 
         let occupied = images + body
         // A typeset equation can have a distant number at the right margin. A region of
@@ -83,7 +76,7 @@ struct PDFSourceRemainder {
                 let last = group.last
                 let height = max(last.height, line.height)
                 let yGap = last.minY - line.maxY
-                let xOverlap = min(last.maxX, line.maxX) - max(last.minX, line.minX)
+                let xOverlap = last.horizontalOverlap(with: line)
                 return line.midY < last.midY && yGap <= max(5, height * (singleColumn ? 1.8 : 0.95))
                     && (singleColumn || xOverlap >= min(last.width, line.width) * 0.4)
                     && !includesOtherContent(group.bounds.union(line))

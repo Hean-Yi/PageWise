@@ -69,3 +69,52 @@ import Testing
         "Persistence fixture: snapshot \(try JSONEncoder().encode(state).count) bytes; three record writes \(bytes) bytes."
     )
 }
+
+@Test @MainActor func readerModelSaveCoalescesStateRevisionAndAvoidsRedundantRefreshes() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let seed = try LibraryStore(directory: root)
+    var state = LibraryState()
+    let paper = Paper(
+        title: "Revision Test", digest: "rev-digest", originalPath: "unused.pdf", pageCount: 5,
+        blocks: [TextBlock(sourcePage: 0, text: "Hello")], warnings: [], canReflow: false)
+    state.papers = [paper]
+    try await seed.save(state)
+
+    let reader = try ReaderModel(root: root)
+    await reader.load()
+
+    // 1. Plain save() with no mutations should trigger 0 stateRevision increments.
+    let revisionBeforeNoOp = reader.stateRevision
+    #expect(await reader.save())
+    #expect(reader.stateRevision == revisionBeforeNoOp)
+
+    // 2. High-frequency workspace saves (50x) should not trigger extra save()-side stateRevision storms.
+    let clock = ContinuousClock()
+    let elapsed = await clock.measure {
+        for page in 0..<50 {
+            reader.pendingWorkspaceUpdates[paper.id.uuidString] = PaperWorkspace(
+                isFavorite: false, status: .reading, lastOpenedAt: Date(),
+                position: ReaderPosition(mode: "original", pageKey: "original-\(page)", pageIndex: page))
+            let before = reader.stateRevision
+            #expect(await reader.save())
+            // flushPendingWorkspaceUpdates updates state once; save() commit phase adds 0 extra revisions.
+            #expect(reader.stateRevision == before + 1)
+        }
+    }
+
+    // 3. A catalog-mutating save (shelf create + sort change) should coalesce into a single stateRevision increment.
+    let revisionBeforeShelf = reader.stateRevision
+    #expect(await reader.save(shelfChange: .create(try Shelf(name: "Systems"))))
+    #expect(reader.stateRevision == revisionBeforeShelf + 1)
+
+    let revisionBeforeSort = reader.stateRevision
+    #expect(await reader.save(orderChange: .select(.title)))
+    #expect(reader.stateRevision == revisionBeforeSort + 1)
+
+    let persisted = try await LibraryStore(directory: root).load()
+    #expect(persisted.shelves.map(\.name) == ["Systems"])
+    #expect(persisted.preferredSort == .title)
+    #expect(persisted.workspace[paper.id.uuidString]?.position?.pageIndex == 49)
+    print("ReaderModel 50x workspace save benchmark: \(elapsed)")
+}
