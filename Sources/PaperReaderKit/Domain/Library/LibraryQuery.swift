@@ -133,3 +133,28 @@ public enum LibraryQuery {
         }
     }
 }
+
+extension LibraryState {
+    public func relatedEditions(of paper: Paper) -> [Paper] {
+        guard let group = paper.editionGroupID else { return [] }
+        return papers.filter { $0.id != paper.id && $0.editionGroupID == group }
+    }
+
+    /// Only explicitly selected editions can change group. Never silently union hidden members.
+    public mutating func linkEditions(_ ids: Set<UUID>, group: UUID) -> Bool {
+        let indices = papers.indices.filter { ids.contains(papers[$0].id) }
+        guard ids.count >= 2, indices.count == ids.count,
+            Set(indices.map { papers[$0].digest }).count == ids.count,
+            indices.allSatisfy({ papers[$0].editionGroupID == nil || papers[$0].editionGroupID == group })
+        else { return false }
+        for index in indices { papers[index].editionGroupID = group }
+        return true
+    }
+
+    public mutating func detachEdition(at index: Int) {
+        guard papers.indices.contains(index), let group = papers[index].editionGroupID else { return }
+        papers[index].editionGroupID = nil
+        let remaining = papers.indices.filter { papers[$0].editionGroupID == group }
+        if remaining.count == 1, let last = remaining.first { papers[last].editionGroupID = nil }
+    }
+}

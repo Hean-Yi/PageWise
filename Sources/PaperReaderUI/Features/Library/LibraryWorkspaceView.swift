@@ -1,5 +1,6 @@
 import PaperReaderKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // Scrolling and hovering record the visible covers without invalidating the grid.
 @MainActor private final class ShelfCoverLocations {
@@ -176,6 +177,8 @@ private struct ShelfWorkspaceContent: View {
     @State private var dismissSearchRequest = 0
     @State private var shelfWidth: CGFloat?
     @State private var initialWidthMeasured = false
+    @State private var editionTarget: UUID?
+    @State private var chooseEdition = false
     @State private var selectionMode = false
     @State private var selectedPaperIDs: Set<UUID> = []
     @State private var showBatchTagSheet = false
@@ -492,6 +495,21 @@ private struct ShelfWorkspaceContent: View {
                     .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .fileImporter(isPresented: $chooseEdition, allowedContentTypes: [.pdf]) { selection in
+            guard let target = editionTarget else { return }
+            editionTarget = nil
+            switch selection {
+            case .success(let url):
+                Task {
+                    do {
+                        let id = try await model.importEdition(url, of: target)
+                        model.select(id)
+                    } catch is CancellationError { return } catch { model.message = error.localizedDescription }
+                }
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError { model.message = error.localizedDescription }
+            }
+        }
         .sheet(isPresented: $showKnowledgeGraph) {
             let scopeTitle: String =
                 if collection == .all, let shelfID = selectedShelfID,
@@ -578,13 +596,34 @@ private struct ShelfWorkspaceContent: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(paper.displayTitle).font(.body.weight(.medium)).lineLimit(2)
-                    Text(detail).font(.caption).foregroundStyle(ReaderTheme.muted).lineLimit(1)
+                    Text(paper.editionGroupID == nil ? detail : "已关联版本 · " + detail).font(.caption).foregroundStyle(
+                        ReaderTheme.muted
+                    ).lineLimit(1)
                 }
                 Spacer()
                 if !selectionMode { Image(systemName: "chevron.right").foregroundStyle(ReaderTheme.muted) }
             }.padding(.vertical, 9).padding(.horizontal, 6).contentShape(Rectangle())
                 .background(searchReveal?.paperID == paper.id ? ReaderTheme.accent.opacity(0.12) : Color.clear)
         }.buttonStyle(.plain)
+            .readerContextMenu(paper.displayTitle + "的版本", items: editionActions(for: paper), width: 220)
+    }
+
+    private func editionActions(for paper: Paper) -> [ReaderMenuItem] {
+        var items: [ReaderMenuItem] = [
+            .action("导入其他版本…", icon: .paper) {
+                editionTarget = paper.id
+                chooseEdition = true
+            }
+        ]
+        if paper.editionGroupID != nil {
+            let others = model.state.relatedEditions(of: paper)
+            for edition in others {
+                items.append(.action("打开 " + edition.displayTitle) { model.select(edition.id) })
+            }
+            items.append(.divider)
+            items.append(.action("解除此版本关联") { Task { await model.detachEdition(paper) } })
+        }
+        return items
     }
 
     @ViewBuilder private func shelfGridItems(metrics: ShelfGridMetrics) -> some View {
@@ -639,7 +678,7 @@ private struct ShelfWorkspaceContent: View {
             moveLater: orderAction(at: index, delta: 1),
             selectionMode: selectionMode,
             isSelected: selectedPaperIDs.contains(paper.id),
-            toggleSelect: { togglePaperSelection(paper.id) }
+            toggleSelect: { togglePaperSelection(paper.id) }, editionOptions: { editionActions(for: paper) }
         )
         .animation(ReaderMotion.disclosure(reduceMotion), value: arrangement.destinationIndex)
         .animation(ReaderMotion.feedback(reduceMotion), value: arrangement.sourceID)
@@ -861,6 +900,20 @@ private struct ShelfWorkspaceContent: View {
             .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.ink)
             .disabled(chosen.isEmpty || batchBusy)
 
+            if chosen.count >= 2 {
+                Button("关联版本") {
+                    let ids = Set(chosen.map(\.id))
+                    batchBusy = true
+                    Task {
+                        if await model.linkEditions(ids) {
+                            selectedPaperIDs.removeAll()
+                            selectionMode = false
+                        }
+                        batchBusy = false
+                    }
+                }.font(.caption).buttonStyle(.plain).disabled(batchBusy)
+                    .help("将所选论文标为同一作品的不同版本，保留各自原件与批注")
+            }
             Button("自动补全") {
                 let ids = chosen.map(\.id)
                 batchBusy = true
@@ -872,23 +925,25 @@ private struct ShelfWorkspaceContent: View {
             .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.ink)
             .disabled(chosen.isEmpty || batchBusy)
 
-            Button("复制 BibTeX") {
-                model.copyBibTeX(for: chosen)
-            }
-            .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.ink)
-            .disabled(chosen.isEmpty)
-
-            Button("复制 CSL-JSON") {
-                if let data = try? model.exportCSLJSON(papers: chosen),
-                    let json = String(data: data, encoding: .utf8)
-                {
-                    ReaderClipboard.copy(json)
-                    model.status = "已复制 \(chosen.count) 篇论文的 CSL-JSON"
+            Menu("复制引用") {
+                Button("复制 BibTeX") {
+                    model.copyBibTeX(for: chosen)
                 }
-            }
-            .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.muted)
-            .disabled(chosen.isEmpty)
+                .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.ink)
+                .disabled(chosen.isEmpty)
 
+                Button("复制 CSL-JSON") {
+                    if let data = try? model.exportCSLJSON(papers: chosen),
+                        let json = String(data: data, encoding: .utf8)
+                    {
+                        ReaderClipboard.copy(json)
+                        model.status = "已复制 \(chosen.count) 篇论文的 CSL-JSON"
+                    }
+                }
+                .font(.caption).buttonStyle(.plain).foregroundStyle(ReaderTheme.muted)
+                .disabled(chosen.isEmpty)
+
+            }.font(.caption).disabled(chosen.isEmpty || batchBusy)
             Spacer(minLength: 4)
             if batchBusy { ProgressView().controlSize(.mini) }
             Button("完成") {

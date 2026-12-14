@@ -220,3 +220,93 @@ private func makeFixturePaper(
     #expect(latinAvgMs < 50.0)
     #expect(cjkAvgMs < 50.0)
 }
+
+/// External corpora stay outside source control. The benchmark logs only aggregate measurements.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PAGEWISE_PUBLIC_ABSTRACTS"] != nil))
+func publicLibraryScaleAndLatency() async throws {
+    let file = try #require(ProcessInfo.processInfo.environment["PAGEWISE_PUBLIC_ABSTRACTS"])
+    let rows = try JSONDecoder().decode([[String]].self, from: Data(contentsOf: URL(fileURLWithPath: file)))
+    try #require(rows.count >= 10000 && rows.allSatisfy { $0.count == 2 })
+    let items = rows.prefix(10000).enumerated().map { i, row in
+        makeFixturePaper(index: i, title: row[0], blocks: [row[1]])
+    }
+    let clock = ContinuousClock()
+    for n in [1000, 5000, 10000] {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var papers = Array(items.prefix(n))
+        let index = LibraryAgentSearchIndex(root: root)
+        let cold = try await clock.measure { try await index.refresh(papers) }
+        let queries = [
+            "machine translation", "transformer", "language models", "coreference resolution", "question answering",
+            "multi task learning", "dialogue", "text generation", "tokenization", "parsing",
+        ]
+        var timings = [Duration]()
+        var hits = 0
+        for _ in 0..<3 {
+            for q in queries {
+                let start = clock.now
+                let results = try await index.search(q, papers: papers)
+                timings.append(start.duration(to: clock.now))
+                if !results.isEmpty { hits += 1 }
+            }
+        }
+        timings.sort()
+        papers[n / 2].blocks[0].text = "pagewiserevisionmarker"
+        let edit = try await clock.measure { try await index.refresh(papers) }
+        let result = try await index.search("pagewiserevisionmarker", papers: papers)
+        #expect(result.first?.paperID == papers[n / 2].id)
+        let reopened = LibraryAgentSearchIndex(root: root)
+        let restart = try await clock.measure { try await reopened.refresh(papers) }
+        let persisted = try await reopened.search("pagewiserevisionmarker", papers: papers)
+        #expect(persisted.first?.paperID == papers[n / 2].id)
+        print(
+            "PUBLIC_SCALE n=\(n) cold=\(cold) restart=\(restart) p50=\(timings[14]) p95=\(timings[28]) edit=\(edit) nonempty=\(hits)/30 fallback=\(await index.fallbackScanCount)"
+        )
+    }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PAGEWISE_LOCAL_PDF_ROOT"] != nil))
+func localPDFExtractionInIsolatedLibrary() async throws {
+    let path = try #require(ProcessInfo.processInfo.environment["PAGEWISE_LOCAL_PDF_ROOT"])
+    let fm = FileManager.default
+    let base = URL(fileURLWithPath: path, isDirectory: true)
+    let dirs = try fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let importer = PDFImporter(root: root)
+    var papers = [Paper]()
+    var rejected = 0
+    let clock = ContinuousClock()
+    let start = clock.now
+    for directory in dirs where UUID(uuidString: directory.lastPathComponent) != nil {
+        let url = directory.appendingPathComponent("original.pdf")
+        guard url.resolvingSymlinksInPath().path.hasPrefix(base.resolvingSymlinksInPath().path + "/") else { continue }
+        do {
+            var paper = try await importer.storeOriginal(at: url)
+            paper.title = "Document \(papers.count)"
+            papers.append(paper)
+        } catch is CancellationError { throw CancellationError() } catch { rejected += 1 }
+    }
+    let imported = start.duration(to: clock.now)
+    try #require(!papers.isEmpty)
+    let index = LibraryAgentSearchIndex(root: root)
+    let cold = try await clock.measure { try await index.refresh(papers) }
+    let reopened = LibraryAgentSearchIndex(root: root)
+    let restart = try await clock.measure { try await reopened.refresh(papers) }
+    let queries = [
+        "model", "inference", "training", "results", "evaluation", "methods", "analysis", "attention", "computation",
+        "architecture",
+    ]
+    var times = [Duration]()
+    for q in queries {
+        let t = try await clock.measure { _ = try await reopened.search(q, papers: papers) }
+        times.append(t)
+    }
+    times.sort()
+    #expect(await reopened.indexedPaperIDs.count == papers.count)
+    print(
+        "PDF_SCALE n=\(papers.count) pages=\(papers.reduce(0){$0+$1.pageCount}) rejected=\(rejected) import=\(imported) cold=\(cold) restart=\(restart) p50=\(times[4]) max=\(times[9])"
+    )
+}

@@ -619,9 +619,6 @@ public final class ReaderModel {
         isCommitPhase: Bool
     ) throws -> Bool {
         if let preferenceChange = mutations.preferenceChange, !preferenceChange.apply(to: &target) { return false }
-        if let bibliographyMutation = mutations.bibliographyMutation, !bibliographyMutation.apply(to: &target) {
-            return false
-        }
         if let memoryMutation = mutations.memoryMutation {
             guard memoryMutation.apply(to: &target) else { return false }
             if !isCommitPhase { prepared.appliedMemoryMutations.append(memoryMutation) }
@@ -673,6 +670,10 @@ public final class ReaderModel {
             if let importShelfID = mutations.importShelfID {
                 try target.apply(.move(paperID: importedPaper.id, shelfID: importShelfID))
             }
+        }
+        // Linking a newly imported edition must be part of the same SQLite commit.
+        if let mutation = mutations.bibliographyMutation, !mutation.apply(to: &target) {
+            return false
         }
         mutations.obsidianBinding?.apply(to: &target)
         if let shelfChange = mutations.shelfChange {

@@ -6,6 +6,8 @@ indirect enum BibliographyMutation: Sendable {
     case setTags(paperID: UUID, tags: [String])
     case addTags(paperIDs: [UUID], tags: [String])
     case removeTags(paperIDs: [UUID], tags: [String])
+    case linkEditions(Set<UUID>, UUID)
+    case detachEdition(UUID, UUID)
     case batch([BibliographyMutation])
 
     @discardableResult
@@ -39,6 +41,14 @@ indirect enum BibliographyMutation: Sendable {
                 changed = true
             }
             return changed
+        case .linkEditions(let ids, let group):
+            return state.linkEditions(ids, group: group)
+        case .detachEdition(let id, let group):
+            guard let index = state.papers.firstIndex(where: { $0.id == id && $0.editionGroupID == group }) else {
+                return false
+            }
+            state.detachEdition(at: index)
+            return true
         case .batch(let mutations):
             var changed = false
             for mutation in mutations {
@@ -59,6 +69,23 @@ public struct BibTeXImportSummary: Sendable, Equatable {
 }
 
 extension ReaderModel {
+    @discardableResult
+    func linkEditions(_ ids: Set<UUID>) async -> Bool {
+        let groups = Set(state.papers.filter { ids.contains($0.id) }.compactMap(\.editionGroupID))
+        guard groups.count <= 1 else {
+            message = "所选论文已属于不同版本组，请先解除原有关联。"
+            return false
+        }
+        let saved = await save(bibliographyMutation: .linkEditions(ids, groups.first ?? UUID()))
+        if saved { status = "已关联为同一论文的不同版本，各版本批注独立保留。" } else { message = "无法关联版本，请重新选择两份不同的原始 PDF。" }
+        return saved
+    }
+
+    func detachEdition(_ paper: Paper) async {
+        guard let group = paper.editionGroupID else { return }
+        if await save(bibliographyMutation: .detachEdition(paper.id, group)) { status = "已解除版本关联，原件和批注均保留。" }
+    }
+
     @discardableResult
     public func updateBibliographicMetadata(
         for paperID: UUID, title: String? = nil, metadata: BibliographicMetadata

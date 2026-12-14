@@ -2,8 +2,9 @@ import Foundation
 import PDFKit
 import PaperReaderKit
 import PaperReaderTestSupport
-import PaperReaderUI
 import Testing
+
+@testable import PaperReaderUI
 
 @MainActor @Test func multiplePDFsInOneImportPreserveOriginalsWithoutReflowAcrossRestart() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -183,4 +184,40 @@ func repeatedDownloadFillsMissingSameEditionAbstractAndKeepsIt(hasArchive: Bool)
     document.documentAttributes = attributes
     #expect(document.write(to: url))
     return url
+}
+
+@MainActor @Test func editionImportAndUnlinkPreserveIndependentOriginalsAndNotes() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root)
+    await reader.load()
+    let first = try batchFixture(named: "C++ Methods.pdf", in: root)
+    let second = try batchFixture(named: "Ｃ++   METHODS.pdf", in: root)
+    let third = try batchFixture(named: "A preprint.pdf", in: root)
+    let ids = await reader.importURLs([first, third], selectAfterImport: false)
+    try #require(ids.count == 2)
+    let note = ReadingNote(paperID: ids[0], contentVersion: "v", anchors: [], markdown: "Original")
+    reader.state.readingNotes.append(note)
+    let revision = try #require(reader.state.papers.first(where: { $0.id == ids[0] })?.searchRevision)
+    let other = try await reader.importEdition(second, of: ids[0])
+    let replay = try await reader.importEdition(second, of: ids[0])
+    #expect(other == replay && other != ids[0])
+    #expect(reader.state.papers.count == 3)
+    let restored = try ReaderModel(root: root)
+    await restored.load()
+    let source = try #require(restored.state.papers.first { $0.id == ids[0] })
+    let alternate = try #require(restored.state.relatedEditions(of: source).first)
+    #expect(source.searchRevision == revision)
+    #expect(alternate.id == other && alternate.title != source.title)
+    #expect(try Data(contentsOf: root.appendingPathComponent(source.originalPath)) == Data(contentsOf: first))
+    #expect(try Data(contentsOf: root.appendingPathComponent(alternate.originalPath)) == Data(contentsOf: second))
+    #expect(restored.state.readingNotes.map(\.id) == [note.id])
+    #expect(await restored.linkEditions([other, ids[1]]))
+    #expect(restored.state.relatedEditions(of: source).count == 2)
+    await restored.detachEdition(alternate)
+    #expect(restored.state.relatedEditions(of: source).map(\.id) == [ids[1]])
+    var after = restored.state
+    _ = try after.removePaper(ids[1])
+    #expect(after.papers.allSatisfy { $0.editionGroupID == nil })
+    #expect(after.readingNotes.first?.paperID == source.id)
 }

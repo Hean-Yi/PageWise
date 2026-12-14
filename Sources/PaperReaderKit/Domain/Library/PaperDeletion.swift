@@ -31,6 +31,7 @@ extension LibraryState {
         paperShelfIDs.removeValue(forKey: id.uuidString)
         paperTags.removeValue(forKey: id.uuidString)
         workspace.removeValue(forKey: id.uuidString)
+        detachEdition(at: index)
         return papers.remove(at: index)
     }
 

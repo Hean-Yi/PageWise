@@ -168,6 +168,7 @@ struct BookshelfItem: View {
     var selectionMode = false
     var isSelected = false
     var toggleSelect: (() -> Void)?
+    var editionOptions: (() -> [ReaderMenuItem])?
     @State private var hovered = false
     @State private var menuOpen = false
     @State private var editingMetadata = false
@@ -346,6 +347,7 @@ struct BookshelfItem: View {
             .action("编辑论文信息…", icon: .annotation) { editingMetadata = true },
             .submenu("复制引用", icon: .citation, items: model.citationMenuItems(for: paper)),
         ]
+        if let editionOptions { items.append(.submenu("论文版本", icon: .paper, items: editionOptions())) }
         if let moveEarlier { items.append(.action("向前移动") { moveEarlier() }) }
         if let moveLater { items.append(.action("向后移动") { moveLater() }) }
         items.append(.divider)

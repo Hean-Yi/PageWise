@@ -74,3 +74,7 @@
 ## 只读工具策略盲评
 
 显式启用 `PAGEWISE_LIVE_POLICY_AB=1 swift test --filter liveBlindedRegisteredPaperDecisions`。每次运行使用合成材料、100 个任务、两组共 200 次模型决策，可能产生 API 费用。随机打乱任务并平衡两组出场顺序。用同一个不接收组别的解析器检查工具、登记 ID、页码或检索词；不执行工具，不写生产经验。此项只评价下一步选用工具，不评价完整回答。
+
+## 外部语料性能复测
+
+`publicLibraryScaleAndLatency` 通过 `PAGEWISE_PUBLIC_ABSTRACTS` 读取仅含标题和摘要的二维 JSON 数组，至少 10,000 条。数据来源为 [ACL Anthology](https://github.com/acl-org/acl-anthology/tree/master/data/xml) 的 2023、2024、2025 年 ACL、EMNLP、Findings 和 2024 年 NAACL。按 XML 文件名字典序读取，拼接标签内文字、合并空白，过滤长度不超过 12 的标题与长度不超过 140 的摘要，按标题 casefold 去重，固定随机种子 42 抽样。首次索引和重开计时分开，10 种查询各进行三轮。`localPDFExtractionInIsolatedLibrary` 由 `PAGEWISE_LOCAL_PDF_ROOT` 指定受管 Papers 目录，只在临时书库内处理原件副本。两者均不调用模型，不记录原文和书目。

@@ -3,12 +3,13 @@ import PaperReaderKit
 
 private enum PDFImportOrigin {
     case local
+    case edition(UUID)
     case downloaded(DownloadedPublication)
     case selectedForPublication(PaperCandidate)
 
     var candidate: PaperCandidate? {
         switch self {
-        case .local: nil
+        case .local, .edition: nil
         case .downloaded(let download): download.candidate
         case .selectedForPublication(let candidate): candidate
         }
@@ -86,6 +87,15 @@ extension ReaderModel {
             }
         }
         return nil
+    }
+
+    @discardableResult func importEdition(_ url: URL, of parentID: UUID) async throws -> UUID {
+        try beginPDFImport()
+        defer { endPDFImport() }
+        guard state.papers.contains(where: { $0.id == parentID }) else { throw ReaderError.message("原论文已移除。") }
+        return try await importPDF(
+            at: url, origin: .edition(parentID), shelfID: state.shelfID(for: parentID),
+            moveDuplicateToShelf: false, requestedAt: .now)
     }
 
     @discardableResult public func importPublisherPDF(
@@ -193,6 +203,13 @@ extension ReaderModel {
             throw ReaderError.message("导入期间这篇论文已被删除。")
         }
         if let existing = state.papers.first(where: { $0.digest == imported.digest }) {
+            if case .edition(let parent) = origin {
+                if parent == existing.id || state.relatedEditions(of: existing).contains(where: { $0.id == parent }) {
+                    status = "该版本已在书库中"
+                    return existing.id
+                }
+                throw ReaderError.message("原件已存在，请选中两篇论文后使用「关联版本」。")
+            }
             var attachment: Paper?
             var link: (paperID: UUID, url: String)?
             var abstract: PublicationAbstractFill?
@@ -243,7 +260,16 @@ extension ReaderModel {
         }
         if let existing = LibraryQuery.paper(named: imported.title, in: state) {
             // The walkthrough always opens its bundled bytes, even if an unrelated PDF uses the example title.
-            if case .local = origin, url == (try? DemoPaper.fileURL()) {
+            if case .edition(let parent) = origin {
+                guard let base = state.papers.first(where: { $0.id == parent }) else {
+                    throw ReaderError.message("原论文已移除。")
+                }
+                var number = 2
+                repeat {
+                    imported.title = base.title + "（版本 " + String(number) + "）"
+                    number += 1
+                } while LibraryQuery.paper(named: imported.title, in: state) != nil
+            } else if case .local = origin, url == (try? DemoPaper.fileURL()) {
                 let base = imported.title + "（内置示例）"
                 imported.title = base
                 var number = 2
@@ -256,7 +282,13 @@ extension ReaderModel {
                 throw ReaderError.message("「\(shelf ?? "未分类论文")」已有同名论文《\(existing.displayTitle)》，已跳过这份不同的 PDF。")
             }
         }
+        var editionMutation: BibliographyMutation?
         switch origin {
+        case .edition(let parentID):
+            guard let parent = state.papers.first(where: { $0.id == parentID }) else {
+                throw ReaderError.message("原论文已移除。")
+            }
+            editionMutation = .linkEditions([parentID, imported.id], parent.editionGroupID ?? UUID())
         case .selectedForPublication(let candidate):
             imported.linkedPublicationURLs = [candidate.id]
         case .downloaded(let publication):
@@ -272,7 +304,7 @@ extension ReaderModel {
         try requireImportCommit(
             await save(
                 cancellable: true, adding: imported, requestedAt: requestedAt, publicationID: origin.candidate?.id,
-                importShelfID: shelfID))
+                importShelfID: shelfID, bibliographyMutation: editionMutation))
         retained = true
         pending.commit()
         status = "已加入书库"
