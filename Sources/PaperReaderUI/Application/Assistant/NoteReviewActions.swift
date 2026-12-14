@@ -6,43 +6,12 @@ import PaperReaderKit
 /// plus the IDs sharing that timestamp, so the unprocessed tail is never skipped when more than
 /// one page of notes changed.
 struct NoteReviewCursor: Codable, Equatable, Sendable {
-    static let maxConfirmedAIRevisionIDs = 256
-
     var date: Date
     var processedIDs: Set<UUID> = []
-    var confirmedAIRevisionIDs: [UUID] = []
-
-    init(date: Date, processedIDs: Set<UUID> = [], confirmedAIRevisionIDs: [UUID] = []) {
+    // Old confirmedAIRevisionIDs are intentionally ignored. Inactivity isn't acceptance.
+    init(date: Date, processedIDs: Set<UUID> = []) {
         self.date = date
         self.processedIDs = processedIDs
-        self.confirmedAIRevisionIDs = Self.bounded(confirmedAIRevisionIDs)
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case date, processedIDs, confirmedAIRevisionIDs
-    }
-
-    init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        date = try container.decode(Date.self, forKey: .date)
-        processedIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .processedIDs) ?? []
-        let rawConfirmed = try container.decodeIfPresent([UUID].self, forKey: .confirmedAIRevisionIDs) ?? []
-        confirmedAIRevisionIDs = Self.bounded(rawConfirmed)
-    }
-
-    static func bounded(_ ids: [UUID]) -> [UUID] {
-        guard ids.count > maxConfirmedAIRevisionIDs else { return ids }
-        return Array(ids.suffix(maxConfirmedAIRevisionIDs))
-    }
-
-    @discardableResult
-    mutating func markConfirmedAIRevision(_ id: UUID) -> Bool {
-        guard !confirmedAIRevisionIDs.contains(id) else { return false }
-        confirmedAIRevisionIDs.append(id)
-        if confirmedAIRevisionIDs.count > Self.maxConfirmedAIRevisionIDs {
-            confirmedAIRevisionIDs.removeFirst(confirmedAIRevisionIDs.count - Self.maxConfirmedAIRevisionIDs)
-        }
-        return true
     }
 
     static func stamp(_ note: ReadingNote) -> Date { max(note.modifiedAt, note.createdAt) }
@@ -59,8 +28,7 @@ struct NoteReviewCursor: Codable, Equatable, Sendable {
             let ids = Set(
                 processed.filter { abs($0.modifiedAt.timeIntervalSince(boundary)) <= 0.001 }.map(\.noteID))
             return NoteReviewCursor(
-                date: max(cursor.date, boundary), processedIDs: ids,
-                confirmedAIRevisionIDs: cursor.confirmedAIRevisionIDs)
+                date: max(cursor.date, boundary), processedIDs: ids)
         }
         // A complete pass advances to the run start. Notes stamped at that exact instant were
         // already included, so record their IDs too; otherwise the 1 ms equality window would
@@ -69,8 +37,7 @@ struct NoteReviewCursor: Codable, Equatable, Sendable {
         let sameInstant = Set(
             processed.filter { abs($0.modifiedAt.timeIntervalSince(completedAt)) <= 0.001 }.map(\.noteID))
         return NoteReviewCursor(
-            date: completedAt, processedIDs: sameInstant,
-            confirmedAIRevisionIDs: cursor.confirmedAIRevisionIDs)
+            date: completedAt, processedIDs: sameInstant)
     }
 }
 
@@ -178,9 +145,9 @@ final class NoteReviewSession {
     }
 
     func run(reader: ReaderModel, automatic: Bool, withModel: Bool) {
-        guard !running, reader.loaded, !reader.busyAI, !reader.isImporting else { return }
+        guard !running, !reader.memorySleep.running, reader.loaded, !reader.busyAI, !reader.isImporting else { return }
         if automatic {
-            guard enabled, !reader.memorySleep.running,
+            guard enabled,
                 !withModel || !reader.modelSettings.model.isEmpty,
                 gate.canRunAutomatically(
                     reader: reader, nextCheck: nextCheck, isLowPowerModeEnabled: isLowPowerModeEnabled())
@@ -198,7 +165,6 @@ final class NoteReviewSession {
             }
             do {
                 await self.restoreCursor()
-                await self.recordSurvivedAIRevisions(reader: reader)
                 let page = try await self.reviewTargets(reader: reader, cursor: self.cursor)
                 guard !page.targets.isEmpty else {
                     self.nextCheck = Date().addingTimeInterval(self.interval)
@@ -215,6 +181,7 @@ final class NoteReviewSession {
                 decoder.dateDecodingStrategy = .iso8601
                 let jsonData = MemorySleepEdition.extractJSONObject(from: response) ?? Data(response.utf8)
                 let report = try decoder.decode(NoteReviewReport.self, from: jsonData)
+                try Task.checkCancellation()
                 let changed = try await reader.applyNoteReview(report, contexts: page.targets)
                 await self.advanceCursor(page: page, startedAt: startedAt)
                 if changed > 0 {
@@ -239,27 +206,6 @@ final class NoteReviewSession {
         cursor = NoteReviewCursor.advanced(
             cursor, processed: page.targets, startedAt: startedAt, hasMore: page.hasMore)
         await persistCursor()
-    }
-
-    /// Positive-decay feedback: when a previous silent AI note revision has survived intact (neither
-    /// deleted nor rolled back) by the next review scan, decay any active `.noteRevisionRolledBack`
-    /// procedural penalty for that shelf and persist the confirmed revision ID inside the cursor so
-    /// app restarts never replay historical positive decay.
-    private func recordSurvivedAIRevisions(reader: ReaderModel) async {
-        let cutoff = cursor.date
-        var updated = false
-        for note in reader.state.readingNotes where note.deletedAt == nil {
-            guard let latest = note.revisions?.last, latest.author == .ai,
-                latest.modifiedAt <= cutoff,
-                cursor.markConfirmedAIRevision(latest.id)
-            else { continue }
-            updated = true
-            let shelfID = reader.state.paperShelfIDs[note.paperID.uuidString]
-            reader.recordProceduralPositiveOutcome(.noteRevisionRolledBack, shelfID: shelfID, target: "note_review")
-        }
-        if updated {
-            await persistCursor()
-        }
     }
 
     private func reviewTargets(reader: ReaderModel, cursor: NoteReviewCursor) async throws -> NoteReviewPage {
@@ -440,6 +386,7 @@ struct NoteRevisionMutation {
     struct Entry {
         let noteID: UUID
         let expectedModifiedAt: Date
+        let original: String
         let markdown: String
         let sources: ChatSourceVersions
     }
@@ -452,7 +399,8 @@ struct NoteRevisionMutation {
         for entry in entries {
             guard let index = state.readingNotes.firstIndex(where: { $0.id == entry.noteID }),
                 state.readingNotes[index].deletedAt == nil,
-                abs(entry.expectedModifiedAt.timeIntervalSince(state.readingNotes[index].modifiedAt)) < 0.001,
+                entry.expectedModifiedAt == state.readingNotes[index].modifiedAt,
+                entry.original == state.readingNotes[index].markdown,
                 entry.sources.isCurrent(in: state, excluding: pending),
                 ReaderModel.isSmallNoteRevision(from: state.readingNotes[index].markdown, to: entry.markdown)
             else { continue }
@@ -502,7 +450,7 @@ extension ReaderModel {
             settings: config, key: key,
             system: """
                 你是读者笔记的静默维护员。targets 是读者已有笔记和少量关系摘录，excerpt 是唯一可引用的新证据。
-                只输出 JSON {"revisions":[{"note_id":"UUID","modified_at":"ISO8601","markdown":"完整的新笔记正文"}]}。
+                只输出 JSON {"revisions":[{"note_id":"UUID","modified_at":"ISO8601","markdown":"仅替换给定 markdown 片段的新正文"}]}。
                 这是“局部修订”，不是重写：
                 - 保留原文的句子、顺序、语气、标题和 Markdown 结构；只改直接受新证据影响的词句，最多调整一两处；
                 - 新正文与原文的字符改动通常不超过 25%，长度保持在原文的 70%–140%；
@@ -516,51 +464,47 @@ extension ReaderModel {
     }
 
     func applyNoteReview(
-        _ report: NoteReviewReport, contexts: [NoteReviewInput.Target] = []
+        _ report: NoteReviewReport, contexts: [NoteReviewInput.Target]
     ) async throws -> Int {
+        try Task.checkCancellation()
+        let requested = Dictionary(grouping: contexts, by: \.noteID)
+        guard report.revisions.count <= 8,
+            Set(report.revisions.map(\.noteID)).count == report.revisions.count
+        else { return 0 }
+        let notes = Dictionary(uniqueKeysWithValues: state.readingNotes.map { ($0.id, $0) })
         var entries: [NoteRevisionMutation.Entry] = []
-        for revision in report.revisions.prefix(8) {
-            guard let index = state.readingNotes.firstIndex(where: { $0.id == revision.noteID }),
-                state.readingNotes[index].deletedAt == nil,
-                revision.markdown.count <= 20_000,
-                !revision.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        for revision in report.revisions {
+            guard let targets = requested[revision.noteID], targets.count == 1, let context = targets.first,
+                let note = notes[revision.noteID], note.deletedAt == nil, note.modifiedAt == context.modifiedAt,
+                !context.markdown.isEmpty, note.markdown.hasPrefix(context.markdown),
+                !revision.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                revision.markdown.count <= context.markdown.count + 400,
+                Self.isSmallNoteRevision(from: context.markdown, to: revision.markdown)
             else { continue }
-            // The model often echoes a related note's date. The runtime context, not the model's
-            // date, is authoritative for detecting edits while the request was in flight.
-            let expectedDate =
-                contexts.first(where: { $0.noteID == revision.noteID })?.modifiedAt
-                ?? state.readingNotes[index].modifiedAt
-            guard abs(expectedDate.timeIntervalSince(state.readingNotes[index].modifiedAt)) < 0.001 else {
-                continue
-            }
-            var sources = ChatSourceVersions()
-            var sourceStillValid = true
-            if let context = contexts.first(where: { $0.noteID == revision.noteID }) {
-                for relation in context.relations {
-                    guard let source = state.readingNotes.first(where: { $0.id == relation.noteID }),
-                        source.deletedAt == nil,
-                        abs(source.modifiedAt.timeIntervalSince(relation.modifiedAt)) < 0.001
-                    else {
-                        sourceStillValid = false
-                        break
-                    }
+            // Never let a model replace bytes outside the supplied range.
+            let replacement = revision.markdown + note.markdown.dropFirst(context.markdown.count)
+            guard replacement.count <= 20_000 else { continue }
+            var sources = note.backgroundSources ?? ChatSourceVersions()
+            guard
+                context.relations.allSatisfy({ relation in
+                    guard let source = notes[relation.noteID], source.deletedAt == nil,
+                        source.modifiedAt == relation.modifiedAt
+                    else { return false }
                     sources.include(source)
-                }
-            }
-            guard sourceStillValid,
-                Self.isSmallNoteRevision(from: state.readingNotes[index].markdown, to: revision.markdown)
+                    return true
+                })
             else { continue }
             entries.append(
                 .init(
-                    noteID: revision.noteID, expectedModifiedAt: expectedDate,
-                    markdown: revision.markdown, sources: sources))
+                    noteID: revision.noteID, expectedModifiedAt: note.modifiedAt,
+                    original: note.markdown, markdown: replacement, sources: sources))
         }
         guard !entries.isEmpty else { return 0 }
         let beforeRevisions = Dictionary(
             uniqueKeysWithValues: entries.compactMap { entry in
                 state.readingNotes.first { $0.id == entry.noteID }.map { ($0.id, $0.revisions?.count ?? 0) }
             })
-        guard await save(noteRevisionMutation: NoteRevisionMutation(entries: entries)) else {
+        guard await save(cancellable: true, noteRevisionMutation: NoteRevisionMutation(entries: entries)) else {
             throw ReaderError.message("笔记修订未能保存。")
         }
         return entries.reduce(into: 0) { count, entry in
@@ -580,7 +524,7 @@ extension ReaderModel {
         let oldCount = old.count
         let newCount = new.count
         // Appending a bounded clarification is always a local edit; a replacement must stay close.
-        if new.contains(old) { return newCount <= oldCount + 400 }
+        if new.hasPrefix(old) { return newCount <= oldCount + 400 }
         guard newCount >= max(1, oldCount * 7 / 10), newCount <= max(oldCount, 1) * 14 / 10 else {
             return false
         }
@@ -594,7 +538,7 @@ extension ReaderModel {
     public func restoreReadingNoteRevision(noteID: UUID, revisionID: UUID) async -> Bool {
         guard let index = state.readingNotes.firstIndex(where: { $0.id == noteID }) else { return false }
         let previous = state.readingNotes[index]
-        let revertingAIRevision = previous.revisions?.last?.author == .ai
+        let revertingAIRevision = previous.currentAuthor == .ai
         guard state.readingNotes[index].restoreRevision(revisionID) else { return false }
         if await save() {
             if revertingAIRevision {

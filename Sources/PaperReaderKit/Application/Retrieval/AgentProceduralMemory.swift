@@ -257,11 +257,22 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
     ) -> UUID? {
         let normalizedTarget = String(target.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
         guard !normalizedTarget.isEmpty, Self.isAllowedTarget(normalizedTarget, for: kind) else { return nil }
+        return applySignal(
+            kind, scopeKey: scopeKey, target: normalizedTarget, errorKind: errorKind,
+            rule: nil, turnID: turnID, eventID: eventID, at: now)
+    }
+
+    private mutating func applySignal(
+        _ kind: SignalKind, scopeKey: String, target normalizedTarget: String,
+        errorKind: AgentToolErrorKind?, rule: String?, turnID: UUID, eventID: UUID, at now: Date
+    ) -> UUID? {
+        guard !lessons.contains(where: { $0.sourceEventIDs.contains(eventID) }) else { return nil }
         let normalizedScope = scopeKey.isEmpty ? "global" : scopeKey
         let lookupKey = Self.makeKey(
             kind: kind, scopeKey: normalizedScope, target: normalizedTarget, errorKind: errorKind)
         if let index = lessons.firstIndex(where: { $0.key == lookupKey }) {
             let prior = lessons[index].decayedWeight(at: now)
+            if let rule { lessons[index].ruleText = rule }
             let isNewTurn = !lessons[index].distinctTurnIDs.contains(turnID)
             let delta = isNewTurn ? 1.0 : 0.25
             lessons[index].weight = min(20.0, prior + delta)
@@ -276,7 +287,7 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
                 Lesson(
                     kind: kind, scopeKey: normalizedScope, target: normalizedTarget,
                     errorKind: errorKind, weight: 1.0, lastUpdatedAt: now,
-                    distinctTurnIDs: [turnID], sourceEventIDs: [eventID], harmfulCount: 1))
+                    distinctTurnIDs: [turnID], sourceEventIDs: [eventID], harmfulCount: 1, ruleText: rule))
         }
         prune(at: now)
         return eventID
@@ -294,30 +305,9 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         guard !normalizedTarget.isEmpty, Self.isAllowedTarget(normalizedTarget, for: kind),
             let safeRule = Self.sanitizeRuleText(ruleText)
         else { return nil }
-        let normalizedScope = scopeKey.isEmpty ? "global" : scopeKey
-        let lookupKey = Self.makeKey(
-            kind: kind, scopeKey: normalizedScope, target: normalizedTarget, errorKind: errorKind)
-        if let index = lessons.firstIndex(where: { $0.key == lookupKey }) {
-            let prior = lessons[index].decayedWeight(at: now)
-            let isNewTurn = !lessons[index].distinctTurnIDs.contains(turnID)
-            lessons[index].ruleText = safeRule
-            lessons[index].weight = min(20.0, prior + (isNewTurn ? 1.0 : 0.25))
-            lessons[index].lastUpdatedAt = now
-            if isNewTurn {
-                lessons[index].harmfulCount += 1
-                Self.appendBounded(turnID, to: &lessons[index].distinctTurnIDs)
-            }
-            Self.appendBounded(eventID, to: &lessons[index].sourceEventIDs)
-        } else {
-            lessons.append(
-                Lesson(
-                    kind: kind, scopeKey: normalizedScope, target: normalizedTarget,
-                    errorKind: errorKind, weight: 1.0, lastUpdatedAt: now,
-                    distinctTurnIDs: [turnID], sourceEventIDs: [eventID], harmfulCount: 1,
-                    ruleText: safeRule))
-        }
-        prune(at: now)
-        return eventID
+        return applySignal(
+            kind, scopeKey: scopeKey, target: normalizedTarget, errorKind: errorKind,
+            rule: safeRule, turnID: turnID, eventID: eventID, at: now)
     }
 
     /// Positive verification feedback: when a previously failing tool or workflow succeeds cleanly,
@@ -360,6 +350,7 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         var updated = false
         for index in lessons.indices where idSet.contains(lessons[index].id) {
             updated = true
+            lessons[index].weight = lessons[index].decayedWeight(at: now)
             lessons[index].injectedCount += 1
             lessons[index].lastUpdatedAt = now
             if succeeded {

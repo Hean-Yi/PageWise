@@ -336,11 +336,7 @@
 
     @Test @MainActor func readingNoteSaveFailureRetainsDraftAndCanRetry() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let backup = root.appendingPathExtension("saved")
-        defer {
-            try? FileManager.default.removeItem(at: root)
-            try? FileManager.default.removeItem(at: backup)
-        }
+        defer { try? FileManager.default.removeItem(at: root) }
         let model = try ReaderModel(root: root)
         await model.load()
         let note = ReadingNote(
@@ -349,18 +345,25 @@
             markdown: "Never lose $x^2$.")
         model.state.readingNotes = [note]
         model.noteRevision = 1
-        try FileManager.default.moveItem(at: root, to: backup)
+        // Keep the original directory in place. A persistent WAL connection survives a directory rename.
+        let blocker = try LibraryStore(directory: root)
+        var newer = try await blocker.load()
+        newer.shelves = [try Shelf(name: "External writer")]
+        try await blocker.save(newer)
         await model.flushReadingNotes()
         #expect(model.noteSaveFailed)
         #expect(model.savedNoteRevision == 0)
         #expect(model.state.readingNotes == [note])
-        try FileManager.default.moveItem(at: backup, to: root)
+        // Reload the committed baseline and merge the retained draft, just as a conflict retry must do.
+        let refreshed = try await model.store.load()
+        model.state.shelves = refreshed.shelves
         await model.flushReadingNotes()
         #expect(!model.noteSaveFailed)
         #expect(model.savedNoteRevision == 1)
         let reopened = try ReaderModel(root: root)
         await reopened.load()
         #expect(reopened.state.readingNotes == [note])
+        #expect(reopened.state.shelves == newer.shelves)
     }
 
     @Test @MainActor func noteLiftTransfersOnlySelectedPaintAndRestoresItOnExit() async throws {

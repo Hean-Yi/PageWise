@@ -20,7 +20,7 @@ public final class LibraryAgent: ReaderAgentBase {
     @ObservationIgnored var paperRegistry: Set<UUID> = []
     @ObservationIgnored var shelfRegistry: [UUID: String] = [:]
     @ObservationIgnored var cardSearchSignals: [UUID: (lexical: Bool?, semantic: Bool?)] = [:]
-    @ObservationIgnored private var lastInjectedLessonIDs: [UUID] = []
+    @ObservationIgnored private var pendingFeedback: (turn: UUID, shelf: UUID?, lessons: [UUID])?
     @ObservationIgnored private var pendingRetryTurnID: UUID?
     @ObservationIgnored private var pendingContextChangeNotes: [String] = []
     var confirmingRemovals = Set<UUID>()
@@ -35,13 +35,8 @@ public final class LibraryAgent: ReaderAgentBase {
     @ObservationIgnored private var runTask: Task<Void, Never>?
     @ObservationIgnored private var activeTurnID: UUID?
 
-    private struct PersistedTurn: Codable {
-        let id: UUID
-        let question: String
-        let answer: String
-    }
-
-    @ObservationIgnored private let sessionFileURL: URL
+    @ObservationIgnored private var restoredHistory: [LibraryConversationTurn] = []
+    @ObservationIgnored private var historyShelfID: UUID?
 
     public init(
         reader: ReaderModel, client: any AgentCompleting = AgentClient(),
@@ -53,45 +48,51 @@ public final class LibraryAgent: ReaderAgentBase {
         self.discovery = discovery
         self.webSearch = webSearch
         self.limits = limits
-        self.sessionFileURL = reader.root
-            .appendingPathComponent("DerivedIndexes", isDirectory: true)
-            .appendingPathComponent("agent_sessions.json")
         super.init(reader: reader)
     }
 
     public func restorePersistedTurnsIfEmpty() {
-        guard turns.isEmpty, let data = try? Data(contentsOf: sessionFileURL),
-            let saved = try? JSONDecoder().decode([PersistedTurn].self, from: data), !saved.isEmpty
-        else { return }
-        let recent = Array(saved.suffix(20))
+        guard turns.isEmpty, !reader.conversation.isEmpty else { return }
+        let recent = reader.conversation
         turns = recent.map { item in
             var turn = AgentTurn(question: item.question)
             turn.id = item.id
             turn.answer = item.answer
             return turn
         }
-        history = recent.suffix(max(0, limits.maxHistoryTurns)).map {
-            [AgentMessage(role: "user", content: $0.question), AgentMessage(role: "assistant", content: $0.answer)]
+        for item in recent.suffix(max(0, limits.maxHistoryTurns)).reversed() {
+            guard
+                item.canReplay(
+                    profile: reader.modelSettings.agentProfileID, shelfID: reader.activeShelfID,
+                    state: reader.state, pending: reader.pendingImportIDs),
+                reader.canReplayResearchMemory(item.sources), let sources = item.sources
+            else { break }
+            restoredHistory.insert(item, at: 0)
+            history.insert(
+                [
+                    AgentMessage(role: "user", content: item.question),
+                    AgentMessage(role: "assistant", content: item.answer),
+                ], at: 0)
+            if !sources.isEmpty { remember(sources) }
+            paperRegistry.formUnion(item.papers?.keys.map { $0 } ?? [])
         }
         historySettings = reader.modelSettings
+        historyShelfID = reader.activeShelfID
     }
 
-    private func persistCompletedTurns() {
-        let completed: [PersistedTurn] = turns.suffix(20).compactMap { turn in
-            guard !turn.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                turn.error == nil, !turn.isCancelled,
-                ReaderPreference.permitsRecall(turn.question),
-                ResearchMemory.permitsConversationHistory(for: turn.question)
-            else { return nil }
-            return PersistedTurn(id: turn.id, question: turn.question, answer: turn.answer)
-        }
-        try? FileManager.default.createDirectory(
-            at: sessionFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if completed.isEmpty {
-            try? FileManager.default.removeItem(at: sessionFileURL)
-        } else if let data = try? Self.jsonEncoder.encode(completed) {
-            try? data.write(to: sessionFileURL, options: .atomic)
-        }
+    private func persistCompletedTurn(_ turnID: UUID) {
+        guard let turn = turns.last, turn.id == turnID, !turn.answer.isEmpty,
+            turn.error == nil, !turn.isCancelled, ReaderPreference.permitsRecall(turn.question),
+            ResearchMemory.permitsConversationHistory(for: turn.question), let historySettings
+        else { return }
+        let ids = paperRegistry.union(turn.cards.compactMap(\.paperID))
+        let papers = Dictionary(
+            uniqueKeysWithValues: reader.state.papers.filter { ids.contains($0.id) }
+                .map { ($0.id, $0.searchRevision) })
+        let record = LibraryConversationTurn(
+            turn: turn, profile: historySettings.agentProfileID,
+            shelfID: historyShelfID, sources: recalledSources ?? ChatSourceVersions(), papers: papers)
+        reader.setConversation(Array(reader.conversation.filter { $0.id != turnID }.suffix(19)) + [record])
     }
 
     var followUpCard: AgentCard? { followUpCardID.flatMap { card($0) } }
@@ -208,14 +209,15 @@ public final class LibraryAgent: ReaderAgentBase {
         let explicitRetryTurn = pendingRetryTurnID.flatMap { id in turns.first { $0.id == id } }
         let isExplicitRetry = pendingRetryTurnID != nil
         pendingRetryTurnID = nil
-        let previousInjectedLessonIDs = lastInjectedLessonIDs
-        lastInjectedLessonIDs = []
-        if let comparedTurn = explicitRetryTurn ?? turns.last {
+        if let comparedTurn = explicitRetryTurn ?? turns.last, let pending = pendingFeedback,
+            pending.turn == comparedTurn.id, pending.shelf == scopeShelfID
+        {
             evaluateTurnRetryFeedback(
                 previousQuestion: comparedTurn.question, previousError: comparedTurn.error,
                 currentQuestion: question, isExplicitRetry: isExplicitRetry,
-                shelfID: scopeShelfID, turnID: turn.id, previousInjectedLessonIDs: previousInjectedLessonIDs)
+                shelfID: scopeShelfID, turnID: turn.id, previousInjectedLessonIDs: pending.lessons)
         }
+        pendingFeedback = nil
         turns.append(turn)
         followUpCardID = nil
         let pinnedPapers = pinnedPaperIDs.compactMap { id in reader.state.papers.first { $0.id == id } }
@@ -346,13 +348,14 @@ public final class LibraryAgent: ReaderAgentBase {
         paperRegistry.removeAll()
         shelfRegistry.removeAll()
         cardSearchSignals.removeAll()
-        lastInjectedLessonIDs.removeAll()
+        pendingFeedback = nil
         pendingRetryTurnID = nil
         pendingContextChangeNotes.removeAll()
         candidates.removeAll()
         candidateIDs.removeAll()
         importedPapers.removeAll()
-        try? FileManager.default.removeItem(at: sessionFileURL)
+        restoredHistory.removeAll()
+        reader.setConversation([])
     }
 
     public func canOpen(_ card: AgentCard) -> Bool {
@@ -585,7 +588,17 @@ public final class LibraryAgent: ReaderAgentBase {
         let settingsChanged =
             historySettings?.baseURL != settings.baseURL || historySettings?.model != settings.model
             || historySettings?.credentialID != settings.credentialID
-        if resetBrief || settingsChanged || recalledSources?.permitsHistory == false {
+        let contextChanged =
+            historyShelfID != reader.activeShelfID
+            || restoredHistory.contains {
+                !$0.canReplay(
+                    profile: settings.agentProfileID, shelfID: reader.activeShelfID,
+                    state: reader.state, pending: reader.pendingImportIDs)
+                    || !reader.canReplayResearchMemory($0.sources)
+            }
+        if resetBrief || settingsChanged || contextChanged || recalledSources?.permitsHistory == false {
+            restoredHistory.removeAll()
+            pendingFeedback = nil
             history.removeAll()
             recalledSources = nil
         }
@@ -597,6 +610,7 @@ public final class LibraryAgent: ReaderAgentBase {
             else { throw ReaderError.message("这条阅读笔记刚刚更新，请重新提问。") }
             remember(ChatSourceVersions(note: note))
         }
+        historyShelfID = reader.activeShelfID
         historySettings = settings
         updateTurn(turnID) { $0.suppliedPreferences = ChatSourceVersions() }
         let shelfID = paperID.flatMap { reader.state.paperShelfIDs[$0.uuidString] } ?? reader.activeShelfID
@@ -625,7 +639,7 @@ public final class LibraryAgent: ReaderAgentBase {
         var currentRoundThoughtIndex: Int?
         let capturedVersions = prepared.versions
         let turnTools = availableToolNames(for: noteRequest, canRecommend: seed != nil, organization: organization)
-        lastInjectedLessonIDs = try await runAgentLoop(
+        let lessons = try await runAgentLoop(
             client: client, settings: settings, key: key, limits: limits,
             instructions: Self.instructions, userQuestion: effectiveQuestion,
             personalContext: personalContext, promotedLessonIDs: prepared.promotedLessonIDs,
@@ -691,13 +705,14 @@ public final class LibraryAgent: ReaderAgentBase {
                 var updated = current
                 updated.append(AgentMessage(role: "assistant", content: self.turns.last?.answer))
                 try self.retainCompletedHistory(updated, after: prior, system: system, epoch: epoch)
-                if useMemory { self.persistCompletedTurns() }
+                if useMemory { self.persistCompletedTurn(turnID) }
             })
+        pendingFeedback = (turnID, proceduralShelfID, lessons)
         if let lastIndex = history.indices.last, history[lastIndex].last?.role == "tool" {
             let fallbackText = turns.last?.answer.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let closing = fallbackText.isEmpty ? (turns.last?.clarification?.question ?? "已完成本轮操作。") : fallbackText
             history[lastIndex].append(AgentMessage(role: "assistant", content: closing))
-            if useMemory { persistCompletedTurns() }
+            if useMemory { persistCompletedTurn(turnID) }
         }
     }
 
@@ -786,9 +801,9 @@ public final class LibraryAgent: ReaderAgentBase {
         noteRequest: AgentNoteRequest?, seed: AgentRecommendationSeed?, organization: Set<String>,
         proceduralShelfID: UUID?, explicitlyPresented: inout Bool, loopState: inout TurnLoopState
     ) async throws -> AgentLoopRunner.BatchOutcome {
-        let pendingCardTools: Set<String> = ["prepare_delete_paper", "prepare_delete_shelf", "prepare_local_import"]
         let names = Set(calls.map(\.function.name))
-        let mixedCardBatch = !names.isDisjoint(with: pendingCardTools) && !names.isSubset(of: pendingCardTools)
+        let pendingCardTools = AgentToolGroup.confirmationTools
+        let mixedCardBatch = AgentToolGroup.mixesConfirmation(calls)
         let invalidSingleCallBatch = AgentToolGroup.violatesSingleCallConstraint(calls)
         let activityIDs = calls.map { call -> UUID in
             let activity = AgentActivity(toolName: call.function.name)
@@ -836,9 +851,6 @@ public final class LibraryAgent: ReaderAgentBase {
                         mixedCardBatch: mixedCardBatch, pendingCardTools: pendingCardTools)
                 {
                     attributedKind = AgentProceduralProfile.classifyToolError(error)
-                    self.recordToolProceduralFeedback(
-                        toolName: call.function.name, errorKind: attributedKind,
-                        shelfID: proceduralShelfID, turnID: turnID)
                 }
                 return .failure(
                     message: Self.safeUserError(error, fallback: "工具执行失败，请稍后重试。"),
@@ -855,9 +867,6 @@ public final class LibraryAgent: ReaderAgentBase {
             let content: String
             switch results[index] {
             case .success(let outcome):
-                recordToolInvocation(
-                    toolName: call.function.name, errorKind: nil, shelfID: proceduralShelfID,
-                    turnID: turnID, loopState: &loopState)
                 do {
                     if !outcome.registeredPaperIDs.isEmpty { paperRegistry.formUnion(outcome.registeredPaperIDs) }
                     if let recalled = outcome.recalledVersions { remember(recalled) }
@@ -877,6 +886,9 @@ public final class LibraryAgent: ReaderAgentBase {
                     applyToolOutcome(
                         outcome, toolName: call.function.name, activityID: activityID, turnID: turnID,
                         explicitlyPresented: &explicitlyPresented)
+                    recordToolInvocation(
+                        toolName: call.function.name, outcome: .success, shelfID: proceduralShelfID,
+                        turnID: turnID, loopState: &loopState)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -887,8 +899,9 @@ public final class LibraryAgent: ReaderAgentBase {
                 }
             case .failure(let message, let canRefineQuery, let attributedErrorKind):
                 try check(epoch)
-                loopState.invokedTools.insert(call.function.name)
-                if attributedErrorKind != nil { loopState.failedTools.insert(call.function.name) }
+                recordToolInvocation(
+                    toolName: call.function.name, outcome: .failure(attributedErrorKind),
+                    shelfID: proceduralShelfID, turnID: turnID, loopState: &loopState)
                 failActivity(turnID: turnID, activityID: activityID, message: message)
                 content = try Self.errorResult(
                     message, seedTitle: call.function.name == "recommend_related" ? seed?.title : nil,

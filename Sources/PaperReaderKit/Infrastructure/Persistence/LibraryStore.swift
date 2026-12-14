@@ -503,6 +503,7 @@ public actor LibraryStore {
         case brief = "research_brief"
         case sleep = "memory_sleep"
         case index = "research_index_state"
+        case conversation = "library_conversation_v1"
         case noteReview = "note_review_state"
     }
 
@@ -736,6 +737,25 @@ public actor LibraryStore {
     private static func hasResearchCheckpoint(_ db: OpaquePointer, _ table: ResearchTable) throws -> Bool {
         try SQLiteHelpers.integer(
             db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='\(table.rawValue)'") != 0
+    }
+
+    public func loadConversation() throws -> [LibraryConversationTurn] {
+        if let data = try readResearchCheckpoint(.conversation) {
+            return try JSONCoding.decode([LibraryConversationTurn].self, from: data)
+        }
+        // Legacy turns are display-only: no provider identity or source versions were stored.
+        let legacy = directory.appendingPathComponent("DerivedIndexes/agent_sessions.json")
+        guard let turns = try JSONCoding.readIfPresent([LibraryConversationTurn].self, from: legacy) else { return [] }
+        let recent = Array(turns.suffix(20))
+        try saveConversation(recent)
+        try? FileManager.default.removeItem(at: legacy)
+        return recent
+    }
+
+    public func saveConversation(_ turns: [LibraryConversationTurn]) throws {
+        guard let revision = baseline?.revision,
+            try publishResearchCheckpoint(JSONCoding.encode(turns), revision: revision, table: .conversation)
+        else { throw ReaderError.message("书库会话保存失败，请重新打开书库。") }
     }
 
     public func readNoteReviewCursor() throws -> Data? {

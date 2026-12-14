@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct Paper: Identifiable, Codable, Sendable, Equatable {
@@ -29,7 +30,33 @@ public struct Paper: Identifiable, Codable, Sendable, Equatable {
     public var digest: String
     public var originalPath: String
     public var pageCount: Int
-    public var blocks: [TextBlock]
+    public var blocks: [TextBlock] { didSet { blockRevision = UUID() } }
+    private var blockRevision: UUID?
+    public var searchRevision: String {
+        var hash = SHA256()
+        func add(_ value: String) {
+            hash.update(data: Data("\(value.utf8.count):\(value)".utf8))
+        }
+        add(digest)
+        add(title)
+        add(String(pageCount))
+        if let blockRevision {
+            add(blockRevision.uuidString)
+        } else {
+            for block in blocks {
+                add(block.id.uuidString)
+                add(String(block.sourcePage))
+                add(block.text)
+                add(String(block.richContent != nil))
+            }
+        }
+        add(htmlReading?.relativePath ?? "")
+        for page in readingPages {
+            add(page.id.uuidString)
+            for id in page.blockIDs { add(id.uuidString) }
+        }
+        return hash.finalize().hexString
+    }
     public var warnings: [String]
     public var canReflow: Bool
     public var previewPages: [PageArtifact] = []

@@ -167,13 +167,14 @@ extension ReaderModel {
         let isExplicitRetry =
             previousFailure?.question.trimmingCharacters(in: .whitespacesAndNewlines)
             == question.trimmingCharacters(in: .whitespacesAndNewlines)
-        let previousInjectedLessonIDs = lastPaperAssistantInjectedLessonIDs
-        lastPaperAssistantInjectedLessonIDs = []
-        agent.evaluateTurnRetryFeedback(
-            previousQuestion: previousFailure?.question ?? previousTurn?.question,
-            previousError: previousFailure?.message, currentQuestion: question,
-            isExplicitRetry: isExplicitRetry, shelfID: shelfID, turnID: UUID(),
-            previousInjectedLessonIDs: previousInjectedLessonIDs)
+        if let pending = pendingPaperFeedback.removeValue(forKey: paper.id),
+            pending.turn == previousTurn?.id, pending.shelf == shelfID, previousFailure == nil
+        {
+            agent.evaluateTurnRetryFeedback(
+                previousQuestion: previousTurn?.question, previousError: nil, currentQuestion: question,
+                isExplicitRetry: isExplicitRetry, shelfID: shelfID, turnID: UUID(),
+                previousInjectedLessonIDs: pending.lessons)
+        }
         busyAI = true
         assistantActivityStatus = nil
         lastAssistantFailure = nil
@@ -434,14 +435,6 @@ extension ReaderModel {
                     for (call, outcome) in zip(calls, outcomes) {
                         try Task.checkCancellation()
                         guard self.lastPaperDeletion[paper.id] == deletion else { throw CancellationError() }
-                        if case .cancelled = outcome {
-                        } else {
-                            let errorKind: AgentToolErrorKind? =
-                                if case .error(_, let kind) = outcome { kind } else { nil }
-                            agent.recordToolInvocation(
-                                toolName: call.function.name, errorKind: errorKind, shelfID: shelfID,
-                                turnID: turnID, loopState: &loopState)
-                        }
                         let reply = try await self.mergePaperAssistantToolOutcome(
                             outcome, agent: agent, paper: paper, limits: paperLimits, evidence: &liveEvidence,
                             sources: &liveSources, recalledMemoryIDs: &recalledMemoryIDs,
@@ -451,6 +444,15 @@ extension ReaderModel {
                             $0.backgroundSources = liveSources
                         }
                         try self.validateAssistantBackground(liveSources, paperID: paper.id)
+                        let result: ReaderAgentBase.ToolExecutionOutcome
+                        switch outcome {
+                        case .cancelled: result = .cancelled
+                        case .error(_, let kind): result = .failure(kind)
+                        default: result = .success
+                        }
+                        agent.recordToolInvocation(
+                            toolName: call.function.name, outcome: result, shelfID: shelfID,
+                            turnID: turnID, loopState: &loopState)
                         toolMessages.append(AgentMessage(role: "tool", content: reply, toolCallID: call.id))
                     }
                     return .init(toolMessages: toolMessages)
@@ -467,7 +469,7 @@ extension ReaderModel {
             assistantDraft = nil
             state.chats.append(turn)
             await save()
-            lastPaperAssistantInjectedLessonIDs = deferredLessons
+            pendingPaperFeedback[paper.id] = (turnID, shelfID, deferredLessons)
             try await commitPostTurnPreferencesAndProposals(
                 turnID: turn.id, paperID: paper.id, deletion: deletion,
                 declarations: declarations, pendingProposals: pendingTurnProposals)

@@ -2526,3 +2526,29 @@ private func libraryPayload(_ messages: [AgentMessage], _ call: String) throws -
             $0.role == "assistant" && $0.content == "FlashAttention-2 通过减少 HBM 读写显著降低显存带宽开销。"
         })
 }
+
+@Test @MainActor func restoredConversationIsDisplayOnlyAcrossServices() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try await makeAgentReader(root)
+    let first = LibraryAgent(
+        reader: reader, client: ScriptedLibraryModel { _, _ in .init(role: "assistant", content: "previous-only") })
+    first.send("介绍基准测试")
+    try await eventually { !first.isRunning }
+    await reader.flushConversation()
+    let next = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await next.load()
+    var settings = next.modelSettings
+    settings.baseURL = "https://other.invalid/v1"
+    settings.model = "other"
+    try next.saveSettings(settings, key: "test-only")
+    let client = ScriptedLibraryModel { _, _ in .init(role: "assistant", content: "new") }
+    let second = LibraryAgent(reader: next, client: client)
+    second.restorePersistedTurnsIfEmpty()
+    #expect(second.turns.first?.answer == "previous-only")
+    second.send("再详细讲讲")
+    try await eventually { !second.isRunning }
+    let request = try #require(await client.requests.first)
+    #expect(!request.contains { $0.content?.contains("previous-only") == true })
+    await next.flushConversation()
+}

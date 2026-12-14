@@ -231,6 +231,11 @@ struct JumpToLatest: ViewModifier {
                     jump()
                 }
             }
+            .onScrollGeometryChange(for: CGFloat.self) {
+                $0.contentSize.height
+            } action: { _, _ in
+                if target.awaitsReply && !readerScrolled { jump() }
+            }
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentSize.height - geometry.visibleRect.maxY > 48
             } action: { _, hasMore in

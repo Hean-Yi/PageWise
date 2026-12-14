@@ -72,69 +72,9 @@ public actor LibraryAgentSearchIndex {
             namespace: "papers", minimumScore: minimumScore)
     }
 
-    /// O(1) metadata & sampled-block fingerprint so hot searches never hash every block's full text.
+    // The persisted fingerprint must cover every searchable block, including unsampled interiors.
     private static func contentSignature(for paper: Paper) -> String {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        @inline(__always)
-        func mix(_ value: UInt64) {
-            hash ^= value
-            hash &*= 1_099_511_628_211
-        }
-        @inline(__always)
-        func mixUUID(_ id: UUID) {
-            withUnsafeBytes(of: id.uuid) { bytes in
-                mix(bytes.loadUnaligned(fromByteOffset: 0, as: UInt64.self))
-                mix(bytes.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
-            }
-        }
-        @inline(__always)
-        func mixString(_ text: String) {
-            for byte in text.utf8 { mix(UInt64(byte)) }
-            mix(0xFF)
-        }
-        @inline(__always)
-        func mixBlockSample(_ block: TextBlock) {
-            mixUUID(block.id)
-            mix(UInt64(bitPattern: Int64(block.sourcePage)))
-            mix(block.richContent != nil ? 1 : 0)
-            let utf8 = block.text.utf8
-            let count = utf8.count
-            mix(UInt64(count))
-            var sampled = 0
-            for byte in utf8 {
-                mix(UInt64(byte))
-                sampled += 1
-                if sampled == 32 { break }
-            }
-            if count > 32 {
-                let tailStart = utf8.index(utf8.endIndex, offsetBy: -32)
-                for byte in utf8[tailStart...] { mix(UInt64(byte)) }
-            }
-        }
-        mixString(paper.digest)
-        mixString(paper.title)
-        mix(UInt64(bitPattern: Int64(paper.pageCount)))
-        let blockCount = paper.blocks.count
-        mix(UInt64(blockCount))
-        if blockCount <= 4 {
-            for block in paper.blocks { mixBlockSample(block) }
-        } else {
-            mixBlockSample(paper.blocks[0])
-            mixBlockSample(paper.blocks[blockCount / 2])
-            mixBlockSample(paper.blocks[blockCount - 1])
-        }
-        if let html = paper.htmlReading {
-            mix(1)
-            if let editionID = html.editionID { mixUUID(editionID) }
-            mixString(html.relativePath)
-        } else {
-            mix(0)
-        }
-        let pages = paper.readingPages
-        mix(UInt64(pages.count))
-        if let firstPage = pages.first { mixUUID(firstPage.id) }
-        if let lastPage = pages.last, pages.count > 1 { mixUUID(lastPage.id) }
-        return "\(paper.digest)|\(blockCount)|\(paper.pageCount)|\(String(hash, radix: 16))"
+        paper.searchRevision
     }
 
     private static func makeMeta(

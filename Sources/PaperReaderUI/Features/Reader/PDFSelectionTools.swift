@@ -134,6 +134,7 @@ struct PDFSelectionTools: View {
                     return
                 }
                 await host.model.performPDFSelectionAction(action)
+                if tool == "mark", host.selection == selection { refresh() }
                 if tool == "note", host.selection == selection { host.dismiss() }
             }
         }

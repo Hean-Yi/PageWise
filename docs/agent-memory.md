@@ -16,9 +16,12 @@ PageWise 的研究记忆旨在清晰区分三件事：**「我收集了什么」
 | **这篇论文具体说了什么？** | `search_library`、`read_paper` 与论文内问答 | 仅引用可定位的原文或已发布段落；仅有题注时不凭空臆测图表细节 |
 | **我最近在研究什么？** | `research_overview` 读取书架统计、跨论文主题线索与活跃记忆 | 同篇论文多条笔记只计一篇；无查询词返回概览，带查询词或 `*` 返回最多 5 条相关记忆（用户修订优先） |
 | **它记得我的哪些习惯与关注点？** | 双入口共用回答偏好与长期记忆；`MemoryItem.sourceID` 可回溯原对话 | 空提取或纯引用他篇笔记时不重复存记忆；已删除命题保留规范化 SHA-256 抑制指纹，防止自动复活 |
-| **上次聊到哪里了？** | 书库助理保留近期完整工具轮次（默认 6 轮）；论文讨论随论文保存 | 短期会话、个人研究记忆与文末笔记三者独立存储 |
+| **上次聊到哪里了？** | 书库助理运行中保留近期完整工具轮次（默认 6 轮），重启后仅恢复已校验的问答；论文讨论随论文保存 | 短期会话、个人研究记忆与文末笔记三者独立存储 |
 
 ### 来源校验与防污染机制
+- 书库会话保留最近 20 条已完成问答，每条绑定模型配置指纹、当前书架、论文内容版本和记忆/笔记依赖。恢复只接受连续有效的最近记录，旧 JSON 没有来源元数据，只展示、禁止回放。模型配置指纹不含密钥。
+- 原始工具批次先检查独占调用及确认卡混排，再决定是否可使用缓存或跳过停滞调用。点击检索结果仅在原文跳转成功后计一次。
+
 - **来源版本跟踪（`ChatSourceVersions`）**：新问答与 AI 生成笔记会记录实际读过的记忆指纹、失效时间（`invalidAt`）与笔记修订时间；续问与自动检索只复用来源仍有效的记录。
 - **中途撤回保护**：生成过程中若某条记忆被删除或改写，应用立即停止采纳该结果；来源修改后依赖旧判断的 AI 笔记仍可在原位查看编辑，但不再进入 Agent 自动检索。
 - **双时态、显式类型与显著性衰减**：`MemoryItem` 显式持久化 `kind`（`preference` / `researchQuestion` / `paperObservation` / `automaticStatement` / `manual`，兼容旧库按字段确定性推断），支持 `validFrom`、`invalidAt`、`supersededBy` 与显著性衰减（自动记忆 60 天半衰期、下限 `0.35`；用户手改与明确偏好免衰减）。显著性权重同时作用于词项路径与语义路径（在 RRF 融合前对语义相似度同样乘以 `salienceWeight`）。注：`recordRecall` 仅在 `personalContext` 实际注入当轮请求时计入显著性，若因上下文预算不足被省略则不计入召回次数。
@@ -39,14 +42,14 @@ PageWise 的研究记忆旨在清晰区分三件事：**「我收集了什么」
 - **安全写入与撤销**：模型可精炼、合并重复项、关联同题或并列冲突（容错解析 Markdown JSON 围栏），通过来源代次与修订校验后原子写入 SQLite 的 `memory_sleep` 表，立即供双入口助理复用（`effectiveSleepMemory`）。每个关联组的失效边界精确绑定到组内成员而非整批输入，避免修改无关记忆导致连坐失效；批次调度采用 `lastReviewedScope` 轮询游标防止大书库下小字典序书架长期饥饿其他书架；批次锚点召回按单条改变项分别查询语义近邻并 RRF 融合。完整保留原记录溯源、上一版整理快照与当次 `lastSupersededPairs`，在「设置 → 研究记忆」点击「撤销上次整理」时同步回滚派生关联与主库 `invalidAt`/`supersededBy`，令被替代旧记忆立即重新可召回；手动修订与明确偏好受保护。
 - **隐式阅读反馈与程序性自进化闭环（`ImplicitFeedbackEngine` & `AgentProceduralMemory`）**：参考 Reflexion、Reflexio、GEPA、Letta 与 LangMem 思路并适配本地单机约束，所有信号存放在 `DerivedIndexes/implicit_feedback.json` 与 `DerivedIndexes/procedural_memory.json`，由 `ReaderModel` 串行持久化链与 actor 内部原子落盘协同保护（消除并发快照覆盖竞态），全程隐式维护不向用户暴露额外配置或 Diff：
   - **检索、精读与图谱偏好隔离（冷启动全局回退）**：五色维度（`scopedDimensions`）、词项/语义点击偏好（`scopedRetrieval`）与图谱关系点击/忽略偏好（`scopedGraphRelations`）均带 30 天半衰期衰减，冷启动书架样本不足时优雅回退至全局先验，积累足够信号后按书架隔离，动态调节混合检索 RRF 与知识图谱 PPR 边权重（`[0.75, 1.35]`）；书库搜索框与双入口助理结果卡/引用点击均回流信号。
-  - **L1 严格归因与静态词表 Allowlist**：通过强类型 `AgentToolErrorKind`（`schemaInvalid`/`unregisteredID`/`singleCallViolation`/`preconditionMissing`，自动排除 `transientNetwork`/`policyDenied`）与静态 Allowlist（`AgentClient.knownToolNames` 及 `note_review`/`answer_focus`/`semantic_graph`）双重校验采集信号，并按 `kind|scope|target|errorKind` 精细分桶防不同错误互盖；双入口助理、`NoteReview` 与语义图谱抽取均接入双向埋点。
-  - **L2 跨轮次晋升、确定性反思规则、延迟归因与精准因果隔离**：同一教训须同时满足衰减权重 `>= 1.8` 且跨至少 `2` 个独立轮次（`distinctTurnIDs`）才晋升；跨轮复现的 `.toolValidationError` 由确定性反思器（`reflectToolValidationRule`）自动合成条件-动作短规则并经 NFKC + 零宽/不可见字符剥离 + 精准注入模式过滤（`sanitizeRuleText`，防零宽绕过且不误杀学术词）写入 `ruleText`；注入后效用验证采用**因果分区 + 延迟归因**——工具级 Lesson 仅在本轮实际调用过对应 `target` 工具时结算（未调用工具零连坐、零白嫖），对话级 Lesson（`answer_focus`）挂起至下一轮由用户后续行为（重试/不满 vs 正常新问题）结算，确保有害规则连续引发 2 次重试即触发 `isEffective == false` 自动淘汰；正向衰减采用平滑系数 `0.78` 并同步衰减 `global` 与书架作用域，防止震荡与全局旧教训卡死；`NoteReviewCursor` 持久化 `confirmedAIRevisionIDs`（上限 256）保证跨重启幂等，跨多书架批次按全部涉及书架联合查询 `noteReviewHint(shelfIDs:)`。
+  - **L1 严格归因与静态词表 Allowlist**：通过强类型 `AgentToolErrorKind`（`schemaInvalid`/`unregisteredID`/`singleCallViolation`/`preconditionMissing`，自动排除 `transientNetwork`/`policyDenied`）与静态 Allowlist（`AgentClient.knownToolNames` 及 `note_review`/`answer_focus`/`semantic_graph`）双重校验采集信号，并按 `kind|scope|target|errorKind` 精细分桶防不同错误互盖；网络、取消和策略拒绝不参与奖惩。
+  - **L2 跨轮次晋升、确定性反思规则、延迟归因与精准因果隔离**：同一教训须同时满足衰减权重 `>= 1.8` 且跨至少 `2` 个独立轮次（`distinctTurnIDs`）才晋升；跨轮复现的 `.toolValidationError` 由确定性反思器（`reflectToolValidationRule`）自动合成条件-动作短规则并经 NFKC + 零宽/不可见字符剥离 + 精准注入模式过滤（`sanitizeRuleText`，防零宽绕过且不误杀学术词）写入 `ruleText`；注入后效用验证采用**因果分区 + 延迟归因**——工具级 Lesson 仅在本轮实际调用过对应 `target` 工具时结算（未调用工具零连坐、零白嫖），对话级 Lesson（`answer_focus`）挂起至下一轮由用户后续行为（明确重试或不满产生负反馈，普通新问题中性）结算，确保有害规则连续引发 2 次重试即触发 `isEffective == false` 自动淘汰；正向衰减采用平滑系数 `0.78` 并同步衰减 `global` 与书架作用域，防止震荡与全局旧教训卡死；静默修订由当前作者判断撤回，旧游标的确认列表不再参与学习，未撤回不计作认可。跨多书架批次按全部涉及书架联合查询 `noteReviewHint(shelfIDs:)`。
   - **L3 影子执行提示、防跨轮泄露与后台审阅闭环**：`runtimeHint` 先排除非对话提示（如 `.semanticGraphDismissed`）再取 Top-3，优先输出安全校验后的反思规则并平滑回退按 `errorKind` 区分的默认提示；对话侧仅注入临时 `personalContext`、`NoteReview` 侧经 `noteReviewHint(shelfIDs:)`、`extractSemanticGraphClaims` 侧经 `semanticGraphHint` 注入上下文，`AgentLoopRunner` 在跨轮前差量剥离已退役或与当前活跃提示不匹配的旧 `（隐式执行经验：...）` 同时保持 `_system_budget` 与静态 `System Prompt` 前缀逐字节稳定以命中 KV Prefix Cache。
 
 ### 静默笔记整理（`NoteReview`）
 - **触发条件**：默认关闭，开启后可按 30 分钟至 1 天的间隔在空闲时运行，也可在设置页手动触发；与 `MemorySleep` 互斥。
-- **保守修订**：通过 `NoteReviewCursor` 分页扫描有变化的笔记（每批最多 8 条目标、每条最多 4 个 E5/词项近邻，输入约 6,000 tokens、输出上限 800 tokens），按相似 / 冲突 / 重复 / 范围不同组织紧凑关系图。
-- **防大幅改写与可回退**：提示词限制仅做局部补充，程序结合 `CollectionDifference` 校验并拒绝大幅重写；新正文直接追加为新修订并保留旧版本历史，写入 `backgroundSources`。阅读器「笔记」侧栏支持查看修订历史并一键恢复至读者原版或其他历史版本。Obsidian 仍只在用户主动导出时更新。
+- **保守修订**：通过 `NoteReviewCursor` 分页扫描有变化的笔记（每批最多 8 条目标、每条最多 4 个 E5/词项近邻，目标片段最多 900 字、近邻摘录最多 120 字，按目标数请求 1,200–3,200 个输出 token，再受模型上限约束），按相似 / 冲突 / 重复 / 范围不同组织紧凑关系图。
+- **防大幅改写与可回退**：提示词限制仅做局部补充，程序结合 `CollectionDifference` 校验并拒绝大幅重写；仅接受本批唯一目标 ID、原始版本和来源仍有效的局部替换，未发送的后缀由本地保留。新正文追加为新修订并保留旧版本历史，写入 `backgroundSources`。阅读器「笔记」侧栏支持查看修订历史并一键恢复至读者原版或其他历史版本。Obsidian 仍只在用户主动导出时更新。
 
 ---
 

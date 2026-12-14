@@ -61,6 +61,24 @@ public struct ReadingNote: Identifiable, Codable, Sendable, Equatable {
     public var deletedAt: Date?
     /// Previous versions, newest last. Nil on notes that have never been revised by the agent.
     public var revisions: [Revision]?
+    /// Legacy records lack the current author. Never infer consent from a historical snapshot.
+    public var revisionAuthor: Revision.Author?
+    public var currentAuthor: Revision.Author { revisionAuthor ?? (backgroundSources == nil ? .reader : .ai) }
+
+    public mutating func applyReaderEdit(_ text: String, at date: Date = Date()) {
+        markdown = text
+        modifiedAt = date
+        revisionAuthor = .reader
+    }
+
+    private mutating func archiveCurrent() {
+        var history = revisions ?? []
+        history.append(
+            Revision(
+                markdown: markdown, modifiedAt: modifiedAt, author: currentAuthor,
+                backgroundSources: backgroundSources))
+        revisions = Array(history.suffix(20))
+    }
     public init(id: UUID = UUID(), paperID: UUID, contentVersion: String, anchors: [NoteAnchor], markdown: String) {
         self.id = id
         self.paperID = paperID
@@ -78,13 +96,8 @@ public struct ReadingNote: Identifiable, Codable, Sendable, Equatable {
         _ replacement: String, at date: Date = Date(), sources: ChatSourceVersions? = nil
     ) -> Bool {
         guard deletedAt == nil, replacement != markdown else { return false }
-        var history = revisions ?? []
-        history.append(
-            Revision(
-                markdown: markdown, modifiedAt: modifiedAt,
-                author: backgroundSources == nil ? .reader : .ai, backgroundSources: backgroundSources))
-        if history.count > 20 { history.removeFirst(history.count - 20) }
-        revisions = history
+        archiveCurrent()
+        revisionAuthor = .ai
         markdown = replacement
         modifiedAt = date
         backgroundSources = sources
@@ -97,16 +110,11 @@ public struct ReadingNote: Identifiable, Codable, Sendable, Equatable {
         guard deletedAt == nil, let target = revisions?.first(where: { $0.id == revisionID }),
             target.markdown != markdown
         else { return false }
-        var history = revisions ?? []
-        history.append(
-            Revision(
-                markdown: markdown, modifiedAt: modifiedAt,
-                author: backgroundSources == nil ? .reader : .ai, backgroundSources: backgroundSources))
-        if history.count > 20 { history.removeFirst(history.count - 20) }
-        revisions = history
+        archiveCurrent()
+        revisionAuthor = target.author
         markdown = target.markdown
         modifiedAt = date
-        backgroundSources = target.author == .reader ? nil : target.backgroundSources
+        backgroundSources = target.backgroundSources
         return true
     }
 }

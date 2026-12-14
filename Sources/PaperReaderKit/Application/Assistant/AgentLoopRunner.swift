@@ -213,7 +213,10 @@ public enum AgentLoopRunner {
                 repeatCounts[signature, default: 0] += 1
             }
             let outcome: BatchOutcome
-            if pingPongDetected {
+            // Reject against the original batch before cache hits or stalled calls can hide a violation.
+            if AgentToolGroup.violatesSingleCallConstraint(calls) || AgentToolGroup.mixesConfirmation(calls) {
+                outcome = try await executeBatch(calls, current)
+            } else if pingPongDetected {
                 let blocked = calls.map { call in
                     AgentMessage(
                         role: "tool",

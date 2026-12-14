@@ -41,7 +41,11 @@ import Testing
                 noteID: note.id, modifiedAt: note.modifiedAt,
                 markdown: "Reader original. Cross-paper relation noted.")
         ])
-    let changed = try await reader.applyNoteReview(report)
+    let changed = try await reader.applyNoteReview(
+        report,
+        contexts: [
+            .init(noteID: note.id, title: "", modifiedAt: note.modifiedAt, markdown: note.markdown, relations: [])
+        ])
     #expect(changed == 1)
     note = try #require(reader.state.readingNotes.first)
     #expect(note.markdown.contains("Cross-paper relation"))
@@ -468,4 +472,36 @@ private struct DeterministicSemanticEncoder: SemanticTextEncoder {
         try await Task.sleep(for: .milliseconds(10))
     }
     #expect(probe.count == 1)
+}
+
+@Test @MainActor func noteReviewRejectsUnrequestedDuplicatesAndPreservesHiddenSuffix() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root)
+    await reader.load()
+    let prefix = String(repeating: "a", count: 900)
+    let a = ReadingNote(paperID: UUID(), contentVersion: "v", anchors: [], markdown: prefix + "不可删除")
+    let b = ReadingNote(paperID: a.paperID, contentVersion: "v", anchors: [], markdown: "参考")
+    reader.state.papers = [
+        Paper(
+            id: a.paperID, title: "A", digest: "a", originalPath: "a.pdf", pageCount: 1, blocks: [], warnings: [],
+            canReflow: false)
+    ]
+    reader.state.readingNotes = [a, b]
+    let target = NoteReviewInput.Target(
+        noteID: a.id, title: "", modifiedAt: a.modifiedAt, markdown: prefix,
+        relations: [
+            .init(noteID: b.id, title: "", modifiedAt: b.modifiedAt, kind: "similar", overlap: 2, excerpt: b.markdown)
+        ])
+    let revision = NoteReviewReport.Revision(noteID: a.id, modifiedAt: nil, markdown: prefix + "补充")
+    #expect(try await reader.applyNoteReview(.init(revisions: [revision, revision]), contexts: [target]) == 0)
+    let report = NoteReviewReport(revisions: [revision, .init(noteID: b.id, modifiedAt: nil, markdown: "参考修改")])
+    #expect(try await reader.applyNoteReview(report, contexts: [target]) == 1)
+    #expect(reader.state.readingNotes[0].markdown == prefix + "补充不可删除")
+    #expect(reader.state.readingNotes[1] == b)
+    let original = try #require(reader.state.readingNotes[0].revisions?.first)
+    #expect(await reader.restoreReadingNoteRevision(noteID: a.id, revisionID: original.id))
+    #expect(reader.state.readingNotes[0].currentAuthor == .reader)
+    #expect(reader.proceduralProfile.lessons.map(\.target) == ["note_review"])
+    await reader.flushDerivedProfiles()
 }

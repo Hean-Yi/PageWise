@@ -998,20 +998,12 @@ private func sseAnswer(_ text: String) throws -> String {
     #expect(readAfterT3.postInjectionFailures == 0)
 }
 
-@Test @MainActor func noteReviewCursorPersistsConfirmedAIRevisionsAcrossRestartAndMultiShelfBatchHitsHint()
+@Test @MainActor func passiveNoteReviewIsNeutralAcrossRestartAndMultiShelfBatchHitsHint()
     async throws
 {
-    // 1) Legacy JSON without confirmedAIRevisionIDs decodes cleanly, and cap bounds at 256.
-    let legacyJSON = #"{"date":0,"processedIDs":[]}"#
+    let legacyJSON = #"{"date":0,"processedIDs":[],"confirmedAIRevisionIDs":[]}"#
     let decodedLegacy = try JSONDecoder().decode(NoteReviewCursor.self, from: Data(legacyJSON.utf8))
-    #expect(decodedLegacy.confirmedAIRevisionIDs.isEmpty)
-    var boundedCursor = decodedLegacy
-    for _ in 0..<300 {
-        boundedCursor.markConfirmedAIRevision(UUID())
-    }
-    #expect(boundedCursor.confirmedAIRevisionIDs.count == NoteReviewCursor.maxConfirmedAIRevisionIDs)
-
-    // 2) Full NoteReviewSession restart idempotency + multi-shelf rollback hint delivery.
+    #expect(decodedLegacy.processedIDs.isEmpty)
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let shelfA = try Shelf(name: "ShelfA")
@@ -1070,7 +1062,7 @@ private func sseAnswer(_ text: String) throws -> String {
     let reviewBody = try #require(await captureTransport.recordedBodies.first)
     #expect(reviewBody.contains("隐式审阅提示"))
 
-    // Run 1 advances cursor past `past`; Run 2 confirms noteA's AI revision once and persists it to SQLite.
+    // A second scan without reader action must stay neutral.
     reader1.noteReview.reviewOverride = { _, _ in #"{"revisions":[]}"# }
     reader1.noteReview.run(reader: reader1, automatic: false, withModel: true)
     for _ in 0..<200 where reader1.noteReview.running { try await Task.sleep(for: .milliseconds(10)) }
@@ -1080,7 +1072,7 @@ private func sseAnswer(_ text: String) throws -> String {
     try await Task.sleep(for: .milliseconds(80))
     let weightAfterFirstConfirm = try #require(
         reader1.proceduralProfile.lessons.first { $0.kind == .noteRevisionRolledBack }?.weight)
-    #expect(weightAfterFirstConfirm < 3.0)
+    #expect(weightAfterFirstConfirm > 2.99)
 
     // Simulate app restart with a fresh ReaderModel on the same root.
     let reader2 = try ReaderModel(root: root, credentials: WorkflowCredentials())
@@ -1142,4 +1134,56 @@ private func sseAnswer(_ text: String) throws -> String {
     // Dynamic selected paper ID travels in the user message instead of mutating the system prompt.
     let user2 = requests[1].last { $0.role == "user" }?.content ?? ""
     #expect(user2.contains(paper.id.uuidString))
+}
+
+@Test @MainActor func agentFeedbackSurvivesReloadAndNeutralFailuresAreNotSuccess() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root)
+    await reader.load()
+    let agent = ReaderAgentBase(reader: reader)
+    for _ in 0..<2 {
+        reader.recordProceduralSignal(.toolValidationError, target: "search_library", errorKind: .schemaInvalid)
+    }
+    let ids = reader.proceduralProfile.promotedLessonIDs()
+    #expect(ids.count == 1)
+    var loop = ReaderAgentBase.TurnLoopState()
+    for error in [nil, .transientNetwork, .policyDenied] as [AgentToolErrorKind?] {
+        agent.recordToolInvocation(
+            toolName: "search_library", outcome: .failure(error), shelfID: nil, turnID: UUID(), loopState: &loop)
+    }
+    #expect(loop.succeeded.isEmpty && loop.failures.isEmpty)
+    await reader.flushDerivedProfiles()
+    #expect(await reader.proceduralMemory.load().promotedLessonIDs() == ids)
+    for _ in 0..<2 { reader.recordProceduralInjectionOutcome(lessonIDs: ids, succeeded: false) }
+    await reader.flushDerivedProfiles()
+    #expect(await AgentProceduralMemoryStore(root: root).load().lessons.isEmpty)
+    for q in ["不对称密码学", "作者有什么遗漏变量？", "不对齐问题", "incorrect classification rate"] {
+        #expect(!ReaderAgentBase.hasCorrectionOrDissatisfactionIntent(q))
+    }
+}
+
+@Test @MainActor func agentCacheCannotNormalizeAnIllegalMixedBatch() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    var settings = ModelSettings()
+    settings.model = "test"
+    try reader.saveSettings(settings, key: "test-only")
+    let client = ScriptedLibraryModel { _, round in
+        let search = AgentToolCall(id: "s\(round)", name: "search_library", arguments: #"{"query":"Atomic"}"#)
+        let ask = AgentToolCall(id: "ask", name: "ask_user", arguments: #"{"question":"Which?","options":["A","B"]}"#)
+        return round > 2
+            ? .init(role: "assistant", content: "done")
+            : .init(role: "assistant", toolCalls: round == 1 ? [search] : [search, ask])
+    }
+    let agent = LibraryAgent(reader: reader, client: client)
+    agent.send("查找 Atomic")
+    for _ in 0..<200 where agent.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+    let turn = try #require(agent.turns.last)
+    #expect(turn.activities.count == 3)
+    #expect(turn.activities.suffix(2).allSatisfy { $0.status == .failed })
+    #expect(turn.clarification == nil)
+    await reader.flushConversation()
 }

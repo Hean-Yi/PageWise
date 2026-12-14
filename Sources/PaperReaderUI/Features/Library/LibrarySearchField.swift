@@ -181,7 +181,7 @@ private struct LibrarySearchSuggestions: ViewModifier {
                     async let passageHits = try? model.paperSearchIndex.search(
                         request.query, papers: papers, limit: 4, lexicalWeight: lexW, semanticWeight: semW)
                     async let noteHits = try? model.readingNoteEvidence(
-                        query: request.query, shelfID: activeShelf, limit: 4)
+                        query: request.query, limit: 4)
                     let passages = (await passageHits ?? []).map { hit in
                         Evidence(
                             id: "passage-\(hit.paperID)-\(hit.sourcePage ?? 0)",
@@ -300,8 +300,6 @@ private struct LibrarySearchSuggestions: ViewModifier {
         let isNote = hit.readingNoteID != nil
         let badge = isNote ? "阅读笔记" : (hit.sourcePage.map { "原文第 \($0 + 1) 页" } ?? "正文段落")
         return Button {
-            model?.recordImplicitRetrievalClick(
-                matchedLexical: hit.matchedLexical, matchedSemantic: hit.matchedSemantic, paperID: hit.paperID)
             dismiss()
             onOpenEvidence?(hit)
         } label: {

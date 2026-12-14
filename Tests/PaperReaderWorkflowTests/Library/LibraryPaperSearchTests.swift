@@ -27,6 +27,7 @@ func paperSearchPrewarmsCommittedPDFPagesAcrossRestartAndForgetsDeletedPapers(do
     let modified = try cache.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     let reopened = try ReaderModel(root: root)
     await reopened.load()
+    await reopened.startupWarmup?.value
     await reopened.paperSearchWarmup.worker?.value
     #expect(await reopened.paperSearchIndex.indexedPaperIDs == [id])
     let hit = try #require(

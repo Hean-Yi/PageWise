@@ -57,6 +57,7 @@ import Testing
 
         let first = try ReaderModel(root: root, credentials: WorkflowCredentials())
         await first.load()
+        await first.startupWarmup?.value
         await first.abstractBackfill?.value
         try FileManager.default.removeItem(at: root.appendingPathComponent(paper.originalPath))
 

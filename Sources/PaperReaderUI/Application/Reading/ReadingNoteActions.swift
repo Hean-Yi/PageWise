@@ -70,13 +70,7 @@ extension ReaderModel {
             let index = state.readingNotes.firstIndex(where: { $0.id == id })
         else { return false }
         guard summary.markdown != markdown else { return true }
-        let continuingFromAIRevision = state.readingNotes[index].revisions?.last?.author == .ai
-        state.readingNotes[index].markdown = markdown
-        state.readingNotes[index].modifiedAt = Date()
-        if continuingFromAIRevision {
-            let shelfID = state.paperShelfIDs[state.readingNotes[index].paperID.uuidString]
-            recordProceduralPositiveOutcome(.noteRevisionRolledBack, shelfID: shelfID, target: "note_review")
-        }
+        state.readingNotes[index].applyReaderEdit(markdown)
         scheduleReadingNoteSave()
         return true
     }
@@ -100,13 +94,7 @@ extension ReaderModel {
                 state.readingNotes[index].deletedAt == nil
             else { return false }
             guard state.readingNotes[index].markdown != markdown else { return true }
-            let continuingFromAIRevision = state.readingNotes[index].revisions?.last?.author == .ai
-            state.readingNotes[index].markdown = markdown
-            state.readingNotes[index].modifiedAt = Date()
-            if continuingFromAIRevision {
-                let shelfID = state.paperShelfIDs[paper.id.uuidString]
-                recordProceduralPositiveOutcome(.noteRevisionRolledBack, shelfID: shelfID, target: "note_review")
-            }
+            state.readingNotes[index].applyReaderEdit(markdown)
             if let dimension = state.readingNotes[index].dimension {
                 recordImplicitDimension(dimension, event: .edited, paperID: paper.id)
             }

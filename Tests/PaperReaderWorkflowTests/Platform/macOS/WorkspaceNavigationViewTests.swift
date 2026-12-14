@@ -150,7 +150,11 @@
             repeat {
                 window.contentView?.layoutSubtreeIfNeeded()
                 views = descendants(of: host)
-                if views.contains(where: { reading ? $0 is PDFView : $0 is ShelfPreviewKeys.Monitor }) { break }
+                if views.contains(where: {
+                    reading ? ($0 as? PDFView)?.document?.pageCount == 2 : $0 is ShelfPreviewKeys.Monitor
+                }) {
+                    break
+                }
                 try await Task.sleep(for: .milliseconds(5))
             } while ContinuousClock.now < deadline
             let canvases = views.compactMap { $0 as? PDFView }

@@ -23,7 +23,7 @@ public struct PaperAssistantFailure: Equatable, Sendable {
 @MainActor @Observable
 public final class ReaderModel {
     public var state = LibraryState() { didSet { stateRevision &+= 1 } }
-    @ObservationIgnored private(set) var stateRevision: UInt64 = 0
+    private(set) var stateRevision: UInt64 = 0
     @ObservationIgnored var pendingWorkspaceUpdates: [String: PaperWorkspace] = [:]
     @ObservationIgnored private var paperIndexCache: (revision: UInt64, byID: [UUID: Paper])?
     @ObservationIgnored private var highlightsCache: (revision: UInt64, paperID: UUID?, items: [Highlight])?
@@ -31,7 +31,7 @@ public final class ReaderModel {
     @ObservationIgnored var bookmarksCache: (revision: UInt64, paperID: UUID?, items: [PageBookmark])?
     @ObservationIgnored private var derivedProfilePersistTask: Task<Void, Never>?
     @ObservationIgnored var knowledgeGraphFingerprintCache: (revision: UInt64, pending: Set<UUID>, fingerprint: String)?
-    @ObservationIgnored var lastPaperAssistantInjectedLessonIDs: [UUID] = []
+    @ObservationIgnored var pendingPaperFeedback: [UUID: (turn: UUID, shelf: UUID?, lessons: [UUID])] = [:]
     @ObservationIgnored public internal(set) var lastPaperAssistantStreamUsage: StreamUsage?
 
     func paper(byID id: UUID) -> Paper? {
@@ -362,6 +362,14 @@ public final class ReaderModel {
         }
     }
 
+    func flushDerivedProfiles() async { await derivedProfilePersistTask?.value }
+
+    private func persistProceduralProfile() {
+        let snapshot = proceduralProfile
+        let store = proceduralMemory
+        enqueueDerivedProfileWrite { await store.save(snapshot) }
+    }
+
     public func recordProceduralSignal(
         _ kind: AgentProceduralProfile.SignalKind, shelfID: UUID? = nil, target: String,
         errorKind: AgentToolErrorKind? = nil, turnID: UUID = UUID()
@@ -374,12 +382,7 @@ public final class ReaderModel {
                 kind, scopeKey: scope, target: target, errorKind: errorKind,
                 turnID: turnID, eventID: eventID, at: now) != nil
         else { return }
-        let store = proceduralMemory
-        enqueueDerivedProfileWrite {
-            await store.record(
-                kind, scopeKey: scope, target: target, errorKind: errorKind,
-                turnID: turnID, eventID: eventID, at: now)
-        }
+        persistProceduralProfile()
     }
 
     public func recordProceduralReflectedLesson(
@@ -394,12 +397,7 @@ public final class ReaderModel {
                 kind: kind, scopeKey: scope, target: target, errorKind: errorKind,
                 ruleText: ruleText, turnID: turnID, eventID: eventID, at: now) != nil
         else { return }
-        let store = proceduralMemory
-        enqueueDerivedProfileWrite {
-            await store.recordReflectedLesson(
-                kind: kind, scopeKey: scope, target: target, errorKind: errorKind,
-                ruleText: ruleText, turnID: turnID, eventID: eventID, at: now)
-        }
+        persistProceduralProfile()
     }
 
     public func recordProceduralPositiveOutcome(
@@ -410,10 +408,7 @@ public final class ReaderModel {
         else { return }
         let now = Date()
         proceduralProfile.recordPositiveOutcome(kind, scopeKey: scope, target: target, at: now)
-        let store = proceduralMemory
-        enqueueDerivedProfileWrite {
-            await store.recordPositiveOutcome(kind, scopeKey: scope, target: target, at: now)
-        }
+        persistProceduralProfile()
     }
 
     public func recordProceduralInjectionOutcome(lessonIDs: [UUID], succeeded: Bool) {
@@ -422,10 +417,7 @@ public final class ReaderModel {
         guard proceduralProfile.recordInjectionOutcome(lessonIDs: lessonIDs, succeeded: succeeded, at: now) else {
             return
         }
-        let store = proceduralMemory
-        enqueueDerivedProfileWrite {
-            await store.recordInjectionOutcome(lessonIDs: lessonIDs, succeeded: succeeded, at: now)
-        }
+        persistProceduralProfile()
     }
 
     public func resetImplicitFeedback() {
@@ -440,10 +432,26 @@ public final class ReaderModel {
         status = "已重置隐式阅读习惯"
     }
 
+    private(set) var conversation: [LibraryConversationTurn] = []
+    @ObservationIgnored private var conversationWrite: Task<Void, Never>?
+    @ObservationIgnored var startupWarmup: Task<Void, Never>?
+
+    func setConversation(_ turns: [LibraryConversationTurn]) {
+        conversation = turns
+        let previous = conversationWrite
+        conversationWrite = Task { [weak self, store] in
+            await previous?.value
+            do { try await store.saveConversation(turns) } catch { self?.message = "书库会话保存失败。" }
+        }
+    }
+
+    func flushConversation() async { await conversationWrite?.value }
+
     public func load() async {
         guard !loaded else { return }
         do {
             state = try await store.load()
+            do { conversation = try await store.loadConversation() } catch { message = "无法恢复书库会话，已保留原始记录。" }
             do {
                 try await store.recoverManagedFiles()
             } catch {
@@ -457,7 +465,7 @@ public final class ReaderModel {
             await noteReview.restoreCursor()
             researchBriefMaintenance.sourcesChanged()
             // Stagger secondary background warmups after the initial frame so startup stays responsive.
-            Task(priority: .utility) { [weak self] in
+            startupWarmup = Task(priority: .utility) { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                 guard let self, self.loaded else { return }
                 self.backfillLibraryAbstracts()

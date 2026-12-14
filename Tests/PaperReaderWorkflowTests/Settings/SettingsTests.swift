@@ -68,7 +68,7 @@ private actor ConnectionTransport: HTTPTransport {
         #expect(requests.count == 4)
         #expect(model.state.chats.last?.answer == "Answer [S1]")
         #expect(model.paper?.summary == "OK")
-        #expect(agent.turns.last?.answer == "Answer [S1]")
+        #expect(agent.turns.last?.answer == "Answer [未验证引用]")
         let endpoint = try settings.endpointURL()
         for request in requests {
             #expect(request.url == endpoint)

@@ -154,7 +154,8 @@
                 if (try? await js(script)) == true { return }
                 try await Task.sleep(for: .milliseconds(15))
             }
-            try #require(await js(script), "Native PDF palette: \(script)")
+            let matched = try await js(script)
+            try #require(matched, "Native PDF palette: \(script)")
         }
         try await waitForMenu(
             "const m=document.querySelector('#annotation-menu'); return m && !m.hidden && !m.querySelector('.swatch').disabled"

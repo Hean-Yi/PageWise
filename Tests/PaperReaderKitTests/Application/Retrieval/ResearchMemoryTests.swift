@@ -256,7 +256,11 @@ import Testing
     let index = ResearchMemory()
     let hits = try await index.relevant(to: "比较", state: state)
     #expect(hits.map(\.id) == [newer.id])
-    #expect(MemorySleepEdition.eligible(state).map(\.id) == [newer.id])
+    let records = MemorySleepEdition.eligible(state)
+    #expect(Set(records.map(\.id)) == [old.id, newer.id])
+    var edition = MemorySleepEdition()
+    try edition.reconcile(records)
+    #expect(await edition.batch(records, state: state).map(\.id) == [newer.id])
 
     // User-edited memories cannot be superseded automatically.
     var protected = newer

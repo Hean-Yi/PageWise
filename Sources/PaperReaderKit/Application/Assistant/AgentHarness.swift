@@ -42,6 +42,15 @@ public enum AgentToolGroup: String, CaseIterable, Sendable, Hashable {
         return calls.contains { singleCallOnlyTools.contains($0.function.name) }
     }
 
+    public static let confirmationTools: Set<String> = [
+        "prepare_delete_paper", "prepare_delete_shelf", "prepare_local_import",
+    ]
+
+    public static func mixesConfirmation(_ calls: [AgentToolCall]) -> Bool {
+        let names = Set(calls.map(\.function.name))
+        return !names.isDisjoint(with: confirmationTools) && !names.isSubset(of: confirmationTools)
+    }
+
     public var tools: Set<AgentToolName> {
         switch self {
         case .reading:
