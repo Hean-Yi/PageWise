@@ -1201,3 +1201,45 @@ private func hasIllegalToolToUserTransition(in messages: [AgentMessage]) -> Bool
     #expect(!turn2.answer.contains("[未验证引用]"))
     #expect(!turn2.answer.contains("VISION_ONLY_NOTE_MARKER"))
 }
+
+/// Separate libraries avoid prior answers or learned rules contaminating the opposite arm.
+/// This small alternating-order check cannot promote a rule.
+@Test(.enabled(if: liveSuiteEnabled))
+@MainActor func livePairedEvidenceFocus() async throws {
+    let config = try #require(LiveDeepSeekConfig.load())
+    for (index, value) in ["31.47", "82.53", "63.29"].enumerated() {
+        for treatment in (index.isMultiple(of: 2) ? [true, false] : [false, true]) {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let sentence = "In the Quartz study the measured gain was \(value) percent."
+            try writeLivePDF(text: sentence, to: root.appendingPathComponent("q.pdf"))
+            let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+            await reader.load()
+            try reader.saveSettings(config.modelSettings(), key: config.key)
+            reader.state.papers = [
+                Paper(
+                    title: "Quartz", digest: "quartz", originalPath: "q.pdf", pageCount: 1,
+                    blocks: [TextBlock(sourcePage: 0, text: sentence)], warnings: [], canReflow: true)
+            ]
+            if treatment {
+                for _ in 0..<2 { reader.recordProceduralSignal(.assistantRetried, target: "answer_focus") }
+            }
+            let agent = LibraryAgent(reader: reader)
+            agent.send("请在书库中查找 Quartz 论文的增益百分比，给出准确的数值和定位依据。")
+            for _ in 0..<240 where agent.isRunning { try await Task.sleep(for: .milliseconds(250)) }
+            defer { if agent.isRunning { agent.cancel() } }
+            let turn = try #require(agent.turns.last)
+            try #require(turn.error == nil)
+            let trace = try #require(agent.attempts.last)
+            #expect(!trace.lessonIDs.isEmpty == treatment)
+            #expect(turn.answer.contains(value))
+            #expect(trace.calls.contains { $0.outcome == .success })
+            print(
+                "LIVE_PAIR task=\(index) hint=\(treatment) cost=\(trace.tokens) ms=\(trace.milliseconds) value=\(turn.answer.contains(value))"
+            )
+            await reader.flushConversation()
+            await reader.flushDerivedProfiles()
+        }
+    }
+}

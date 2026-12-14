@@ -23,6 +23,7 @@ struct AgentRecommendationSeed: Sendable {
 struct AgentNoteRequest: Sendable {
     let id: UUID
     let instruction: String
+    var comparisonIDs: Set<UUID> = []
     let openedPaper: UUID?
     let target: UUID?
     let scope: DiscussionNoteScope?
@@ -434,6 +435,18 @@ extension LibraryAgent {
         }
         guard let firstPaperID = sources.first?.evidence.paperID else {
             throw ReaderError.message("一条阅读笔记至少需要一处已登记的论文原文。")
+        }
+        let covered = Set(sources.compactMap { $0.evidence.paperID })
+        guard request.comparisonIDs.isSubset(of: covered) else {
+            throw ReaderError.toolValidation(
+                .preconditionMissing,
+                "尚有指定论文缺少原文引文，请补读并为每篇提供可定位依据后再保存对比笔记。")
+        }
+        for source in sources {
+            let quote = source.quote.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !quote.isEmpty, source.evidence.text.contains(quote) else {
+                throw ReaderError.toolValidation(.preconditionMissing, "引文与已登记的原文不一致，请重新核对。")
+            }
         }
         let preferredHostID = request.target ?? request.openedPaper ?? firstPaperID
         let resolvedHostID =

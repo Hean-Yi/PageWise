@@ -269,7 +269,7 @@ public enum AgentLoopRunner {
                         let call = calls[originalIndex]
                         let message = batchResult.toolMessages[offset]
                         if AgentToolName.readOnlyNames.contains(call.function.name),
-                            Self.isCacheableToolResult(message.content)
+                            Self.toolReportedSuccess(message.content)
                         {
                             readOnlyCache[signatures[originalIndex]] = message
                         }
@@ -437,7 +437,7 @@ public enum AgentLoopRunner {
         return updated.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func isCacheableToolResult(_ raw: String?) -> Bool {
+    public static func toolReportedSuccess(_ raw: String?) -> Bool {
         guard let raw, !raw.isEmpty,
             let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
         else { return false }

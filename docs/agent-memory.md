@@ -44,7 +44,7 @@ PageWise 的研究记忆旨在清晰区分三件事：**「我收集了什么」
   - **检索、精读与图谱偏好隔离（冷启动全局回退）**：五色维度（`scopedDimensions`）、词项/语义点击偏好（`scopedRetrieval`）与图谱关系点击/忽略偏好（`scopedGraphRelations`）均带 30 天半衰期衰减，冷启动书架样本不足时优雅回退至全局先验，积累足够信号后按书架隔离，动态调节混合检索 RRF 与知识图谱 PPR 边权重（`[0.75, 1.35]`）；书库搜索框与双入口助理结果卡/引用点击均回流信号。
   - **L1 严格归因与静态词表 Allowlist**：通过强类型 `AgentToolErrorKind`（`schemaInvalid`/`unregisteredID`/`singleCallViolation`/`preconditionMissing`，自动排除 `transientNetwork`/`policyDenied`）与静态 Allowlist（`AgentClient.knownToolNames` 及 `note_review`/`answer_focus`/`semantic_graph`）双重校验采集信号，并按 `kind|scope|target|errorKind` 精细分桶防不同错误互盖；网络、取消和策略拒绝不参与奖惩。
   - **L2 跨轮次晋升、确定性反思规则、延迟归因与精准因果隔离**：同一教训须同时满足衰减权重 `>= 1.8` 且跨至少 `2` 个独立轮次（`distinctTurnIDs`）才晋升；跨轮复现的 `.toolValidationError` 由确定性反思器（`reflectToolValidationRule`）自动合成条件-动作短规则并经 NFKC + 零宽/不可见字符剥离 + 精准注入模式过滤（`sanitizeRuleText`，防零宽绕过且不误杀学术词）写入 `ruleText`；注入后效用验证采用**因果分区 + 延迟归因**——工具级 Lesson 仅在本轮实际调用过对应 `target` 工具时结算（未调用工具零连坐、零白嫖），对话级 Lesson（`answer_focus`）挂起至下一轮由用户后续行为（明确重试或不满产生负反馈，普通新问题中性）结算，确保有害规则连续引发 2 次重试即触发 `isEffective == false` 自动淘汰；正向衰减采用平滑系数 `0.78` 并同步衰减 `global` 与书架作用域，防止震荡与全局旧教训卡死；静默修订由当前作者判断撤回，旧游标的确认列表不再参与学习，未撤回不计作认可。跨多书架批次按全部涉及书架联合查询 `noteReviewHint(shelfIDs:)`。
-  - **L3 影子执行提示、防跨轮泄露与后台审阅闭环**：`runtimeHint` 先排除非对话提示（如 `.semanticGraphDismissed`）再取 Top-3，优先输出安全校验后的反思规则并平滑回退按 `errorKind` 区分的默认提示；对话侧仅注入临时 `personalContext`、`NoteReview` 侧经 `noteReviewHint(shelfIDs:)`、`extractSemanticGraphClaims` 侧经 `semanticGraphHint` 注入上下文，`AgentLoopRunner` 在跨轮前差量剥离已退役或与当前活跃提示不匹配的旧 `（隐式执行经验：...）` 同时保持 `_system_budget` 与静态 `System Prompt` 前缀逐字节稳定以命中 KV Prefix Cache。
+  - **L3 影子执行提示、防跨轮泄露与后台审阅闭环**：`runtimeHint` 先排除非对话提示（如 `.semanticGraphDismissed`）再取 Top-3，仅对通过成对评测且复核安全的已批准反思规则启用新文本并平滑回退按 `errorKind` 区分的默认提示；对话侧仅注入临时 `personalContext`、`NoteReview` 侧经 `noteReviewHint(shelfIDs:)`、`extractSemanticGraphClaims` 侧经 `semanticGraphHint` 注入上下文，`AgentLoopRunner` 在跨轮前差量剥离已退役或与当前活跃提示不匹配的旧 `（隐式执行经验：...）` 同时保持 `_system_budget` 与静态 `System Prompt` 前缀逐字节稳定以命中 KV Prefix Cache。
 
 ### 静默笔记整理（`NoteReview`）
 - **触发条件**：默认关闭，开启后可按 30 分钟至 1 天的间隔在空闲时运行，也可在设置页手动触发；与 `MemorySleep` 互斥。
@@ -113,6 +113,10 @@ swift test --filter measureInstalledSemanticRetrieval
 ## 6. 后续规划与评测门槛
 
 ### 已落地的评测底座
+
+- 两个助理共用 `AgentAttempt`。单个实例在内存中至多保留 64 次尝试，只记录随机标识、配置指纹、时间、轮数、服务报告的 token 数、教训 ID、实际执行的工具名与结构化结果。不记录提示、推理文本、工具参数和原文。缓存复用不计作执行。中断或中性失败不奖励，同工具在同轮失败后成功也不直接奖励。
+- 反思文本先进入候选，保留原有内置提示。内部评测接口按同一配置与候选文本核对至少 100 个唯一任务的成对分数。成功率提升至少 5 个百分点或失败数相对下降至少 20%，候选安全违规为零、原有可溯源任务不退步且 token 总数不超过基线 110%，才允许启用；保留上一个已批准文本供回退。模型没有评分或批准权限。当前无自动评分服务，未取得独立真实对照结果的候选保持不启用。配置改变时清空派生教训，不变更研究记忆。
+- 离线脚本覆盖 25 个查询词和 4 类工具轨迹，另有 100 对正反反馈句。真实对照冒烟使用三个合成数值与交替顺序，无法替代独立盲评。
 - **离线 HTTP Cassette 回放与轨迹评测**：[AgentHarnessSupport.swift](../Tests/PaperReaderWorkflowTests/Support/AgentHarnessSupport.swift) 与 [AgentTrajectoryEvalTests.swift](../Tests/PaperReaderWorkflowTests/Assistant/AgentTrajectoryEvalTests.swift) 支持脱敏录制/离线回放，自动化断言 Prompt Cache 前缀逐字节稳定、过期 `expected_revision` 拒绝、用户手改保护、正文内 Prompt Injection 防御与伪造引文清洗。
 
 ### 后续规划项（尚未实现）

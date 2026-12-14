@@ -4,7 +4,7 @@ import Foundation
 extension ModelSettings {
     /// Configuration identity only. Never hash or serialize the actual credential.
     public var agentProfileID: String {
-        SHA256.hex([baseURL, model, credentialID ?? ""].joined(separator: "\u{0}"))
+        SHA256.hex([baseURL, model, fastModel ?? "", credentialID ?? ""].joined(separator: "\u{0}"))
     }
 }
 

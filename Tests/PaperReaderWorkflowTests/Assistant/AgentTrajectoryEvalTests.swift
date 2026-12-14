@@ -1187,3 +1187,65 @@ private func sseAnswer(_ text: String) throws -> String {
     #expect(turn.clarification == nil)
     await reader.flushConversation()
 }
+
+/// Twenty-five fixtures exercise four tool outcomes in an actual harness, with model calls replaced by a local script.
+@Test @MainActor func agentBenchmarkReplays100ToolTrajectories() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root, credentials: WorkflowCredentials())
+    await reader.load()
+    var config = ModelSettings()
+    config.model = "offline"
+    try reader.saveSettings(config, key: "test-only")
+    let topics = [
+        "抽样", "消融", "数据泄漏", "正则化", "置信区间", "方差", "贝叶斯", "梯度", "因果", "蒸馏", "注意力", "过拟合", "复现",
+        "retrieval", "coverage", "training", "test", "bounds", "cost", "throughput", "cache", "alignment", "recall",
+        "precision", "latency",
+    ]
+    var completed = Set<UUID>()
+    for topic in topics {
+        for variant in 0..<4 {
+            let model = ScriptedLibraryModel { _, round in
+                let query = AgentToolCall(
+                    id: "s\(round)", name: "search_library", arguments: "{\"query\":\"\(topic)\"}")
+                let ask = AgentToolCall(
+                    id: "ask", name: "ask_user", arguments: #"{"question":"Which?","options":["A","B"]}"#)
+                switch (variant, round) {
+                case (0, 1), (1, 1), (2, 1), (2, 2): return .init(role: "assistant", toolCalls: [query])
+                case (1, 2): return .init(role: "assistant", toolCalls: [query, ask])
+                case (3, 1):
+                    return .init(
+                        role: "assistant", toolCalls: [.init(id: "invalid", name: "read_paper", arguments: "{}")])
+                default: return .init(role: "assistant", content: "没有足够的可核验资料。")
+                }
+            }
+            let agent = LibraryAgent(reader: reader, client: model)
+            agent.send("Search: " + topic)
+            for _ in 0..<200 where agent.isRunning { try await Task.sleep(for: .milliseconds(5)) }
+            let trace = try #require(agent.attempts.last)
+            completed.insert(trace.id)
+            #expect(trace.rounds == (variant == 1 || variant == 2 ? 3 : 2))
+            #expect(trace.calls.count == (variant == 1 ? 3 : 1))
+            #expect(trace.calls.filter { $0.outcome == .success }.count == (variant == 3 ? 0 : 1))
+            #expect(agent.turns.last?.clarification == nil)
+            #expect(reader.state.readingNotes.isEmpty)
+        }
+    }
+    #expect(completed.count == 100)
+    await reader.flushConversation()
+    await reader.flushDerivedProfiles()
+}
+
+@Test @MainActor func scholarlyQuestionsDoNotImplyDissatisfaction() {
+    let subjects = [
+        "不对称分布", "遗漏变量", "不对齐问题", "incorrect predictions", "missing data", "偏题率", "wrong labels", "漏了哪些变量", "不准确的估计",
+        "不完整数据",
+    ]
+    let questions = ["如何定义", "请解释", "如何测量", "论文是否讨论", "作者如何排除", "比较", "评估", "请查找", "举例说明", "实验如何处理"]
+    for subject in subjects {
+        for question in questions {
+            #expect(!ReaderAgentBase.hasCorrectionOrDissatisfactionIntent(question + subject + "？"))
+            #expect(ReaderAgentBase.hasCorrectionOrDissatisfactionIntent("你的回答不对，请重新回答：" + question + subject))
+        }
+    }
+}

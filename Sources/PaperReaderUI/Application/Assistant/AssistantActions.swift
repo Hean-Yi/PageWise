@@ -448,7 +448,7 @@ extension ReaderModel {
                         switch outcome {
                         case .cancelled: result = .cancelled
                         case .error(_, let kind): result = .failure(kind)
-                        default: result = .success
+                        default: result = AgentLoopRunner.toolReportedSuccess(reply) ? .success : .failure(nil)
                         }
                         agent.recordToolInvocation(
                             toolName: call.function.name, outcome: result, shelfID: shelfID,

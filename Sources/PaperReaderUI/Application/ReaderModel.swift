@@ -364,6 +364,20 @@ public final class ReaderModel {
 
     func flushDerivedProfiles() async { await derivedProfilePersistTask?.value }
 
+    /// Internal evaluation entry point. The model and its tool dispatcher cannot submit scores.
+    func applyPolicyEvaluation(lessonID: UUID, text: String, profile: String, evaluation: AgentPolicyEvaluation) -> Bool
+    {
+        guard proceduralProfile.evaluateCandidate(id: lessonID, text: text, profile: profile, evaluation: evaluation)
+        else { return false }
+        persistProceduralProfile()
+        return true
+    }
+
+    func rollBackPolicy(_ id: UUID) {
+        proceduralProfile.rollBackRule(id)
+        persistProceduralProfile()
+    }
+
     private func persistProceduralProfile() {
         let snapshot = proceduralProfile
         let store = proceduralMemory
@@ -423,6 +437,7 @@ public final class ReaderModel {
     public func resetImplicitFeedback() {
         implicitFeedbackProfile = ImplicitFeedbackProfile()
         proceduralProfile = AgentProceduralProfile()
+        proceduralProfile.selectProfile(modelSettings.agentProfileID)
         let feedbackStore = implicitFeedback
         let procStore = proceduralMemory
         enqueueDerivedProfileWrite {
@@ -460,6 +475,7 @@ public final class ReaderModel {
             if let folder = try? await vault.directory() { vaultName = folder.lastPathComponent }
             implicitFeedbackProfile = await implicitFeedback.load()
             proceduralProfile = await proceduralMemory.load()
+            proceduralProfile.selectProfile(modelSettings.agentProfileID)
             loaded = true
             await memorySleep.restore()
             await noteReview.restoreCursor()
@@ -960,6 +976,11 @@ public final class ReaderModel {
         let changed = modelSettings != result.settings || removeKey || key?.isEmpty == false
         let previous = modelSettings
         modelSettings = result.settings
+        if previous.agentProfileID != modelSettings.agentProfileID {
+            proceduralProfile.selectProfile(modelSettings.agentProfileID)
+            pendingPaperFeedback.removeAll()
+            persistProceduralProfile()
+        }
         if usesLocalModelKey(for: result.settings) {
             hasConfiguredModelCredential = true
         } else if let stored = result.settings.hasStoredCredential {

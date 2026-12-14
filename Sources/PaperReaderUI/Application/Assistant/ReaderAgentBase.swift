@@ -43,14 +43,14 @@ open class ReaderAgentBase {
 
     struct TurnLoopState {
         var succeeded: Set<String> = []
+        var unsuccessful: Set<String> = []
+        var scopes: [String: UUID] = [:]
         var failures: [String: Set<AgentToolErrorKind>] = [:]
     }
 
-    enum ToolExecutionOutcome {
-        case success
-        case failure(AgentToolErrorKind?)
-        case cancelled
-    }
+    typealias ToolExecutionOutcome = AgentAttempt.Outcome
+    public private(set) var attempts: [AgentAttempt] = []
+    private var attempt: AgentAttempt?
 
     public unowned let reader: ReaderModel
     public private(set) var lastStreamUsage: StreamUsage?
@@ -93,64 +93,78 @@ open class ReaderAgentBase {
         },
         onFinalAnswer: @MainActor @Sendable (String, AgentMessage, [AgentMessage], [[AgentMessage]]) throws -> Void
     ) async throws -> [UUID] {
+        attempt = AgentAttempt(settings: settings)
+        var completion = AgentAttempt.Completion.interrupted
+        defer {
+            if var trace = attempt {
+                trace.finish(Task.isCancelled ? .cancelled : completion)
+                attempts = Array(attempts.suffix(63)) + [trace]
+                attempt = nil
+            }
+        }
         var textCadence = AssistantDraftCadence()
         var reasoningCadence = AssistantDraftCadence()
         var (didIncludePersonal, didRecordRecall) = (false, false)
         var injectedLessonIDs: [UUID] = []
         var loopState = TurnLoopState()
-        do {
-            try await AgentLoopRunner.run(
-                client: client, settings: settings, key: key, limits: limits,
-                instructions: instructions, userQuestion: userQuestion, personalContext: personalContext,
-                priorHistory: priorHistory, availableTools: { @MainActor in availableTools() },
-                beforeRequest: { @MainActor in
-                    try validateContext()
-                    textCadence = AssistantDraftCadence()
-                    reasoningCadence = AssistantDraftCadence()
-                    onRoundStart()
-                },
-                onPersonalContextIncluded: { @MainActor in
-                    guard !personalContext.isEmpty else { return }
-                    if !didIncludePersonal {
-                        didIncludePersonal = true
-                        onFirstPersonalContext()
-                        injectedLessonIDs = promotedLessonIDs
+        try await AgentLoopRunner.run(
+            client: client, settings: settings, key: key, limits: limits,
+            instructions: instructions, userQuestion: userQuestion, personalContext: personalContext,
+            priorHistory: priorHistory, availableTools: { @MainActor in availableTools() },
+            beforeRequest: { @MainActor in
+                try validateContext()
+                textCadence = AssistantDraftCadence()
+                reasoningCadence = AssistantDraftCadence()
+                self.attempt?.request()
+                onRoundStart()
+            },
+            onPersonalContextIncluded: { @MainActor in
+                guard !personalContext.isEmpty else { return }
+                if !didIncludePersonal {
+                    didIncludePersonal = true
+                    onFirstPersonalContext()
+                    injectedLessonIDs = promotedLessonIDs
+                    self.attempt?.include(promotedLessonIDs)
+                }
+                try validateContext()
+                onAfterPersonalContext()
+                if !didRecordRecall {
+                    let ids = recalledMemoryIDs()
+                    if !ids.isEmpty {
+                        didRecordRecall = true
+                        self.reader.recordMemoryRecall(ids)
                     }
-                    try validateContext()
-                    onAfterPersonalContext()
-                    if !didRecordRecall {
-                        let ids = recalledMemoryIDs()
-                        if !ids.isEmpty {
-                            didRecordRecall = true
-                            self.reader.recordMemoryRecall(ids)
-                        }
-                    }
-                },
-                onPartialText: { text in
-                    try Task.checkCancellation()
-                    if textCadence.shouldPublish(text) { try onDraftText(text) }
-                },
-                onPartialReasoning: { thought in
-                    try Task.checkCancellation()
-                    if reasoningCadence.shouldPublish(thought) { onDraftReasoning(thought) }
-                },
-                onBudgetExceeded: { @MainActor in onBudgetExceeded() },
-                onUsage: { @MainActor usage in
-                    self.recordStreamUsage(usage)
-                    onUsage?(usage)
-                },
-                onAssistantResponse: { @MainActor response, isToolRound in
-                    try onAssistantResponse(response, isToolRound)
-                },
-                executeBatch: { @MainActor calls, current in try await executeBatch(calls, current, &loopState) },
-                onCheckpoint: { @MainActor current, prior, system in try onCheckpoint(current, prior, system) },
-                onFinalAnswer: { @MainActor response, system, current, prior in
-                    guard let text = response.content?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
-                    else { throw ReaderError.message("模型没有返回完整回答。") }
-                    try onFinalAnswer(text, system, current, prior)
-                })
-        } catch {
-            throw error
+                }
+            },
+            onPartialText: { text in
+                try Task.checkCancellation()
+                if textCadence.shouldPublish(text) { try onDraftText(text) }
+            },
+            onPartialReasoning: { thought in
+                try Task.checkCancellation()
+                if reasoningCadence.shouldPublish(thought) { onDraftReasoning(thought) }
+            },
+            onBudgetExceeded: { @MainActor in onBudgetExceeded() },
+            onUsage: { @MainActor usage in
+                self.attempt?.consume(usage)
+                self.recordStreamUsage(usage)
+                onUsage?(usage)
+            },
+            onAssistantResponse: { @MainActor response, isToolRound in
+                try onAssistantResponse(response, isToolRound)
+            },
+            executeBatch: { @MainActor calls, current in try await executeBatch(calls, current, &loopState) },
+            onCheckpoint: { @MainActor current, prior, system in try onCheckpoint(current, prior, system) },
+            onFinalAnswer: { @MainActor response, system, current, prior in
+                guard let text = response.content?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
+                else { throw ReaderError.message("模型没有返回完整回答。") }
+                try onFinalAnswer(text, system, current, prior)
+                completion = loopState.unsuccessful.isSubset(of: loopState.succeeded) ? .answered : .incomplete
+            })
+        if completion == .interrupted { completion = .awaitingOrApplied }
+        guard settings.agentProfileID == reader.modelSettings.agentProfileID else { return [] }
+        for tool in loopState.succeeded.subtracting(loopState.unsuccessful) {
+            reader.recordProceduralPositiveOutcome(.toolValidationError, shelfID: loopState.scopes[tool], target: tool)
         }
         let partition = reader.proceduralProfile.partitionDialogLessonIDs(injectedLessonIDs)
         for (tool, ids) in partition.toolLessonsByTarget {
@@ -159,7 +173,7 @@ open class ReaderAgentBase {
                     ids.contains($0.id) && ($0.errorKind.map(errors.contains) ?? true)
                 }
                 reportProceduralInjectionOutcome(lessonIDs: failed.map(\.id), succeeded: false)
-            } else if loopState.succeeded.contains(tool) {
+            } else if loopState.succeeded.contains(tool), !loopState.unsuccessful.contains(tool) {
                 reportProceduralInjectionOutcome(lessonIDs: ids, succeeded: true)
             }
         }
@@ -292,13 +306,15 @@ open class ReaderAgentBase {
         toolName: String, outcome: ToolExecutionOutcome, shelfID: UUID?, turnID: UUID,
         loopState: inout TurnLoopState
     ) {
+        attempt?.record(toolName, outcome: outcome)
+        if let attempt, attempt.profile != reader.modelSettings.agentProfileID { return }
         switch outcome {
-        case .cancelled: return
+        case .cancelled: loopState.unsuccessful.insert(toolName)
         case .success:
-            if loopState.failures[toolName] == nil, loopState.succeeded.insert(toolName).inserted {
-                reader.recordProceduralPositiveOutcome(.toolValidationError, shelfID: shelfID, target: toolName)
-            }
+            loopState.succeeded.insert(toolName)
+            loopState.scopes[toolName] = shelfID
         case .failure(let kind):
+            loopState.unsuccessful.insert(toolName)
             guard let errorKind = kind, errorKind.isAgentAttributable,
                 loopState.failures[toolName, default: []].insert(errorKind).inserted
             else { return }
@@ -337,7 +353,7 @@ open class ReaderAgentBase {
 
     private static let dissatisfactionOrCorrectionRegex = try! NSRegularExpression(
         pattern:
-            #"(?i)(?:你的|刚才的|上次的|上一个)?(?:回答|答案|回复|解释|引用)(?:有误|不对|错了|不准确|不完整|偏题)|^(?:还是)?不对(?:[，。！,!\s]|$)|答非所问|(?:请|^)(?:重新回答|重答|再试一次)|你(?:漏了|遗漏了|没回答|搞错了)|\b(?:your (?:answer|response) (?:is |was )?(?:wrong|incorrect|inaccurate)|try again|you missed)\b"#
+            #"(?i)(?:^|你的|刚才的|上次的|上一个)(?:回答|答案|回复|解释|引用)(?:有误|不对|错了|不准确|不完整|偏题)(?=[，。！？,!?、\s]|$)|^(?:还是)?不对(?:[，。！,!\s]|$)|答非所问|(?:请|^)(?:重新回答|重答|再试一次)|你(?:漏了|遗漏了|没回答|搞错了)|\b(?:your (?:answer|response) (?:is |was )?(?:wrong|incorrect|inaccurate)|try again|you missed)\b"#
     )
 
     static func hasCorrectionOrDissatisfactionIntent(_ question: String) -> Bool {

@@ -41,6 +41,10 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         /// Optional condition-action short rule distilled during idle reflection (`<= 90` chars,
         /// safety-filtered on both write and read).
         public var ruleText: String?
+        /// A nil version is a shadow candidate. Only reviewed rules can override the built-in hints.
+        public var approvedVersion: Int?
+        public var priorRule: String?
+        public var approvedRule: String?
         public var injectedCount: Int
         public var postInjectionFailures: Int
         public var postInjectionSuccesses: Int
@@ -72,6 +76,7 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
 
         private enum CodingKeys: String, CodingKey {
             case id, kind, scopeKey, target, errorKind, weight, lastUpdatedAt, distinctTurnIDs, sourceEventIDs,
+                approvedVersion, priorRule, approvedRule,
                 positiveCount, harmfulCount, ruleText, injectedCount, postInjectionFailures, postInjectionSuccesses
         }
 
@@ -88,6 +93,9 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
             sourceEventIDs = try container.decodeIfPresent([UUID].self, forKey: .sourceEventIDs) ?? []
             positiveCount = try container.decodeIfPresent(Double.self, forKey: .positiveCount) ?? 0
             harmfulCount = try container.decodeIfPresent(Double.self, forKey: .harmfulCount) ?? 1
+            approvedVersion = try container.decodeIfPresent(Int.self, forKey: .approvedVersion)
+            approvedRule = try container.decodeIfPresent(String.self, forKey: .approvedRule)
+            priorRule = try container.decodeIfPresent(String.self, forKey: .priorRule)
             ruleText = try container.decodeIfPresent(String.self, forKey: .ruleText)
             injectedCount = try container.decodeIfPresent(Int.self, forKey: .injectedCount) ?? 0
             postInjectionFailures = try container.decodeIfPresent(Int.self, forKey: .postInjectionFailures) ?? 0
@@ -229,6 +237,39 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
     }
 
     public var lessons: [Lesson] = []
+    public var modelProfile: String?
+
+    /// Discard model-specific policies on configuration changes, including unscoped legacy files.
+    public mutating func selectProfile(_ id: String) {
+        if modelProfile != id {
+            lessons.removeAll()
+            modelProfile = id
+        }
+    }
+
+    @discardableResult
+    public mutating func evaluateCandidate(id: UUID, text: String, profile: String, evaluation: AgentPolicyEvaluation)
+        -> Bool
+    {
+        guard profile == modelProfile, let i = lessons.firstIndex(where: { $0.id == id }),
+            lessons[i].ruleText == text, Self.sanitizeRuleText(text) == text,
+            lessons[i].approvedRule != text, lessons[i].distinctTurnIDs.count >= Self.minDistinctTurns,
+            lessons[i].isEffective, evaluation.qualifies
+        else { return false }
+        lessons[i].priorRule = lessons[i].approvedRule
+        lessons[i].approvedRule = text
+        lessons[i].approvedVersion = (lessons[i].approvedVersion ?? 0) + 1
+        return true
+    }
+
+    public mutating func rollBackRule(_ id: UUID) {
+        guard let i = lessons.firstIndex(where: { $0.id == id }) else { return }
+        guard lessons[i].approvedRule != nil else { return }
+        lessons[i].approvedRule = lessons[i].priorRule
+        lessons[i].ruleText = lessons[i].priorRule
+        lessons[i].priorRule = nil
+        lessons[i].approvedVersion = (lessons[i].approvedVersion ?? 0) + 1
+    }
 
     public init() {}
 
@@ -496,7 +537,8 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
         guard !active.isEmpty else { return nil }
         let clauses: [String] = active.compactMap { lesson in
             guard Self.isAllowedTarget(lesson.target, for: lesson.kind) else { return nil }
-            if let rule = lesson.ruleText, let safeRule = Self.sanitizeRuleText(rule) {
+            if lesson.approvedVersion != nil, let rule = lesson.approvedRule, let safeRule = Self.sanitizeRuleText(rule)
+            {
                 return safeRule
             }
             switch lesson.kind {
@@ -546,7 +588,7 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
                 })
                 .max(by: { $0.decayedWeight(at: now) < $1.decayedWeight(at: now) })
         else { return nil }
-        if let rule = lesson.ruleText, let safeRule = Self.sanitizeRuleText(rule) {
+        if lesson.approvedVersion != nil, let rule = lesson.approvedRule, let safeRule = Self.sanitizeRuleText(rule) {
             return "（隐式审阅提示：\(safeRule)）"
         }
         return "（隐式审阅提示：读者此前撤回过该主题的静默笔记修订，本批请格外保守，仅在存在明确新证据或直接冲突时做极小幅补充，不确定时返回空修订。）"
@@ -567,7 +609,7 @@ public struct AgentProceduralProfile: Codable, Sendable, Equatable {
                 $0.kind == .semanticGraphDismissed && $0.target == "semantic_graph"
             })
         else { return nil }
-        if let rule = lesson.ruleText, let safeRule = Self.sanitizeRuleText(rule) {
+        if lesson.approvedVersion != nil, let rule = lesson.approvedRule, let safeRule = Self.sanitizeRuleText(rule) {
             return "（隐式抽取提示：\(safeRule)）"
         }
         return "（隐式抽取提示：读者此前驳回过该主题下过于宽泛或不准确的语义关联；本次请格外严格，仅在笔记中明确出现原句对比或冲突论断时才输出 claims，宁缺毋滥。）"

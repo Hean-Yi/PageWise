@@ -243,7 +243,9 @@ public final class LibraryAgent: ReaderAgentBase {
         let request: AgentNoteRequest? =
             wantsNote
             ? AgentNoteRequest(
-                id: turn.id, instruction: question, openedPaper: reader.selectedPaperID, target: noteTarget,
+                id: turn.id, instruction: question,
+                comparisonIDs: pinnedPapers.count > 1 ? Set(pinnedPapers.map(\.id)) : [],
+                openedPaper: reader.selectedPaperID, target: noteTarget,
                 scope: noteTarget.flatMap { try? reader.discussionNoteScope(for: $0) })
             : nil
         let seed = resolveRecommendationSeed(reference: reference)
@@ -887,12 +889,17 @@ public final class LibraryAgent: ReaderAgentBase {
                         outcome, toolName: call.function.name, activityID: activityID, turnID: turnID,
                         explicitlyPresented: &explicitlyPresented)
                     recordToolInvocation(
-                        toolName: call.function.name, outcome: .success, shelfID: proceduralShelfID,
+                        toolName: call.function.name,
+                        outcome: AgentLoopRunner.toolReportedSuccess(content) ? .success : .failure(nil),
+                        shelfID: proceduralShelfID,
                         turnID: turnID, loopState: &loopState)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
                     try check(epoch)
+                    recordToolInvocation(
+                        toolName: call.function.name, outcome: .failure(nil), shelfID: proceduralShelfID,
+                        turnID: turnID, loopState: &loopState)
                     let message = Self.safeUserError(error, fallback: "工具执行失败，请稍后重试。")
                     failActivity(turnID: turnID, activityID: activityID, message: message)
                     content = try Self.errorResult(message, maxBytes: limits.maxToolResultBytes)
@@ -911,10 +918,7 @@ public final class LibraryAgent: ReaderAgentBase {
         }
 
         let silentMemoryTools = AgentToolName.silentMemoryNames
-        let allSucceeded = results.allSatisfy { result in
-            if case .success = result { return true }
-            return false
-        }
+        let allSucceeded = toolMessages.allSatisfy { AgentLoopRunner.toolReportedSuccess($0.content) }
         let hasEarlierWork =
             turns.last?.activities.contains {
                 $0.status == .succeeded && !silentMemoryTools.contains($0.toolName)
