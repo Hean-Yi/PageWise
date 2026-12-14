@@ -177,7 +177,7 @@ private struct FailingAssistantTransport: HTTPTransport {
     await reopened.load()
     #expect(!reopened.isModelReadyForRequests)
 
-    // Local .env / validation key counts as ready even with empty Keychain.
+    // Explicitly injected validation key counts as ready even with empty Keychain.
     let localModel = try ReaderModel(
         root: root, credentials: credentials,
         translationValidation: .init(settings: draft, key: "local-env-key"))
@@ -208,4 +208,23 @@ private struct FailingAssistantTransport: HTTPTransport {
     #expect(failure.question == "核心贡献是什么？")
     #expect(failure.message.contains("模拟模型服务暂时不可用"))
     #expect(model.message == nil)
+}
+
+@Test @MainActor func legacyDotEnvCannotOverrideSavedKeychainCredential() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let credentials = WorkflowCredentials()
+    let model = try ReaderModel(root: root, credentials: credentials)
+    await model.load()
+    var settings = ModelSettings()
+    settings.baseURL = "https://api.deepseek.com"
+    settings.model = "deepseek-flash"
+    try model.saveSettings(settings, key: "replacement-fixture")
+    try Data("DEEPSEEK_API_KEY=obsolete".utf8).write(to: root.appendingPathComponent(".env"))
+    try Data().write(to: root.appendingPathComponent(".enable-deepseek-validation"))
+    let reopened = try ReaderModel(root: root, credentials: credentials)
+    await reopened.load()
+    #expect(!reopened.usesLocalModelKey(for: reopened.modelSettings))
+    let actual = try await reopened.modelKey(for: reopened.modelSettings)
+    #expect(actual == "replacement-fixture")
 }

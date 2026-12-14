@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 public enum KeychainStore {
-    private static let service = "dev.paperreader.api"
+    static let service = "dev.paperreader.api"
     public static func load(account: String = "model-key") throws -> String {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

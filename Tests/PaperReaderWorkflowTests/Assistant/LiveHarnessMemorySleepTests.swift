@@ -6,38 +6,42 @@ import Testing
 @testable import PaperReaderKit
 @testable import PaperReaderUI
 
-/// Loads live DeepSeek credentials from environment or workspace `.env` without ever logging secrets.
-private struct LiveDeepSeekConfig {
+/// Only opt-in live tests call this. A device key never follows an endpoint override.
+struct LiveDeepSeekConfig {
     let key: String
     let model: String
     let baseURL: String
+    static let official = "https://api.deepseek.com"
 
-    static func load() -> LiveDeepSeekConfig? {
-        var env = ProcessInfo.processInfo.environment
-        if env["DEEPSEEK_API_KEY"] == nil {
-            let dotEnvURL = URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .appendingPathComponent(".env")
-            if let raw = try? String(contentsOf: dotEnvURL, encoding: .utf8) {
-                for line in raw.split(whereSeparator: \.isNewline) {
-                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
-                        let eq = trimmed.firstIndex(of: "=")
-                    else { continue }
-                    let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
-                    let v = String(trimmed[trimmed.index(after: eq)...])
-                        .trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-                    if env[k] == nil { env[k] = v }
-                }
-            }
+    static func load(env: [String: String] = ProcessInfo.processInfo.environment) -> Self? {
+        let base = env["DEEPSEEK_BASE_URL"] ?? official
+        let model = env["DEEPSEEK_MODEL"]
+        if let key = env["DEEPSEEK_API_KEY"], !key.isEmpty {
+            return Self(key: key, model: model ?? "deepseek-flash", baseURL: base)
         }
-        guard let key = env["DEEPSEEK_API_KEY"], !key.isEmpty else { return nil }
-        let model = env["DEEPSEEK_MODEL"].flatMap { $0.isEmpty ? nil : $0 } ?? "deepseek-chat"
-        let baseURL = env["DEEPSEEK_BASE_URL"].flatMap { $0.isEmpty ? nil : $0 } ?? "https://api.deepseek.com"
-        return LiveDeepSeekConfig(key: key, model: model, baseURL: baseURL)
+        guard base == official else { return nil }
+        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Containers/dev.paperreader.mac/Data/Library/Application Support/PaperReader/model-settings.json")
+        guard let data = try? Data(contentsOf: file),
+            let settings = try? JSONDecoder().decode(ModelSettings.self, from: data),
+            settings.baseURL == official, settings.hasStoredCredential != false,
+            let id = settings.credentialID, UUID(uuidString: id) != nil
+        else { return nil }
+        // security reads the login keychain for the local test runner. Never use a shell or pass a key in argv.
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = ["find-generic-password", "-s", KeychainStore.service, "-a", id, "-w"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+            let key = String(data: bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !key.isEmpty
+        else { return nil }
+        return Self(key: key, model: model ?? settings.model, baseURL: official)
     }
 
     func modelSettings() -> ModelSettings {
@@ -1242,4 +1246,8 @@ private func hasIllegalToolToUserTransition(in messages: [AgentMessage]) -> Bool
             await reader.flushDerivedProfiles()
         }
     }
+}
+
+@Test func liveCredentialsRejectEndpointOverrideBeforeReadingKeychain() {
+    #expect(LiveDeepSeekConfig.load(env: ["DEEPSEEK_BASE_URL": "https://other.invalid"]) == nil)
 }

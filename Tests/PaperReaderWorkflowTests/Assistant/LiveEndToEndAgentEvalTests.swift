@@ -29,10 +29,13 @@ private enum LiveEvalSupport {
 
     static func liveSettings() throws -> (ModelSettings, String) {
         let env = ProcessInfo.processInfo.environment
-        let key = try #require(env["PAGEWISE_LIVE_API_KEY"] ?? env["DEEPSEEK_API_KEY"])
-        var settings = ModelSettings()
-        settings.baseURL = env["PAGEWISE_LIVE_BASE_URL"] ?? "https://api.deepseek.com"
-        settings.model = env["PAGEWISE_LIVE_MODEL"] ?? env["DEEPSEEK_MODEL"] ?? "deepseek-flash"
+        var overrides = env
+        for name in ["API_KEY", "BASE_URL", "MODEL"] {
+            if let value = env["PAGEWISE_LIVE_" + name] { overrides["DEEPSEEK_" + name] = value }
+        }
+        let config = try #require(LiveDeepSeekConfig.load(env: overrides))
+        let settings = config.modelSettings()
+        let key = config.key
         return (settings, key)
     }
 

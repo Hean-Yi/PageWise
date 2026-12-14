@@ -213,7 +213,7 @@ public final class ReaderModel {
             .appendingPathComponent("PaperReader", isDirectory: true)
         self.root = location
         pdfTranslations = PDFSentenceTranslationStore(root: location)
-        self.translationValidation = translationValidation ?? PDFTranslationValidationConfiguration.load(root: location)
+        self.translationValidation = translationValidation
         let hasSemanticModel =
             useSemanticModel
             && (ProcessInfo.processInfo.environment["PAGEWISE_DISABLE_BUNDLED_MODEL"] != "1")
