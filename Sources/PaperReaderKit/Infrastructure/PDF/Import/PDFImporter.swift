@@ -18,7 +18,6 @@ public actor PDFImporter {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         try Task.checkCancellation()
         guard url.isFileURL else { throw ReaderError.message("请选择本地 PDF 文件。") }
-        let digest = try Self.streamPDFDigest(at: url)
         let id = UUID()
         let directory = root.appendingPathComponent("Papers", isDirectory: true)
         let staging = directory.appendingPathComponent(".import-\(id.uuidString)", isDirectory: true)
@@ -29,6 +28,7 @@ public actor PDFImporter {
         try Data().write(to: PendingPDFImport.marker(in: staging, id: id), options: .withoutOverwriting)
         let stagedPDF = staging.appendingPathComponent("original.pdf")
         try FileManager.default.copyItem(at: url, to: stagedPDF)
+        let digest = try Self.streamPDFDigest(at: stagedPDF)
         try Task.checkCancellation()
         guard let document = PDFDocument(url: stagedPDF), document.pageCount > 0, !document.isLocked else {
             throw ReaderError.message("无法读取 PDF，请先确认文件完整且已解锁。")
@@ -46,11 +46,11 @@ public actor PDFImporter {
 
     /// Streams the PDF in 256 KiB chunks to validate the `%PDF-` header and compute SHA-256
     /// without loading large textbooks or monographs entirely into memory.
-    private static func streamPDFDigest(at url: URL) throws -> String {
+    static func streamPDFDigest(at url: URL, requirePDF: Bool = true) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        var headerChecked = false
+        var headerChecked = !requirePDF
         var headerBuffer = Data()
         let chunkSize = 256 * 1024
         while true {

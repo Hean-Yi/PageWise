@@ -102,3 +102,9 @@ DesignSystem ──▶ SwiftUI
 - Swift Package 自动发现 target 下的 Swift 文件；`PaperReader.xcodeproj` 仅管理 `App/` 与本地包引用，修改 `project.yml` 后用 `xcodegen generate` 重新生成。
 - 运行 `bash scripts/check.sh` 执行严格格式检查、全量测试、离线冒烟与 macOS 构建（默认不构建 iPadOS，如需验证可设置 `CHECK_IPAD=1`）。
 - `.build/`、`.local/`、`Artifacts/` 与用户私有书库均属于忽略产物，不入仓。
+
+## 书库快照与检索生命周期
+
+`LibraryArchive` 从 SQLite 在线快照取得在册论文 ID，只收集对应目录。SHA-256 清单用于发现意外损坏，不能证明备份来源。恢复只发布到新目录。文件和数据库没有共用写锁，备份时应暂停编辑。`LibraryAgentSearchIndex` 对相同快照复用检索元数据，增量预热、删除及内容变更触发刷新，取消的分词批次不提前写入指纹。笔记关系批次共用词项与 ID 映射。
+
+多版本设计预留独立作品标识，版本之间只建立关联，原件、阅读页和批注继续归属各自论文 ID 与版式。当前保持既有去重规则，尚未合并不同版本。

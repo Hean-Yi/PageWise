@@ -156,6 +156,7 @@ private struct ShelfListing {
 }
 
 private struct ShelfWorkspaceContent: View {
+    @AppStorage("library.compactList") private var compactList = false
     @Bindable var model: ReaderModel
     @Binding var collection: LibraryCollection
     @Binding var selectedShelfID: UUID?
@@ -322,6 +323,7 @@ private struct ShelfWorkspaceContent: View {
                     ) {
                         HStack(spacing: 6) {
                             knowledgeGraphButton
+                            layoutButton
                             batchSelectButton
                             sortMenu
                         }
@@ -330,6 +332,7 @@ private struct ShelfWorkspaceContent: View {
                     HStack(spacing: 8) {
                         Spacer(minLength: 0)
                         knowledgeGraphButton
+                        layoutButton
                         batchSelectButton
                         sortMenu
                     }.frame(height: 44)
@@ -529,7 +532,17 @@ private struct ShelfWorkspaceContent: View {
     @ViewBuilder private func shelfGrid(metrics: ShelfGridMetrics) -> some View {
         // Use a flat custom Layout for typical shelves so SwiftUI smoothly interpolates every cover's
         // frame when the sidebars slide open or closed; fall back to LazyVGrid for very large shelves.
-        if listing.entries.count <= 60 {
+        if compactList {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if leadingCoverCount != 0 {
+                    Button("在线查找论文") { onlineSearch.open(shelfID: selection.shelfID) }.padding(.vertical, 8)
+                }
+                ForEach(listing.entries, id: \.element.id) { _, paper in
+                    compactRow(paper).id(ScrollTarget.paper(paper.id))
+                    Divider()
+                }
+            }
+        } else if listing.entries.count <= 60 {
             ShelfBookGridLayout(
                 columns: metrics.columns, spacing: metrics.spacing, rowSpacing: metrics.rowSpacing,
                 cellWidth: metrics.cellWidth
@@ -545,6 +558,30 @@ private struct ShelfWorkspaceContent: View {
                 shelfGridItems(metrics: metrics)
             }
         }
+    }
+
+    private func compactRow(_ paper: Paper) -> some View {
+        let metadata = paper.bibliographic
+        let detail = [
+            metadata?.authors.prefix(3).joined(separator: "、"), metadata?.year.map { String($0) },
+            "\(paper.pageCount) 页",
+        ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        return Button {
+            if selectionMode { togglePaperSelection(paper.id) } else { model.select(paper.id) }
+        } label: {
+            HStack(spacing: 10) {
+                if selectionMode {
+                    Image(systemName: selectedPaperIDs.contains(paper.id) ? "checkmark.circle.fill" : "circle")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(paper.displayTitle).font(.body.weight(.medium)).lineLimit(2)
+                    Text(detail).font(.caption).foregroundStyle(ReaderTheme.muted).lineLimit(1)
+                }
+                Spacer()
+                if !selectionMode { Image(systemName: "chevron.right").foregroundStyle(ReaderTheme.muted) }
+            }.padding(.vertical, 9).padding(.horizontal, 6).contentShape(Rectangle())
+                .background(searchReveal?.paperID == paper.id ? ReaderTheme.accent.opacity(0.12) : Color.clear)
+        }.buttonStyle(.plain)
     }
 
     @ViewBuilder private func shelfGridItems(metrics: ShelfGridMetrics) -> some View {
@@ -701,6 +738,17 @@ private struct ShelfWorkspaceContent: View {
             .buttonStyle(.plain)
             .help("按年份查看当前范围的跨论文关联脉络")
         }
+    }
+
+    private var layoutButton: some View {
+        Button {
+            compactList.toggle()
+        } label: {
+            Image(systemName: compactList ? "square.grid.2x2" : "list.bullet")
+                .frame(width: 26, height: 26)
+        }.buttonStyle(.plain)
+            .help(compactList ? "切换为封面" : "切换为列表")
+            .accessibilityLabel(compactList ? "切换为封面" : "切换为列表")
     }
 
     private var batchSelectButton: some View {

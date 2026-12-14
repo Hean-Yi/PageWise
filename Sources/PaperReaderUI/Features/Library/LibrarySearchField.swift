@@ -174,7 +174,7 @@ private struct LibrarySearchSuggestions: ViewModifier {
                     if let id = activeID(in: updated) { choose(id) }
                 }
                 if let model, onOpenEvidence != nil {
-                    let papers = state.papers.filter { !model.pendingImportIDs.contains($0.id) }
+                    let papers = model.searchablePapers
                     let activeShelf = model.activeShelfID
                     let lexW = model.implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: activeShelf)
                     let semW = model.implicitFeedbackProfile.semanticWeightMultiplier(shelfID: activeShelf)

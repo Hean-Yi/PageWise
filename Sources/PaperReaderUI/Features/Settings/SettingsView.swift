@@ -381,6 +381,8 @@ struct SettingsView: View {
         let currentIntervalLabel =
             Self.reviewIntervals.first { abs($0.seconds - noteReview.interval) < 1 }?.label ?? "6 小时"
         return VStack(alignment: .leading, spacing: 14) {
+            LibraryArchiveControls(model: model)
+            Divider()
             VStack(alignment: .leading, spacing: 8) {
                 fieldLabel("Obsidian 目录")
                 HStack(spacing: 11) {

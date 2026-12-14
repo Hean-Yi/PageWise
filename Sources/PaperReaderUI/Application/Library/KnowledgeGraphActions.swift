@@ -168,7 +168,7 @@ extension ReaderModel {
         }
         let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmedQuery.isEmpty {
-            let activePapers = state.papers.filter { !pendingImportIDs.contains($0.id) }
+            let activePapers = searchablePapers
             let lexWeight = implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: resolvedShelfID)
             let semWeight = implicitFeedbackProfile.semanticWeightMultiplier(shelfID: resolvedShelfID)
             if let matches = try? await paperSearchIndex.search(

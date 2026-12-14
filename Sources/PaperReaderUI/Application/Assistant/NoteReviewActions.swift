@@ -239,12 +239,15 @@ final class NoteReviewSession {
             }
             selected += extras.prefix(Self.pageSize - selected.count)
         }
+        guard !selected.isEmpty else { return NoteReviewPage(targets: [], hasMore: false) }
         let titles = Dictionary(
             reader.state.papers.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
         let byID = Dictionary(notes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         // Keep a single stable corpus across all targets in this batch so `SemanticPassageIndex`
         // warms once instead of cancelling its background warmup on every target note.
-        let allPassages = notes.map { SemanticPassage(sourceID: $0.id, text: String($0.markdown.prefix(900))) }
+        let ids = Set(byID.keys)
+        var tokens: [UUID: Set<String>] = [:]
+        lazy var allPassages = notes.map { SemanticPassage(sourceID: $0.id, text: String($0.markdown.prefix(900))) }
         let newestLibraryNoteAt = notes.map(\.modifiedAt).max() ?? .distantPast
         var semanticPrepared = false
         var targets: [NoteReviewInput.Target] = []
@@ -284,7 +287,8 @@ final class NoteReviewSession {
                     try? await semantic.prepare(allPassages)
                     semanticPrepared = true
                 }
-                relations = await computeRelations(for: note, notes: notes, allPassages: allPassages)
+                relations = await computeRelations(
+                    for: note, notes: notes, byID: byID, ids: ids, tokens: &tokens, allPassages: allPassages)
                 try? await store.saveNoteRelations(
                     relations.map {
                         NoteRelation(
@@ -314,12 +318,17 @@ final class NoteReviewSession {
     }
 
     private func computeRelations(
-        for note: ReadingNote, notes: [ReadingNote], allPassages: [SemanticPassage]
+        for note: ReadingNote, notes: [ReadingNote], byID: [UUID: ReadingNote], ids: Set<UUID>,
+        tokens: inout [UUID: Set<String>], allPassages: [SemanticPassage]
     ) async -> [(note: ReadingNote, overlap: Int, kind: NoteRelation.Kind)] {
-        let terms = Retriever.expandedTokens(note.markdown)
-        let others = notes.filter { $0.id != note.id }
-        let byID = Dictionary(others.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let allowed = Set(byID.keys)
+        func expanded(_ item: ReadingNote) -> Set<String> {
+            if let hit = tokens[item.id] { return hit }
+            let value = Retriever.expandedTokens(item.markdown)
+            tokens[item.id] = value
+            return value
+        }
+        let terms = expanded(note)
+        let allowed = ids.subtracting([note.id])
         if !allowed.isEmpty, !allPassages.isEmpty {
             if let matches = try? await semantic.matches(
                 note.markdown, passages: allPassages, allowed: allowed, limit: 8),
@@ -327,16 +336,17 @@ final class NoteReviewSession {
             {
                 return matches.compactMap { match -> (ReadingNote, Int, NoteRelation.Kind)? in
                     guard let other = byID[match.passage.sourceID] else { return nil }
-                    let overlap = terms.intersection(Retriever.expandedTokens(other.markdown)).count
+                    let overlap = terms.intersection(expanded(other)).count
                     let kind = Self.relationKind(note.markdown, other.markdown)
                     return (other, overlap, kind)
                 }
             }
         }
         return
-            others
+            notes
             .compactMap { other -> (ReadingNote, Int, NoteRelation.Kind)? in
-                let overlap = terms.intersection(Retriever.expandedTokens(other.markdown)).count
+                guard other.id != note.id else { return nil }
+                let overlap = terms.intersection(expanded(other)).count
                 guard overlap >= 2 else { return nil }
                 return (other, overlap, Self.relationKind(note.markdown, other.markdown))
             }

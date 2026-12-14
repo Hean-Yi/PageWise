@@ -25,7 +25,7 @@ public final class ReaderModel {
     public var state = LibraryState() { didSet { stateRevision &+= 1 } }
     private(set) var stateRevision: UInt64 = 0
     @ObservationIgnored var pendingWorkspaceUpdates: [String: PaperWorkspace] = [:]
-    @ObservationIgnored private var paperIndexCache: (revision: UInt64, byID: [UUID: Paper])?
+    @ObservationIgnored private var paperIndexCache: (papers: [Paper], byID: [UUID: Paper])?
     @ObservationIgnored private var highlightsCache: (revision: UInt64, paperID: UUID?, items: [Highlight])?
     @ObservationIgnored private var chatsCache: (revision: UInt64, paperID: UUID?, resetAt: Date?, items: [ChatTurn])?
     @ObservationIgnored var bookmarksCache: (revision: UInt64, paperID: UUID?, items: [PageBookmark])?
@@ -35,11 +35,11 @@ public final class ReaderModel {
     @ObservationIgnored public internal(set) var lastPaperAssistantStreamUsage: StreamUsage?
 
     func paper(byID id: UUID) -> Paper? {
-        if let cache = paperIndexCache, cache.revision == stateRevision {
+        if let cache = paperIndexCache, cache.papers == state.papers {
             return cache.byID[id]
         }
         let map = Dictionary(uniqueKeysWithValues: state.papers.map { ($0.id, $0) })
-        paperIndexCache = (stateRevision, map)
+        paperIndexCache = (state.papers, map)
         return map[id]
     }
 
@@ -130,6 +130,9 @@ public final class ReaderModel {
     public var translating: Set<UUID> = []
     var pausedReflows: Set<UUID> = []
     public private(set) var pendingArtifactIDs: Set<UUID> = []
+    var searchablePapers: [Paper] {
+        pendingImportIDs.isEmpty ? state.papers : state.papers.filter { !pendingImportIDs.contains($0.id) }
+    }
     var pendingImportIDs: Set<UUID> = []
     @ObservationIgnored var lastPaperDeletion: [UUID: Date] = [:]
     @ObservationIgnored var deletedDigests: [String: Date] = [:]

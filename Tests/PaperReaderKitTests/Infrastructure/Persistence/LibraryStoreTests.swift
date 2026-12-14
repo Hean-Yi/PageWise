@@ -113,3 +113,64 @@ import Testing
         "High-frequency save benchmark: 50x workspace=\(workspaceElapsed), 50x bookmark=\(bookmarkElapsed), 25-memory batch=\(batchEventsElapsed)"
     )
 }
+
+@Test func libraryArchiveRoundTripIncludesInkAndRejectsCorruptCopies() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("live")
+    let store = try LibraryStore(directory: source)
+    let id = UUID()
+    let folder = "Papers/\(id.uuidString)"
+    let pdf = folder + "/original.pdf"
+    let ink = folder + "/Ink/1"
+    try FileManager.default.createDirectory(
+        at: source.appendingPathComponent(folder + "/Ink"), withIntermediateDirectories: true)
+    let original = source.appendingPathComponent(pdf)
+    try Data("%PDF-test".utf8).write(to: original)
+    try Data([1, 2]).write(to: source.appendingPathComponent(ink))
+    let paper = Paper(
+        id: id, title: "Example", digest: try PDFImporter.streamPDFDigest(at: original), originalPath: pdf,
+        pageCount: 1, blocks: [], warnings: [], canReflow: false)
+    var state = LibraryState()
+    state.papers = [paper]
+    state.readingNotes = [ReadingNote(paperID: id, contentVersion: "v", anchors: [], markdown: "保留")]
+    try await store.save(state)
+    let copy = try await LibraryArchive.export(store: store, to: root)
+    let restored = try await LibraryArchive.restore(from: copy, to: root)
+    let reopened = try LibraryStore(directory: restored)
+    let actual = try await reopened.load()
+    #expect(actual.papers.first == paper)
+    #expect(actual.readingNotes.first?.markdown == "保留")
+    #expect(try Data(contentsOf: restored.appendingPathComponent(ink)) == Data([1, 2]))
+    try Data().write(to: copy.appendingPathComponent(ink))
+    await #expect(throws: (any Error).self) { try await LibraryArchive.restore(from: copy, to: root) }
+    try FileManager.default.removeItem(at: copy.appendingPathComponent(ink))
+    try FileManager.default.createSymbolicLink(at: copy.appendingPathComponent(ink), withDestinationURL: original)
+    await #expect(throws: (any Error).self) { try await LibraryArchive.restore(from: copy, to: root) }
+    #expect(try await LibraryArchive.problems(in: source, papers: [paper]).isEmpty)
+    try Data().write(to: original)
+    #expect(try await LibraryArchive.problems(in: source, papers: [paper]) == ["Example"])
+    await #expect(throws: (any Error).self) { try await LibraryArchive.export(store: store, to: root) }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).count == 3)
+}
+
+@Test func libraryIndexSyntheticScale() async throws {
+    for count in [1000, 5000, 10000] {
+        let index = LibraryAgentSearchIndex()
+        var papers = (0..<count).map { i in
+            Paper(
+                title: "Paper \(i)", digest: String(i), originalPath: "", pageCount: 1,
+                blocks: [TextBlock(sourcePage: 0, text: i == 0 ? "quartz" : "abstract")], warnings: [], canReflow: true)
+        }
+        let cold = try await ContinuousClock().measure { try await index.refresh(papers) }
+        let hot = try await ContinuousClock().measure {
+            for _ in 0..<50 { try await index.refresh(papers) }
+        }
+        papers[0].blocks[0].text = "revised"
+        let edit = try await ContinuousClock().measure { try await index.refresh(papers) }
+        #expect(await index.indexedPaperIDs.count == count)
+        let hits = try await index.search("revised", papers: papers)
+        #expect(hits.first?.paperID == papers.first?.id)
+        print("SCALE count=\(count) cold=\(cold) warm50=\(hot) oneEdit=\(edit)")
+    }
+}

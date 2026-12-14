@@ -46,6 +46,8 @@ public actor LibraryAgentSearchIndex {
     private var cachedCorpus: [SemanticPassage] = []
     private var corpusDirty = true
     private var corpusRevision: UInt64 = 0
+    private var indexedSnapshot: [Paper]?
+    private var snapshotLookup: [UUID: Paper] = [:]
     private var ftsReconciled = false
 
     private let root: URL?
@@ -136,6 +138,8 @@ public actor LibraryAgentSearchIndex {
     }
 
     private func changed() {
+        indexedSnapshot = nil
+        snapshotLookup.removeAll()
         generation &+= 1
         corpusRevision &+= 1
         corpusDirty = true
@@ -144,12 +148,14 @@ public actor LibraryAgentSearchIndex {
     private func ingest(
         _ papers: [Paper], onlyMissing: Bool
     ) throws -> (upserts: [LibraryFTSIndex.BatchUpsert], didChange: Bool) {
+        // A cancelled pass must not leave uncommitted fingerprints marked as indexed.
+        var replacements: [(UUID, IndexedPaperMeta, [SemanticPassage]?)] = []
         var batchUpserts: [LibraryFTSIndex.BatchUpsert] = []
         var didChange = false
         var storedFingerprints: [UUID: String]?
         for paper in papers {
             try Task.checkCancellation()
-            if onlyMissing, entries[paper.id] != nil { continue }
+            if entries[paper.id] != nil, onlyMissing || snapshotLookup[paper.id] == paper { continue }
             let signature = Self.contentSignature(for: paper)
             if !onlyMissing, entries[paper.id]?.contentSignature == signature { continue }
             if fts.isAvailable {
@@ -165,20 +171,27 @@ public actor LibraryAgentSearchIndex {
                 }
                 if stored == signature {
                     let lead = fts.passage(for: paper.id, chunk: 0).map { ($0.blockID, $0.sourcePage, $0.text) }
-                    entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: lead)
-                    cachedPassagesByPaper.removeValue(forKey: paper.id)
+                    replacements.append((paper.id, Self.makeMeta(for: paper, signature: signature, lead: lead), nil))
                     didChange = true
                     continue
                 }
             }
             let extracted = try LibraryAgentSearch.extractPassages(for: paper, root: root)
             try Task.checkCancellation()
-            entries[paper.id] = Self.makeMeta(for: paper, signature: signature, lead: extracted.first)
-            cachedPassagesByPaper[paper.id] = Self.semanticPassages(for: paper.id, extracted: extracted)
+            replacements.append(
+                (
+                    paper.id, Self.makeMeta(for: paper, signature: signature, lead: extracted.first),
+                    Self.semanticPassages(for: paper.id, extracted: extracted)
+                ))
             batchUpserts.append(
                 LibraryFTSIndex.BatchUpsert(
                     paperID: paper.id, title: paper.title, passages: extracted, fingerprint: signature))
             didChange = true
+        }
+        try Task.checkCancellation()
+        for (id, meta, passages) in replacements {
+            entries[id] = meta
+            cachedPassagesByPaper[id] = passages
         }
         return (batchUpserts, didChange)
     }
@@ -213,27 +226,29 @@ public actor LibraryAgentSearchIndex {
     /// are reconciled in a single SQLite transaction.
     public func refresh(_ papers: [Paper]) throws {
         try Task.checkCancellation()
+        if indexedSnapshot == papers { return }
         let live = Set(papers.map(\.id))
         let knownIDs: Set<UUID>
         if ftsReconciled {
             knownIDs = Set(entries.keys)
         } else {
             knownIDs = Set(entries.keys).union(fts.allPaperIDs())
-            ftsReconciled = true
         }
         let staleIDs = knownIDs.subtracting(live)
-        var didChange = false
+        let (upserts, ingested) = try ingest(papers, onlyMissing: false)
+        ftsReconciled = true
+        var didChange = ingested
         for id in staleIDs {
             if entries.removeValue(forKey: id) != nil { didChange = true }
             cachedPassagesByPaper.removeValue(forKey: id)
         }
-        let (upserts, ingested) = try ingest(papers, onlyMissing: false)
-        if ingested { didChange = true }
         if !staleIDs.isEmpty || !upserts.isEmpty {
             fts.replaceBatch(removing: Array(staleIDs), upserting: upserts)
             didChange = true
         }
         if didChange { changed() }
+        indexedSnapshot = papers
+        snapshotLookup = Dictionary(papers.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
     /// Unified three-way local retrieval fusing SQLite FTS5 BM25, 4-bit Core ML E5 semantic
@@ -271,8 +286,8 @@ public actor LibraryAgentSearchIndex {
             ? entries
             : entries.filter { !excludingPaperIDs.contains($0.key) }
         guard !eligibleEntries.isEmpty else { return [] }
-        let papersByID = Dictionary(
-            uniqueKeysWithValues: papers.filter { eligibleEntries[$0.id] != nil }.map { ($0.id, $0) })
+        let papersByID =
+            excludingPaperIDs.isEmpty ? snapshotLookup : snapshotLookup.filter { eligibleEntries[$0.key] != nil }
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let identifier = SearchTermMatches.isIdentifierQuery(key) ? key : nil
         let latinTerms = Set(terms.filter { !$0.unicodeScalars.contains { $0.properties.isIdeographic } })

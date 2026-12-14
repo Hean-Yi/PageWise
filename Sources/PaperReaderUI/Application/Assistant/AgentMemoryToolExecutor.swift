@@ -43,7 +43,7 @@ extension ReaderModel {
     func searchLibraryPapersForAssistant(
         query: String, excludingPaperID: UUID? = nil, limit: Int, shelfID: UUID?
     ) async throws -> [AgentSearchHit] {
-        let papers = state.papers.filter { !pendingImportIDs.contains($0.id) }
+        let papers = searchablePapers
         let excluded: Set<UUID> = excludingPaperID.map { [$0] } ?? []
         guard papers.contains(where: { !excluded.contains($0.id) }) else { return [] }
         let graphSnapshot = knowledgeGraphSnapshot

@@ -75,3 +75,7 @@ bash scripts/package-mac.sh   # 打包通用 Release DMG 与 SHA-256（输出至
 | [技术现状](docs/technology.md) | 开发者 | 实际使用的框架、本地检索底座与尚未接入的能力边界 |
 | [验证记录](docs/mvp-status.md) | 维护者 / 验收者 | 各版本实测结果、性能数据与未覆盖边界 |
 | [精读笔记提示词](Sources/PaperReaderKit/Resources/Prompts/CloseReadingNotebook.md) | 开发者 / 读者 | AI 文末精读笔记的写作结构与引文规范 |
+
+### 书库检查与备份
+
+在「设置 → 笔记与存储」检查原始 PDF，或把本地数据库和论文目录备份到可信目录。备份未加密，包含对话和记忆。恢复创建独立副本。书架增加了紧凑列表，支持多选。
