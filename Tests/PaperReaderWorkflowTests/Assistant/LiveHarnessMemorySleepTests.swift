@@ -1238,6 +1238,11 @@ private func hasIllegalToolToUserTransition(in messages: [AgentMessage]) -> Bool
             let trace = try #require(agent.attempts.last)
             #expect(!trace.lessonIDs.isEmpty == treatment)
             #expect(turn.answer.contains(value))
+            if index == 0, ProcessInfo.processInfo.environment["PAGEWISE_SAMPLE_SYNTHETIC"] == "1" {
+                print(
+                    "QUARTZ_SAMPLE hint=\(treatment) "
+                        + String(turn.answer.prefix(240)).replacingOccurrences(of: "\n", with: " "))
+            }
             #expect(trace.calls.contains { $0.outcome == .success })
             print(
                 "LIVE_PAIR task=\(index) hint=\(treatment) cost=\(trace.tokens) ms=\(trace.milliseconds) value=\(turn.answer.contains(value))"

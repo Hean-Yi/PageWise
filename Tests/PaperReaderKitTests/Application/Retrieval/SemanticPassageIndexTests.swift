@@ -307,3 +307,26 @@ private actor GatedEncoder: SemanticTextEncoder {
         "对齐", passages: updated, allowed: Set(updated.map(\.sourceID)), limit: 3)
     #expect(matches.first?.passage.sourceID == initial[0].sourceID)
 }
+
+@Test func weakEvidenceCannotOpenRetrievalOrDisplaceStrongMatches() {
+    func hits(_ scores: [Float]) -> [SemanticMatch] {
+        let entries = scores.map { SemanticMatch(passage: .init(sourceID: UUID(), text: "fixture"), score: $0) }
+        return SemanticPassageIndex.accepted(entries, minimum: 0.08, limit: 10)
+    }
+    #expect(hits([0.079, 0.07]).isEmpty)
+    #expect(hits([0.09, 0.07]).count == 2)
+    #expect(hits([0.10] + Array(repeating: 0.07, count: 8)).count == 5)
+    #expect(hits(Array(repeating: 0.10, count: 8) + [0.06]).count == 8)
+}
+
+@Test func secondarySemanticResultsCannotOverrulePrimaryEvidenceWithOneSharedWord() {
+    let ids = [UUID(), UUID()]
+    let hits = zip(ids, [Float(0.14), Float(0.07)]).map {
+        SemanticMatch(passage: .init(sourceID: $0.0, text: "fixture"), score: $0.1)
+    }
+    let ranked = SemanticPassageIndex.accepted(hits, minimum: 0.08, limit: 5, calibrated: true)
+    let fused = SemanticPassageIndex.fused(
+        lexical: [ids[1]], semantic: ids, lexicalSupport: [ids[1]: 0.25],
+        semanticSupport: SemanticMatch.support(ranked))
+    #expect(fused == ids)
+}

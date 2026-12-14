@@ -41,6 +41,11 @@ public struct SemanticPassage: Hashable, Sendable {
 public struct SemanticMatch: Sendable {
     public let passage: SemanticPassage
     public let score: Float
+    var rankSupport = 1.0
+
+    static func support(_ hits: [Self]) -> [UUID: Double] {
+        Dictionary(uniqueKeysWithValues: hits.map { ($0.passage.sourceID, $0.rankSupport) })
+    }
 }
 
 /// One instance per library and evidence class. The caller supplies the full authoritative
@@ -255,7 +260,7 @@ public actor SemanticPassageIndex {
 
     public func matches(
         _ query: String, passages: [SemanticPassage], allowed: Set<UUID>, limit: Int,
-        corpusRevision: UInt64? = nil
+        corpusRevision: UInt64? = nil, includeSecondary: Bool = false
     ) async throws -> [SemanticMatch] {
         guard let encoder else { return [] }
         reconcile(passages, encoderID: encoder.identifier, corpusRevision: corpusRevision)
@@ -291,7 +296,11 @@ public actor SemanticPassageIndex {
             for i in passages.indices where passageRows[i] >= 0 && eligibleSource[passageSources[i]] { candidates += 1 }
             // One matrix-vector product beats per-row dot products unless few rows are eligible.
             let allScores = candidates * 4 >= vectors.rowCount ? vectors.scores(queryVector) : nil
-            let threshold = minimumScore ?? encoded.minimum
+            let primary = minimumScore ?? encoded.minimum
+            let broaden =
+                includeSecondary && minimumScore == nil && encoder is DeviceSemanticEncoder
+                && primary == DeviceSemanticEncoder.calibratedMinimum
+            let threshold = broaden ? DeviceSemanticEncoder.secondaryMinimum : primary
             var best = [(score: Float, index: Int)?](repeating: nil, count: sourceIDs.count)
             for i in passages.indices {
                 if i & 4_095 == 0 { try Task.checkCancellation() }
@@ -313,11 +322,31 @@ public actor SemanticPassageIndex {
                     if $0.score != $1.score { return $0.score > $1.score }
                     return $0.passage.sourceID.uuidString < $1.passage.sourceID.uuidString
                 }
-            return Array(ranked.prefix(limit))
+            return Self.accepted(ranked, minimum: primary, limit: limit, calibrated: broaden)
         } catch {
             try Task.checkCancellation()
             return []
         }
+    }
+
+    /// The top result must pass the original gate. At most the first five ranks can
+    /// include a weaker alternative. No relaxed results for memory or background jobs.
+    static func accepted(_ ranked: [SemanticMatch], minimum: Float, limit: Int, calibrated: Bool = false)
+        -> [SemanticMatch]
+    {
+        guard limit > 0, let first = ranked.first, first.score >= minimum else { return [] }
+        var hits = [SemanticMatch]()
+        for hit in ranked.prefix(limit) {
+            if hit.score < minimum && hits.count >= 5 { break }
+            var candidate = hit
+            if calibrated, first.score > 0 {
+                // RRF alone gives an almost equal vote to a tail hit and the strongest match.
+                let relative = Double(hit.score / first.score)
+                candidate.rankSupport = hit.score < minimum ? 0.25 * relative : relative
+            }
+            hits.append(candidate)
+        }
+        return hits
     }
 
     private func finished(_ version: UInt64) {
@@ -332,7 +361,7 @@ public actor SemanticPassageIndex {
     }
 
     public nonisolated static func fused(
-        lexical: [UUID], semantic: [UUID], lexicalSupport: [UUID: Double] = [:],
+        lexical: [UUID], semantic: [UUID], lexicalSupport: [UUID: Double] = [:], semanticSupport: [UUID: Double] = [:],
         lexicalWeight: Double = 1.0, semanticWeight: Double = 1.0
     ) -> [UUID] {
         if semantic.isEmpty { return lexical }
@@ -340,7 +369,7 @@ public actor SemanticPassageIndex {
         return fused(
             lists: [
                 (ids: lexical, weight: lexicalWeight, support: lexicalSupport),
-                (ids: semantic, weight: semanticWeight, support: [:]),
+                (ids: semantic, weight: semanticWeight, support: semanticSupport),
             ],
             k: 31,
             tieBreakOrder: lexical)

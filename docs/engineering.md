@@ -70,3 +70,7 @@
 ## 本机真实模型测试凭证
 
 `PAGEWISE_LIVE_HARNESS_SUITE=1` 和 `PAGEWISE_LIVE_E2E_EVAL=1` 显式启用在线用例。未显式提供测试凭证时，macOS 测试进程只读取正式应用沙盒中已配置的官方 DeepSeek 服务、模型名和钥匙串账号，使用系统 `security` 从登录钥匙串取值。仅精确匹配官方地址时允许使用设备凭证，切换网关必须单独提供对应的测试凭证。测试使用独立合成书库，不外发用户资料。调试应用不读取 `.env` 或旧的开关文件。
+
+## 只读工具策略盲评
+
+显式启用 `PAGEWISE_LIVE_POLICY_AB=1 swift test --filter liveBlindedRegisteredPaperDecisions`。每次运行使用合成材料、100 个任务、两组共 200 次模型决策，可能产生 API 费用。随机打乱任务并平衡两组出场顺序。用同一个不接收组别的解析器检查工具、登记 ID、页码或检索词；不执行工具，不写生产经验。此项只评价下一步选用工具，不评价完整回答。

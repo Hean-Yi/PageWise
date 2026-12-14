@@ -31,11 +31,15 @@ private struct E5QueryCalibration: Decodable {
 }
 
 extension DeviceSemanticEncoder {
+    static let calibratedMinimum: Float = 0.08
+    /// Only broaden a short result list when a strong calibrated hit already exists.
+    static let secondaryMinimum: Float = 0.05
+
     public func retrievalQuery(_ text: String) async throws -> (vector: [Float], minimum: Float)? {
         guard let vector = try await encode([text], as: .query).first else { return nil }
         guard let calibration = E5QueryCalibration.shipped, calibration.revision == identifier,
             let center = calibration.center(for: text), center.count == vector.count
         else { return (vector, 0.82) }
-        return (vDSP.subtract(vector, center), 0.08)
+        return (vDSP.subtract(vector, center), Self.calibratedMinimum)
     }
 }

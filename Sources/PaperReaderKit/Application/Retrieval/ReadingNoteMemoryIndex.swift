@@ -181,7 +181,8 @@ public actor ReadingNoteMemoryIndex {
             return mode == .semantic && !browsing ? [] : Array(lexical.prefix(limit))
         }
         let byID = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, $0) })
-        let matches = try await semantic.matches(query, passages: semanticPassages, allowed: Set(byID.keys), limit: 64)
+        let matches = try await semantic.matches(
+            query, passages: semanticPassages, allowed: Set(byID.keys), limit: 64, includeSecondary: true)
         let semanticIDs = matches.map(\.passage.sourceID)
         let lexicalIDs = lexical.compactMap(\.readingNoteID)
         // In a full question, a single shared word is weak corroboration. Preserve full
@@ -199,6 +200,7 @@ public actor ReadingNoteMemoryIndex {
             ? semanticIDs
             : SemanticPassageIndex.fused(
                 lexical: lexicalIDs, semantic: semanticIDs, lexicalSupport: lexicalSupport,
+                semanticSupport: SemanticMatch.support(matches),
                 lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
         let lexicalSet = Set(lexicalIDs)
         let semanticSet = Set(semanticIDs)

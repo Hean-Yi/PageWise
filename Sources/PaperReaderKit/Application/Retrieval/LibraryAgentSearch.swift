@@ -381,7 +381,7 @@ public actor LibraryAgentSearchIndex {
             if let corpus {
                 rawHits = try await semantic.matches(
                     query, passages: corpus.passages, allowed: Set(eligibleEntries.keys),
-                    limit: bounded * 2, corpusRevision: corpus.revision)
+                    limit: bounded * 2, corpusRevision: corpus.revision, includeSecondary: true)
             } else {
                 rawHits = []
             }
@@ -423,8 +423,10 @@ public actor LibraryAgentSearchIndex {
                 score: byID[key.sourceID]?.score ?? 1,
                 matchedLexical: lexicalSet.contains(key.sourceID), matchedSemantic: true)
         }
+        let semanticSupport = SemanticMatch.support(semanticHits)
         let fusedBase = SemanticPassageIndex.fused(
             lexical: lexical.map(\.paperID), semantic: semanticHits.map(\.passage.sourceID),
+            semanticSupport: semanticSupport,
             lexicalWeight: lexicalWeight, semanticWeight: semanticWeight)
         guard identifier == nil, let graph, !graph.activeEdges.isEmpty, graphWeight > 0, !fusedBase.isEmpty else {
             return fusedBase.prefix(bounded).compactMap { byID[$0] }
@@ -460,7 +462,7 @@ public actor LibraryAgentSearchIndex {
         let fusedThreeWay = SemanticPassageIndex.fused(
             lists: [
                 (ids: lexical.map(\.paperID), weight: lexicalWeight, support: [:]),
-                (ids: semanticHits.map(\.passage.sourceID), weight: semanticWeight, support: [:]),
+                (ids: semanticHits.map(\.passage.sourceID), weight: semanticWeight, support: semanticSupport),
                 (ids: graphRankedIDs, weight: graphWeight, support: [:]),
             ],
             k: 60)
