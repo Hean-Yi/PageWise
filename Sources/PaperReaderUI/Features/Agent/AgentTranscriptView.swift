@@ -220,7 +220,7 @@ struct JumpToLatest: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onScrollPhaseChange { _, phase in
-                if phase == .interacting { readerScrolled = true }
+                if phase == .interacting || phase == .tracking { readerScrolled = true }
             }
             .onChange(of: target) { previous, current in
                 guard current.turn != nil else { return }
@@ -228,6 +228,16 @@ struct JumpToLatest: ViewModifier {
                     readerScrolled = false
                     jump()
                 } else if current.awaitsReply && !readerScrolled {
+                    jump()
+                }
+            }
+            // A lazy answer can replace its estimated height after the clarification is inserted.
+            // Re-anchor on subsequent layout passes only until the reader takes over.
+            .task(id: target) {
+                guard target.awaitsReply else { return }
+                for delay in [30, 90, 180, 320] {
+                    do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                    guard !readerScrolled else { return }
                     jump()
                 }
             }

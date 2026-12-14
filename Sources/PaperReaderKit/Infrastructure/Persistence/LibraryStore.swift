@@ -745,8 +745,15 @@ public actor LibraryStore {
         }
         // Legacy turns are display-only: no provider identity or source versions were stored.
         let legacy = directory.appendingPathComponent("DerivedIndexes/agent_sessions.json")
-        guard let turns = try JSONCoding.readIfPresent([LibraryConversationTurn].self, from: legacy) else { return [] }
-        let recent = Array(turns.suffix(20))
+        struct LegacyTurn: Decodable {
+            var id: UUID
+            var question: String
+            var answer: String
+        }
+        guard let turns = try JSONCoding.readIfPresent([LegacyTurn].self, from: legacy) else { return [] }
+        let recent = turns.suffix(20).map {
+            LibraryConversationTurn(displayOnly: $0.id, question: $0.question, answer: $0.answer)
+        }
         try saveConversation(recent)
         try? FileManager.default.removeItem(at: legacy)
         return recent

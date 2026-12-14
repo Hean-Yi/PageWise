@@ -174,3 +174,44 @@ import Testing
         print("SCALE count=\(count) cold=\(cold) warm50=\(hot) oneEdit=\(edit)")
     }
 }
+
+@Test func legacyAgentHistoryIgnoresExtraFieldsAndMigratesOnce() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try LibraryStore(directory: root)
+    _ = try await store.load()
+    let file = root.appendingPathComponent("DerivedIndexes/agent_sessions.json")
+    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let old = (0..<23).map { index in
+        LibraryConversationTurn(
+            turn: AgentTurn(question: String(index)), profile: "unknown",
+            shelfID: nil, sources: ChatSourceVersions(), papers: [:])
+    }
+    try JSONCoding.encode(old).write(to: file)
+    let result = try await store.loadConversation()
+    #expect(result.count == 20)
+    #expect(result.first?.question == "3")
+    #expect(result.allSatisfy { $0.profile == nil && $0.papers == nil && $0.sources == nil })
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    let next = try LibraryStore(directory: root)
+    _ = try await next.load()
+    #expect(try await next.loadConversation().map(\.id) == result.map(\.id))
+}
+
+@Test func restoredAgentEvidenceRequiresExactPaperAndContextVersion() throws {
+    let paper = Paper(
+        title: "Example", digest: "digest", originalPath: "", pageCount: 1,
+        blocks: [TextBlock(sourcePage: 0, text: "before")], warnings: [], canReflow: true)
+    var state = LibraryState()
+    state.papers = [paper]
+    let shelf = UUID()
+    let item = LibraryConversationTurn(
+        turn: AgentTurn(question: "prior"), profile: "A",
+        shelfID: shelf, sources: ChatSourceVersions(), papers: [paper.id: paper.searchRevision])
+    #expect(item.canReplay(profile: "A", shelfID: shelf, state: state, pending: []))
+    #expect(!item.canReplay(profile: "B", shelfID: shelf, state: state, pending: []))
+    #expect(!item.canReplay(profile: "A", shelfID: nil, state: state, pending: []))
+    #expect(!item.canReplay(profile: "A", shelfID: shelf, state: state, pending: [paper.id]))
+    state.papers[0].blocks[0].text = "changed"
+    #expect(!item.canReplay(profile: "A", shelfID: shelf, state: state, pending: []))
+}

@@ -18,12 +18,20 @@ public actor PDFImporter {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         try Task.checkCancellation()
         guard url.isFileURL else { throw ReaderError.message("请选择本地 PDF 文件。") }
+        guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw ReaderError.message("请选择本地 PDF 文件。")
+        }
         let id = UUID()
         let directory = root.appendingPathComponent("Papers", isDirectory: true)
         let staging = directory.appendingPathComponent(".import-\(id.uuidString)", isDirectory: true)
         let destination = directory.appendingPathComponent(id.uuidString, isDirectory: true)
+        let createdParent = !FileManager.default.fileExists(atPath: directory.path)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: staging) }
+        defer {
+            try? FileManager.default.removeItem(at: staging)
+            // rmdir is atomic and only removes an empty parent. Never recursively delete a shared folder.
+            if createdParent { _ = directory.withUnsafeFileSystemRepresentation { path in path.map { rmdir($0) } } }
+        }
         guard let lock = try ImportDirectoryLock(staging) else { throw ReaderError.message("导入目录正在使用中。") }
         try Data().write(to: PendingPDFImport.marker(in: staging, id: id), options: .withoutOverwriting)
         let stagedPDF = staging.appendingPathComponent("original.pdf")

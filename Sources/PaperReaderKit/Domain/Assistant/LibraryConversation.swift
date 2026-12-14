@@ -17,6 +17,16 @@ public struct LibraryConversationTurn: Codable, Sendable {
     public let sources: ChatSourceVersions?
     public let papers: [UUID: String]?
 
+    init(displayOnly id: UUID, question: String, answer: String) {
+        self.id = id
+        self.question = question
+        self.answer = answer
+        profile = nil
+        shelfID = nil
+        sources = nil
+        papers = nil
+    }
+
     public init(
         turn: AgentTurn, profile: String, shelfID: UUID?, sources: ChatSourceVersions,
         papers: [UUID: String]

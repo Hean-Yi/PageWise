@@ -9,10 +9,6 @@ struct NoteReviewCursor: Codable, Equatable, Sendable {
     var date: Date
     var processedIDs: Set<UUID> = []
     // Old confirmedAIRevisionIDs are intentionally ignored. Inactivity isn't acceptance.
-    init(date: Date, processedIDs: Set<UUID> = []) {
-        self.date = date
-        self.processedIDs = processedIDs
-    }
 
     static func stamp(_ note: ReadingNote) -> Date { max(note.modifiedAt, note.createdAt) }
 

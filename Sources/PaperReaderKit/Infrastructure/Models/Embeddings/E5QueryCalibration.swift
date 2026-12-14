@@ -36,6 +36,6 @@ extension DeviceSemanticEncoder {
         guard let calibration = E5QueryCalibration.shipped, calibration.revision == identifier,
             let center = calibration.center(for: text), center.count == vector.count
         else { return (vector, 0.82) }
-        return (vDSP.subtract(vector, center), 0.05)
+        return (vDSP.subtract(vector, center), 0.08)
     }
 }
