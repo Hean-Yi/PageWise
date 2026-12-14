@@ -45,12 +45,7 @@ struct PDFReadingNoteCard: View {
                 session.id)
             Divider()
             HStack {
-                if model.noteSaveFailed {
-                    Button("保存失败，重试") { Task { await model.flushReadingNotes() } }
-                } else if model.currentReadingNotes.contains(where: { $0.id == session.id }) {
-                    Text(model.savedNoteRevision < model.noteRevision ? "保存中…" : "已保存")
-                        .foregroundStyle(ReaderTheme.muted)
-                }
+                ReadingNoteSaveStatus(model: model, noteID: session.id)
                 Spacer()
                 Button("完成", action: model.closePDFReadingNote).buttonStyle(.borderedProminent).tint(ReaderTheme.accent)
             }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8)
@@ -58,5 +53,19 @@ struct PDFReadingNoteCard: View {
         .background(ReaderTheme.surface, in: RoundedRectangle(cornerRadius: 14))
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(ReaderTheme.line) }
+    }
+}
+
+struct ReadingNoteSaveStatus: View {
+    let model: ReaderModel
+    let noteID: UUID
+    var body: some View {
+        if model.noteSaveFailed {
+            Button("保存失败，重试") { Task { await model.flushReadingNotes() } }
+        } else if model.currentReadingNotes.contains(where: { $0.id == noteID }) {
+            Text(model.savedNoteRevision < model.noteRevision ? "保存中…" : "已保存")
+                .foregroundStyle(ReaderTheme.muted)
+                .accessibilityLabel(model.savedNoteRevision < model.noteRevision ? "笔记保存中" : "笔记已保存在本机")
+        }
     }
 }

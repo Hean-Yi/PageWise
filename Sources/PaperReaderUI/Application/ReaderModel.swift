@@ -171,6 +171,7 @@ public final class ReaderModel {
     public var navigationLoading = false
     public var vaultName = "未选择目录"
     var obsidianExportPaperID: UUID?
+    var lastObsidianExport: (id: UUID, paper: UUID, date: Date)?
     public var loaded = false
     public var loadFailure: String?
     public let root: URL

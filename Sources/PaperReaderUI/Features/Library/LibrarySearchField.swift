@@ -30,7 +30,7 @@ struct LibrarySearchField: View {
         if let input {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(ReaderTheme.muted)
-                TextField("搜索书库", text: input.query)
+                TextField("搜标题、正文和笔记", text: input.query)
                     .textFieldStyle(.plain).focused(input.focus).submitLabel(.search)
                     .accessibilityLabel("搜索书库").accessibilityIdentifier("library-search-field")
                     .onSubmit { _ = input.submit() }
@@ -91,6 +91,17 @@ extension View {
     }
 }
 
+enum LibrarySearchTarget: Hashable {
+    case title(UUID)
+    case evidence(String)
+
+    static func move(_ selection: Self?, delta: Int, in options: [Self]) -> Self? {
+        guard !options.isEmpty else { return nil }
+        let index = selection.flatMap { options.firstIndex(of: $0) } ?? 0
+        return options[min(max(0, index + delta), options.count - 1)]
+    }
+}
+
 private struct LibrarySearchSuggestions: ViewModifier {
     struct Request: Equatable {
         let query: String
@@ -108,8 +119,10 @@ private struct LibrarySearchSuggestions: ViewModifier {
     @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 64
     @FocusState private var focused: Bool
     @State private var query = ""
-    @State private var selection: UUID?
-    @State private var keyboardScrollTarget: UUID?
+    @State private var selection: LibrarySearchTarget?
+    @State private var searchingContent = false
+    @State private var incomplete = false
+    @State private var keyboardScrollTarget: LibrarySearchTarget?
     @State private var index = LibraryTitleIndex()
     @State private var resultRequest: Request?
     @State private var results: [LibraryTitleIndex.Match] = []
@@ -121,6 +134,8 @@ private struct LibrarySearchSuggestions: ViewModifier {
         let request = showing ? Request(query: query, titles: titles) : nil
         let ready = request != nil && resultRequest == request
         let matches = ready ? results : []
+        let options = matches.map { LibrarySearchTarget.title($0.id) } + deepHits.map { .evidence($0.id) }
+        let active = LibrarySearchTarget.move(selection, delta: 0, in: options)
         content
             .environment(
                 \.librarySearchInput,
@@ -130,26 +145,27 @@ private struct LibrarySearchSuggestions: ViewModifier {
                         set: {
                             guard query != $0 else { return }
                             submitWhenReady = false
+                            deepHits = []
                             query = $0
                             selection = nil
                             keyboardScrollTarget = nil
                         }), focus: $focused,
                     step: { delta in
-                        guard !matches.isEmpty else { return .ignored }
-                        let index = selection.flatMap { id in matches.firstIndex { $0.id == id } } ?? 0
-                        let next = matches[min(max(index + delta, 0), matches.count - 1)].id
+                        guard ready, let next = LibrarySearchTarget.move(selection, delta: delta, in: options) else {
+                            return .ignored
+                        }
                         selection = next
                         keyboardScrollTarget = next
                         return .handled
                     },
                     submit: {
                         guard showing else { return .ignored }
-                        guard ready else {
+                        guard ready, active != nil || !searchingContent else {
                             submitWhenReady = true
                             return .handled
                         }
-                        guard let id = activeID(in: matches) else { return .ignored }
-                        choose(id)
+                        guard let active else { return .handled }
+                        activate(active)
                         return .handled
                     }, dismiss: dismiss
                 )
@@ -157,23 +173,28 @@ private struct LibrarySearchSuggestions: ViewModifier {
             .overlayPreferenceValue(SearchFieldAnchor.self) { anchor in
                 if ready, let anchor {
                     GeometryReader { proxy in
-                        panel(in: proxy.size, field: proxy[anchor], matches: matches, current: activeID(in: matches))
+                        panel(in: proxy.size, field: proxy[anchor], matches: matches, current: active)
                     }
                     .transition(.opacity)
                 }
             }
             .animation(ReaderMotion.feedback(reduceMotion), value: showing)
             .task(id: request) {
+                deepHits = []
+                searchingContent = false
+                incomplete = false
+                resultRequest = nil
                 guard let request, let updated = try? await index.search(request.query, in: request.titles),
                     !Task.isCancelled, focused, query == request.query
                 else { return }
                 results = updated
                 resultRequest = request
-                if submitWhenReady {
-                    submitWhenReady = false
-                    if let id = activeID(in: updated) { choose(id) }
+                if submitWhenReady, let paper = updated.first {
+                    choose(paper.id)
+                    return
                 }
                 if let model, onOpenEvidence != nil {
+                    searchingContent = true
                     let papers = model.searchablePapers
                     let activeShelf = model.activeShelfID
                     let lexW = model.implicitFeedbackProfile.lexicalWeightMultiplier(shelfID: activeShelf)
@@ -182,29 +203,35 @@ private struct LibrarySearchSuggestions: ViewModifier {
                         request.query, papers: papers, limit: 4, lexicalWeight: lexW, semanticWeight: semW)
                     async let noteHits = try? model.readingNoteEvidence(
                         query: request.query, limit: 4)
-                    let passages = (await passageHits ?? []).map { hit in
+                    let (passageResults, noteResults) = await (passageHits, noteHits)
+                    guard !Task.isCancelled, focused, query == request.query else { return }
+                    searchingContent = false
+                    incomplete = passageResults == nil || noteResults == nil
+                    let passages = (passageResults ?? []).map { hit in
                         Evidence(
-                            id: "passage-\(hit.paperID)-\(hit.sourcePage ?? 0)",
+                            id: "passage-\(hit.paperID)-\(hit.blockID?.uuidString ?? String(hit.sourcePage ?? 0))",
                             title: hit.title, text: hit.excerpt, paperID: hit.paperID,
                             blockID: hit.blockID, sourcePage: hit.sourcePage.map { $0 - 1 },
                             matchedLexical: hit.matchedLexical, matchedSemantic: hit.matchedSemantic)
                     }
-                    let notes = await noteHits ?? []
-                    guard !Task.isCancelled, focused, query == request.query else { return }
+                    let notes = noteResults ?? []
                     let titleIDs = Set(updated.map(\.id))
                     let filteredPassages = passages.filter { hit in
                         hit.sourcePage != nil || !titleIDs.contains(hit.paperID ?? UUID())
                     }
-                    deepHits = Array((notes + filteredPassages).prefix(6))
-                } else {
-                    deepHits = []
+                    var seen: Set<String> = []
+                    deepHits = Array((notes + filteredPassages).filter { seen.insert($0.id).inserted }.prefix(6))
+                    if submitWhenReady, let hit = deepHits.first { activate(.evidence(hit.id)) }
                 }
+                submitWhenReady = false
             }
             .onChange(of: findRequest) { _, _ in focused = true }
             .onChange(of: dismissRequest) { _, _ in dismiss() }
     }
 
-    @ViewBuilder private func panel(in size: CGSize, field: CGRect, matches: [LibraryTitleIndex.Match], current: UUID?)
+    @ViewBuilder private func panel(
+        in size: CGSize, field: CGRect, matches: [LibraryTitleIndex.Match], current: LibrarySearchTarget?
+    )
         -> some View
     {
         let bounds = CGRect(origin: .zero, size: size)
@@ -225,20 +252,25 @@ private struct LibrarySearchSuggestions: ViewModifier {
                 .accessibilityHidden(true)
             Group {
                 if matches.isEmpty && deepHits.isEmpty {
-                    Label("没有匹配的论文或笔记", systemImage: "magnifyingglass")
-                        .font(.callout).foregroundStyle(ReaderTheme.muted)
+                    Label(
+                        searchingContent ? "正在检索正文和笔记…" : incomplete ? "部分检索失败，请重试" : "没有匹配的论文或笔记",
+                        systemImage: "magnifyingglass"
+                    )
+                    .font(.callout).foregroundStyle(ReaderTheme.muted)
                 } else {
                     ScrollViewReader { scroll in
                         ScrollView {
                             LazyVStack(spacing: 0) {
                                 ForEach(matches) { paper in
-                                    row(paper, selected: current == paper.id)
-                                        .frame(height: rowHeight).id(paper.id)
+                                    row(paper, selected: current == .title(paper.id))
+                                        .frame(height: rowHeight).id(LibrarySearchTarget.title(paper.id))
                                 }
                                 if !deepHits.isEmpty {
                                     if !matches.isEmpty { Divider().padding(.vertical, 4) }
                                     ForEach(deepHits) { hit in
-                                        evidenceRow(hit).frame(height: rowHeight)
+                                        evidenceRow(hit, selected: current == .evidence(hit.id)).frame(
+                                            height: rowHeight
+                                        ).id(LibrarySearchTarget.evidence(hit.id))
                                     }
                                 }
                             }
@@ -248,7 +280,9 @@ private struct LibrarySearchSuggestions: ViewModifier {
                             if let id { scroll.scrollTo(id) }
                         }
                         .onChange(of: query, initial: true) { _, _ in
-                            if let first = matches.first { scroll.scrollTo(first.id, anchor: .top) }
+                            if let first = matches.first {
+                                scroll.scrollTo(LibrarySearchTarget.title(first.id), anchor: .top)
+                            }
                         }
                     }.padding(4)
                 }
@@ -287,7 +321,7 @@ private struct LibrarySearchSuggestions: ViewModifier {
         .readerIconButtonStyle(.plain).focusable(false)
         .onHover { inside in
             if inside {
-                selection = paper.id
+                selection = .title(paper.id)
                 keyboardScrollTarget = nil
             }
         }
@@ -296,7 +330,7 @@ private struct LibrarySearchSuggestions: ViewModifier {
         .accessibilityIdentifier("library-search-result-\(paper.id)")
     }
 
-    private func evidenceRow(_ hit: Evidence) -> some View {
+    private func evidenceRow(_ hit: Evidence, selected: Bool) -> some View {
         let isNote = hit.readingNoteID != nil
         let badge = isNote ? "阅读笔记" : (hit.sourcePage.map { "原文第 \($0 + 1) 页" } ?? "正文段落")
         return Button {
@@ -312,9 +346,18 @@ private struct LibrarySearchSuggestions: ViewModifier {
                     .font(.callout).foregroundStyle(ReaderTheme.ink).lineLimit(2).multilineTextAlignment(.leading)
             }
             .padding(.horizontal, 10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background(selected ? ReaderTheme.elevated : .clear, in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
         .readerIconButtonStyle(.plain).focusable(false)
+        .onHover {
+            if $0 {
+                selection = .evidence(hit.id)
+                keyboardScrollTarget = nil
+            }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(isNote ? "打开笔记" : "定位原文")
     }
 
     private func titleMatches(in title: String) -> [Range<String.Index>] {
@@ -334,12 +377,19 @@ private struct LibrarySearchSuggestions: ViewModifier {
         onSelect(id)
     }
 
-    private func activeID(in matches: [LibraryTitleIndex.Match]) -> UUID? {
-        selection.flatMap { id in matches.contains { $0.id == id } ? id : nil } ?? matches.first?.id
+    private func activate(_ target: LibrarySearchTarget) {
+        switch target {
+        case .title(let id): choose(id)
+        case .evidence(let id):
+            guard let hit = deepHits.first(where: { $0.id == id }) else { return }
+            dismiss()
+            onOpenEvidence?(hit)
+        }
     }
 
     private func dismiss() {
         submitWhenReady = false
+        deepHits = []
         query = ""
         selection = nil
         keyboardScrollTarget = nil

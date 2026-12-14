@@ -27,8 +27,7 @@ struct AgentProcessView: View {
                             Text(note.text).textSelection(.enabled)
                         }
                     }.modifier(ProcessInset())
-                } else if let thought = isRunning ? thoughts.last : thoughts.first {
-                    Text(thought.text).lineLimit(2).modifier(ProcessInset())
+
                 }
             }
 
@@ -83,6 +82,16 @@ struct AgentProcessView: View {
     private var summary: String {
         if isRunning, let active = turn.activities.last, active.status == .running {
             return "正在" + name(of: active)
+        }
+        if !isRunning {
+            if turn.clarification != nil { return "等待选择" }
+            if turn.presentedResults.contains(where: { [.removal, .localImport].contains($0.purpose) }) {
+                return "请核对待处理的论文"
+            }
+            let failed = turn.activities.filter { $0.status == .failed }.count
+            if failed > 0 && turn.activities.contains(where: { $0.status == .succeeded }) {
+                return "有 \(failed) 步失败，展开查看详情"
+            }
         }
         if let last = turn.activities.last {
             if last.status == .failed { return name(of: last) + "失败" }

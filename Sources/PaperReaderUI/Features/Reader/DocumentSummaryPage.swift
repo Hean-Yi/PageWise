@@ -32,9 +32,7 @@ struct DocumentSummaryPage: View {
                 model: model, note: note, citationRequest: citationRequest,
                 summaryPDFFontSize: model.usesHTMLReading ? nil : pdfFontSize
             )
-            if model.noteSaveFailed {
-                Button("保存失败，重试") { Task { await model.flushReadingNotes() } }.padding(8)
-            }
+            ReadingNoteSaveStatus(model: model, noteID: note.id).font(.caption).padding(8)
         }.background(ReaderTheme.surface)
     }
 

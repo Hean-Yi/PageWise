@@ -266,12 +266,14 @@ private struct ShelfWorkspaceContent: View {
                     state: model.state, model: model, findRequest: findRequest, dismissRequest: dismissSearchRequest,
                     onSelect: { paperID in
                         guard let target = ShelfSearchReveal(paperID: paperID, in: model.state) else { return }
+                        quickFilter = .all
+                        selectedTags.removeAll()
                         collection = .all
                         selectedShelfID = target.shelfID
                         searchReveal = target
                     },
                     onOpenEvidence: { evidence in
-                        _ = model.jump(to: evidence)
+                        if !model.jump(to: evidence) { model.message = "这条结果已变化，无法定位。请重新搜索。" }
                     }
                 )
                 .task(id: searchReveal?.id) {
@@ -444,7 +446,8 @@ private struct ShelfWorkspaceContent: View {
         .background {
             ShelfPreviewKeys(
                 hovered: { point in
-                    listing.ids.first { locations.frames[$0]?.contains(point) == true } ?? locations.paperID
+                    guard !compactList else { return nil }
+                    return listing.ids.first { locations.frames[$0]?.contains(point) == true } ?? locations.paperID
                         ?? (preview?.flight.returning == true ? preview?.target.paperID : nil)
                 },
                 press: { showPreview(.held($0)) }, release: releasePreview, dismiss: dismissPreview)

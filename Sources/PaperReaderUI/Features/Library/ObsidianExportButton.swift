@@ -14,6 +14,7 @@ struct ObsidianExportButton: View {
     let model: ReaderModel
     let paperID: UUID
     var offersDiscussion = false
+    @State private var saved = false
     @Environment(\.requestObsidianExport) private var request
 
     var body: some View {
@@ -23,10 +24,13 @@ struct ObsidianExportButton: View {
             } label: {
                 if model.obsidianExportPaperID == paperID {
                     ProgressView().controlSize(.small).accessibilityLabel("正在整理到 Obsidian")
+                } else if saved {
+                    Label("已写入 Obsidian", systemImage: "checkmark")
                 } else {
                     Label("整理到 Obsidian", readerIcon: .export)
                 }
             }.readerIconButtonStyle(.borderless)
+                .help("仅导出笔记。要包含讨论，请在更多整理选项中单独确认。")
             if offersDiscussion && model.hasObsidianDiscussion(paperID: paperID) {
                 ReaderPopupMenu(
                     "更多整理选项",
@@ -42,6 +46,15 @@ struct ObsidianExportButton: View {
         }
         .buttonStyle(.borderless).tint(ReaderTheme.accent)
         .disabled(model.busyAI || request == nil)
+        .task(id: model.lastObsidianExport?.id) {
+            saved = false
+            guard let receipt = model.lastObsidianExport, receipt.paper == paperID,
+                Date().timeIntervalSince(receipt.date) < 1
+            else { return }
+            saved = true
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { saved = false }
+        }
     }
 }
 

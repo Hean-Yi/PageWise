@@ -30,6 +30,7 @@ extension ReaderModel {
     public func saveToObsidian(paperID: UUID, includeDiscussion: Bool = false) async -> Bool {
         guard !busyAI else { return false }
         busyAI = true
+        lastObsidianExport = nil
         obsidianExportPaperID = paperID
         defer {
             obsidianExportPaperID = nil
@@ -73,6 +74,7 @@ extension ReaderModel {
                 status = "笔记已写入，下次保存时将从本地记录恢复关联"
                 return false
             }
+            lastObsidianExport = (UUID(), paperID, Date())
             status = "已保存到 Obsidian：\(saved.path)"
             return true
         } catch is CancellationError {

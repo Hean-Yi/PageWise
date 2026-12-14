@@ -38,3 +38,15 @@ func paperSearchPrewarmsCommittedPDFPagesAcrossRestartAndForgetsDeletedPapers(do
     #expect(await reopened.paperSearchIndex.indexedPaperIDs.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: cache.path))
 }
+
+@Test func libraryKeyboardMovesAcrossTitlesNotesAndPassages() {
+    typealias Target = LibrarySearchTarget
+    let options: [Target] = [.title(UUID()), .evidence("note"), .evidence("passage")]
+    #expect(Target.move(nil, delta: 0, in: []) == nil)
+    #expect(Target.move(nil, delta: 0, in: options) == options[0])
+    #expect(Target.move(options[0], delta: 1, in: options) == options[1])
+    #expect(Target.move(options[1], delta: 1, in: options) == options[2])
+    #expect(Target.move(options[2], delta: 1, in: options) == options[2])
+    #expect(Target.move(options[2], delta: -1, in: options) == options[1])
+    #expect(Target.move(.evidence("old"), delta: 0, in: Array(options.dropFirst())) == options[1])
+}
