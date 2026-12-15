@@ -34,7 +34,10 @@
 
 - 可靠性回归修复后，macOS 串行 Swift Testing 全量 913 项中 875 项执行通过、38 项按条件跳过。
 
-## v0.7.0（2026-12-01，待 Mac 实窗视觉验收）跨论文知识网络、三路融合检索、异步阅读底座与 Agent 全链路加固
+## v0.7.0（2026-12-15，Build 8）跨论文检索、阅读与版本管理
+
+- **Mac 分发**。通用安装包 `PageWise-0.7.0-macOS.dmg` 支持 macOS 15 及以上，包含 Apple 芯片与 Intel 两种架构。只读挂载检查通过，确认版本号、构建号、应用签名、内置示例和本地语义模型。采用本地签名，未经过 Apple 公证。
+- **检索兼容性**。修正 Intel 目标的半精度类型编译问题后，10 项检索与定位测试通过。真实模型用例成功调用书库检索、笔记检索和结果展示，主要结论与第二页数据吻合。背景论文的总页数出现一次异常格式，仍应以原件为准。
 
 ### 核心主题验收
 
@@ -74,7 +77,7 @@
 
 ### 回归验证与未覆盖边界
 - **自动化验证**：`xcrun swift-format lint --strict` 零警告通过；全量 `swift build --build-tests` 零警告通过；核心 Agent / 自进化 / Harness / MemorySleep / 知识图谱 / 存储备份 / 书目 / 双助理工作流套件 **217/217 项全部通过**（含新增的反思规则安全过滤与效用自淘汰、只读工具缓存与 `StreamUsage` 透传、`LibraryStore` 迁移前热备、`LibraryFTSIndex` 损坏自动重建、`KnowledgeGraphStore` 差量写与 TEXT 列校验、`BibTeX` `@string` 宏与变音符测试）；`ReaderSmoke` 离线端到端冒烟通过。
-- **未覆盖边界**：真实 DeepSeek API 特化自进化与 Harness 验收 3 项已全部通过（0 失误）；Mac 实窗 Computer Use 视觉验收与 0.7.0 DMG 打包待执行；iPadOS 与 iCloud 同步继续暂缓。
+- **验收边界**。Computer Use 在 Apple 芯片 Mac 的隔离构建中验证了文内查找、书库搜索和版本导入。未在 Intel 真机运行，也未在全新 Mac 上验证首次安装。iPadOS 与 iCloud 同步继续暂缓。
 
 ---
 

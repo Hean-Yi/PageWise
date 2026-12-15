@@ -34,11 +34,11 @@
 
 ## 三步上手
 
-1. **打开内置示例**：下载 DMG 后将 **PageWise** 拖入「应用程序」。首次打开空书库时，点击 6 步快速上手中的 **「直接试读示例」**，即可离线阅读随包附带的两页示例论文 *When the Average Misleads*。
+1. **打开内置示例**：下载 [PageWise 0.7.0 通用安装包](https://github.com/Hean-Yi/PageWise/releases/download/v0.7.0/PageWise-0.7.0-macOS.dmg) 后将 **PageWise** 拖入「应用程序」。首次打开空书库时，点击 6 步快速上手中的 **「直接试读示例」**，即可离线阅读随包附带的两页示例论文 *When the Average Misleads*。
 2. **划线、记笔记与悬停预览**：拖选任意句子，在浮层中选择颜色或点 **「添加笔记」** 写下想法（支持 Markdown 与 `$公式$`）。切到「双语重排」并收起侧栏后，把指针停在波浪线原句或页边卡片上即可体验悬停展开预览。
 3. **按需配置模型服务**：需要中文翻译、AI 精读或助理问答时，在 **「设置 → 模型服务」** 选择服务商（内置 OpenAI、Claude、Gemini、DeepSeek、千问、Kimi、GLM、Mistral、Grok、豆包与自定义兼容接口）并保存自己的 API 密钥。
 
-> 随时可通过菜单栏 **「帮助 → 快速上手」** 或设置页重看引导。Mac 试用包使用本地签名、尚未经过 Apple 公证；下载后可在发布页核对 SHA-256，首次打开请参照 [Apple 打开未公证应用说明](https://support.apple.com/zh-cn/102445)。
+> 随时可通过菜单栏 **「帮助 → 快速上手」** 或设置页重看引导。Mac 版采用本地签名，尚未经过 Apple 公证。首次打开请参照 [Apple 打开未公证应用说明](https://support.apple.com/zh-cn/102445)。
 
 ## 会话和笔记保护
 
@@ -58,7 +58,7 @@
 ```sh
 bash scripts/run-mac.sh       # 构建并启动 Mac 调试版
 bash scripts/check.sh         # 格式检查、自动化测试、离线冒烟与 Mac 构建
-bash scripts/package-mac.sh   # 打包通用 Release DMG 与 SHA-256（输出至 Artifacts/）
+bash scripts/package-mac.sh   # 打包通用 Release DMG（输出至 Artifacts/）
 ```
 
 > 可通过 `PAPERREADER_DATA_DIR` 指定独立测试书库；修改 `project.yml` 后用 `xcodegen generate` 重新生成工程。
