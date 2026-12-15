@@ -34,6 +34,7 @@ struct LibraryWorkspaceView: View {
     var leadingInset: CGFloat = 0
     var trailingInset: CGFloat = 0
     let openSample: () -> Void
+    let importEdition: (UUID) -> Void
 
     @State private var quickFilter: LibraryQuickFilter = .all
     @State private var selectedTags: Set<String> = []
@@ -47,7 +48,7 @@ struct LibraryWorkspaceView: View {
         ShelfWorkspaceContent(
             model: model, collection: $collection, selectedShelfID: $selectedShelfID, onlineSearch: onlineSearch,
             findRequest: findRequest, initialWidth: initialWidth, leadingInset: leadingInset,
-            trailingInset: trailingInset, openSample: openSample,
+            trailingInset: trailingInset, openSample: openSample, importEdition: importEdition,
             quickFilter: $quickFilter, selectedTags: $selectedTags,
             listing: listing)
     }
@@ -167,6 +168,7 @@ private struct ShelfWorkspaceContent: View {
     let leadingInset: CGFloat
     let trailingInset: CGFloat
     let openSample: () -> Void
+    let importEdition: (UUID) -> Void
     @Binding var quickFilter: LibraryQuickFilter
     @Binding var selectedTags: Set<String>
     let listing: ShelfListing
@@ -177,8 +179,6 @@ private struct ShelfWorkspaceContent: View {
     @State private var dismissSearchRequest = 0
     @State private var shelfWidth: CGFloat?
     @State private var initialWidthMeasured = false
-    @State private var editionTarget: UUID?
-    @State private var chooseEdition = false
     @State private var selectionMode = false
     @State private var selectedPaperIDs: Set<UUID> = []
     @State private var showBatchTagSheet = false
@@ -189,7 +189,7 @@ private struct ShelfWorkspaceContent: View {
     init(
         model: ReaderModel, collection: Binding<LibraryCollection>, selectedShelfID: Binding<UUID?>,
         onlineSearch: OnlinePaperSearch, findRequest: Int, initialWidth: CGFloat, leadingInset: CGFloat,
-        trailingInset: CGFloat, openSample: @escaping () -> Void,
+        trailingInset: CGFloat, openSample: @escaping () -> Void, importEdition: @escaping (UUID) -> Void,
         quickFilter: Binding<LibraryQuickFilter>, selectedTags: Binding<Set<String>>,
         listing: ShelfListing
     ) {
@@ -202,6 +202,7 @@ private struct ShelfWorkspaceContent: View {
         self.leadingInset = leadingInset
         self.trailingInset = trailingInset
         self.openSample = openSample
+        self.importEdition = importEdition
         _quickFilter = quickFilter
         _selectedTags = selectedTags
         self.listing = listing
@@ -495,21 +496,6 @@ private struct ShelfWorkspaceContent: View {
                     .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .fileImporter(isPresented: $chooseEdition, allowedContentTypes: [.pdf]) { selection in
-            guard let target = editionTarget else { return }
-            editionTarget = nil
-            switch selection {
-            case .success(let url):
-                Task {
-                    do {
-                        let id = try await model.importEdition(url, of: target)
-                        model.select(id)
-                    } catch is CancellationError { return } catch { model.message = error.localizedDescription }
-                }
-            case .failure(let error):
-                if (error as NSError).code != NSUserCancelledError { model.message = error.localizedDescription }
-            }
-        }
         .sheet(isPresented: $showKnowledgeGraph) {
             let scopeTitle: String =
                 if collection == .all, let shelfID = selectedShelfID,
@@ -610,10 +596,7 @@ private struct ShelfWorkspaceContent: View {
 
     private func editionActions(for paper: Paper) -> [ReaderMenuItem] {
         var items: [ReaderMenuItem] = [
-            .action("导入其他版本…", icon: .paper) {
-                editionTarget = paper.id
-                chooseEdition = true
-            }
+            .action("导入其他版本…", icon: .paper) { importEdition(paper.id) }
         ]
         if paper.editionGroupID != nil {
             let others = model.state.relatedEditions(of: paper)

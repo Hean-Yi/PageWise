@@ -2,6 +2,24 @@ import PaperReaderKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// A single window-level picker serves both commands. SwiftUI resets isPresented before
+/// delivering the selected URLs, so retain the destination until the next explicit request.
+struct LibraryImportPanel {
+    var isPresented = false
+    private(set) var editionParent: UUID?
+
+    var allowsMultiple: Bool { editionParent == nil }
+    var contentTypes: [UTType] {
+        allowsMultiple ? [.pdf, UTType(filenameExtension: "bib") ?? .plainText] : [.pdf]
+    }
+
+    mutating func present(editionOf parent: UUID? = nil) {
+        guard !isPresented else { return }
+        editionParent = parent
+        isPresented = true
+    }
+}
+
 public struct LibraryView: View {
     @Bindable var model: ReaderModel
     @State private var agent: LibraryAgent
@@ -9,7 +27,7 @@ public struct LibraryView: View {
     @State private var paperOpenedFromAgent: UUID?
     @State private var paperQuestion = ""
     @State private var agentDraft = ""
-    @State private var showImporter = false
+    @State private var importer = LibraryImportPanel()
     @State private var showSettings = false
     @State private var settingsHint: String?
     @State private var pendingSettingsAction: (@MainActor () -> Void)?
@@ -65,12 +83,23 @@ public struct LibraryView: View {
                 }
             }
             .fileImporter(
-                isPresented: $showImporter,
-                allowedContentTypes: [.pdf, UTType(filenameExtension: "bib") ?? .plainText],
-                allowsMultipleSelection: true
+                isPresented: $importer.isPresented,
+                allowedContentTypes: importer.contentTypes,
+                allowsMultipleSelection: importer.allowsMultiple
             ) { result in
                 switch result {
-                case .success(let urls): importLibraryFiles(urls)
+                case .success(let urls):
+                    guard let parent = importer.editionParent else {
+                        importLibraryFiles(urls)
+                        return
+                    }
+                    guard let url = urls.first, urls.count == 1 else { return }
+                    Task {
+                        do {
+                            let id = try await model.importEdition(url, of: parent)
+                            model.select(id)
+                        } catch is CancellationError { return } catch { model.message = error.localizedDescription }
+                    }
                 case .failure(let error):
                     if (error as NSError).code != NSUserCancelledError { model.message = error.localizedDescription }
                 }
@@ -313,7 +342,7 @@ public struct LibraryView: View {
             },
             onOpenImporter: {
                 guard !showSettings else { return }
-                showImporter = true
+                importer.present()
             },
             onDropPDFs: importLibraryFiles)
     }
@@ -532,7 +561,7 @@ public struct LibraryView: View {
                         initialWidth: detailWidth,
                         leadingInset: leadingInset,
                         trailingInset: trailingInset,
-                        openSample: openSample)
+                        openSample: openSample, importEdition: { importer.present(editionOf: $0) })
                 }
             }
         }
@@ -672,7 +701,7 @@ public struct LibraryView: View {
             Rectangle().fill(ReaderTheme.line).frame(height: 1).padding(.horizontal, 19)
             HStack(spacing: 8) {
                 Button {
-                    showImporter = true
+                    importer.present()
                 } label: {
                     Label("导入 PDF", readerIcon: .add, size: 16).font(.callout.weight(.medium))
                         .frame(maxWidth: .infinity).frame(minHeight: 40)

@@ -3,6 +3,7 @@ import PDFKit
 import PaperReaderKit
 import PaperReaderTestSupport
 import Testing
+import UniformTypeIdentifiers
 
 @testable import PaperReaderUI
 
@@ -220,4 +221,17 @@ func repeatedDownloadFillsMissingSameEditionAbstractAndKeepsIt(hasArchive: Bool)
     _ = try after.removePaper(ids[1])
     #expect(after.papers.allSatisfy { $0.editionGroupID == nil })
     #expect(after.readingNotes.first?.paperID == source.id)
+}
+
+@Test func libraryImportPanelKeepsVersionTargetDuringCompletionAndResetsAfterCancel() {
+    let parent = UUID()
+    var panel = LibraryImportPanel()
+    panel.present(editionOf: parent)
+    #expect(panel.isPresented && !panel.allowsMultiple && panel.contentTypes == [.pdf])
+    panel.present()
+    panel.isPresented = false
+    #expect(panel.editionParent == parent)
+    panel.present()
+    #expect(panel.isPresented && panel.editionParent == nil && panel.allowsMultiple)
+    #expect(panel.contentTypes.contains(.pdf) && panel.contentTypes.count == 2)
 }

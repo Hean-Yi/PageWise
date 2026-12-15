@@ -38,7 +38,8 @@
         window.contentView = NSHostingView(
             rootView: LibraryWorkspaceView(
                 model: model, collection: .constant(.all), selectedShelfID: shelfBinding,
-                onlineSearch: OnlinePaperSearch(reader: model), findRequest: 0, openSample: {}))
+                onlineSearch: OnlinePaperSearch(reader: model), findRequest: 0, openSample: {}, importEdition: { _ in })
+        )
         defer { window.contentView = nil }
         let host = try #require(window.contentView)
         func children(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(children) }

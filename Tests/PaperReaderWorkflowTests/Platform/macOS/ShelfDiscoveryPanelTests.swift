@@ -20,7 +20,7 @@
         func workspace(_ shelfID: UUID?) -> some View {
             LibraryWorkspaceView(
                 model: model, collection: .constant(.all), selectedShelfID: .constant(shelfID),
-                onlineSearch: search, findRequest: 0, openSample: {}
+                onlineSearch: search, findRequest: 0, openSample: {}, importEdition: { _ in }
             )
             .frame(width: size.width, height: size.height)
         }
