@@ -144,9 +144,12 @@ public actor DeviceSemanticEncoder: SemanticTextEncoder {
                 case .float32:
                     let ptr = array.dataPointer.assumingMemoryBound(to: Float.self)
                     return Array(UnsafeBufferPointer(start: ptr, count: count))
-                case .float16:
-                    let ptr = array.dataPointer.assumingMemoryBound(to: Float16.self)
-                    return (0..<count).map { Float(ptr[$0]) }
+                #if arch(arm64)
+                    // Intel Macs use Core ML’s scalar conversion below for half-precision output.
+                    case .float16:
+                        let ptr = array.dataPointer.assumingMemoryBound(to: Float16.self)
+                        return (0..<count).map { Float(ptr[$0]) }
+                #endif
                 case .double:
                     let ptr = array.dataPointer.assumingMemoryBound(to: Double.self)
                     return (0..<count).map { Float(ptr[$0]) }

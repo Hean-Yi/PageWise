@@ -10,7 +10,7 @@ PageWise 基于 **Swift 6、SwiftUI 与结构化并发**实现，当前聚焦 **
 | **JavaScriptCore / KaTeX** | 将受支持的 LaTeX 公式在本地编译为静态 MathML |
 | **ImageIO / CoreGraphics** | 源码图件与 PDF 原页裁片本地解码（含独立 PDF 图件） |
 | **SQLite（含 FTS5）** | 按记录事务保存书库快照与显式迁移（v16 标签与书目元数据）；共用 `SQLitePersistentHandle` 复用 WAL 长连接与设备号 + inode 校验；代次并发保护；持久化 `FTS5`（`DerivedIndexes/search.sqlite`）、本地双层知识图谱（`DerivedIndexes/knowledge_graph.sqlite`，损坏自动重建）、研究来源事件表与整理租约 |
-| **Core ML / Accelerate / 稀疏矩阵 PPR** | 随包内置约 61 MB 的 4-bit 量化 `multilingual-e5-small` Core ML 模型，通过单一 RRF 管线融合 FTS5 BM25、设备端语义向量与 1–2 跳知识图谱 Personalized PageRank（含按书架隔离的隐式反馈权重） |
+| **Core ML / Accelerate / 稀疏矩阵 PPR** | 随包内置约 61 MB 的 4-bit 量化 `multilingual-e5-small` Core ML 模型。连续半精度输出在 Apple 芯片上直接读取，在 Intel Mac 上由 Core ML 逐项转换为单精度。通过单一 RRF 管线融合 FTS5 BM25、设备端语义向量与 1–2 跳知识图谱 Personalized PageRank（含按书架隔离的隐式反馈权重） |
 | **Vision** | 对无文字层扫描页按需调用设备端 `VNRecognizeTextRequest` 离线 OCR；不上传图像 |
 | **纯 Swift 书目编解码** | BibTeX / CSL-JSON 导入导出、Zotero `keywords` 与本地 PDF 路径互通、BibTeX/APA/IEEE/GB/T 7714 引用格式化 |
 | **URLSession** | arXiv / Crossref / DBLP / Semantic Scholar 多源并发检索、限量流式下载、模型 SSE（含思考流）与有界工具循环；`pagewise://import` 深链抓取 |
