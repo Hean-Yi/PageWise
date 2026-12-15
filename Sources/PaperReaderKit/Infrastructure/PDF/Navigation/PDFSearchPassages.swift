@@ -53,3 +53,33 @@ enum PDFSearchPassages {
         return body
     }
 }
+
+/// Keep only the active document's page text, without retaining the full inverted postings.
+public actor OriginalPDFSearch {
+    private var cached: (id: UUID, digest: String, pages: [(Int, String)])?
+
+    public init() {}
+
+    public func search(_ query: String, in paper: Paper, root: URL) throws -> [PaperSearchResult] {
+        try Task.checkCancellation()
+        let term = query.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !term.isEmpty else { return [] }
+        if cached?.id != paper.id || cached?.digest != paper.digest {
+            let index = try PDFSearchPassages.load(paper, root: root)
+            var pages: [(Int, String)] = []
+            for passage in index.passages {
+                try Task.checkCancellation()
+                guard let page = passage.sourcePage, (0..<paper.pageCount).contains(page) else { continue }
+                let text = passage.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                if pages.last?.0 == page {
+                    pages[pages.count - 1].1 += " " + text
+                } else {
+                    pages.append((page, text))
+                }
+            }
+            guard !pages.isEmpty else { throw ReaderError.message("原件暂时没有可检索文字。") }
+            cached = (paper.id, paper.digest, pages)
+        }
+        return try PaperTextSearch.searchPages(term, paperID: paper.id, pages: cached?.pages ?? [])
+    }
+}

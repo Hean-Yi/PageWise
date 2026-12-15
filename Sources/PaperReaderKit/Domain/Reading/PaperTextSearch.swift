@@ -59,6 +59,23 @@ public enum PaperTextSearch {
         return results
     }
 
+    /// Original PDFs have page anchors, but no published block identity.
+    static func searchPages(_ term: String, paperID: UUID, pages: [(Int, String)]) throws -> [PaperSearchResult] {
+        guard !term.isEmpty else { return [] }
+        var results: [PaperSearchResult] = []
+        for (page, text) in pages {
+            try Task.checkCancellation()
+            guard let range = text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else { continue }
+            results.append(
+                PaperSearchResult(
+                    id: "\(paperID)-page-\(page)", paperID: paperID, text: excerpt(text, around: range),
+                    sourcePage: page, blockID: nil, isTranslation: false, matchedText: String(text[range]),
+                    matchingContext: matchingContext(text, around: range), hasAmbiguousTranslationContext: false))
+            if results.count == maximumResults { break }
+        }
+        return results
+    }
+
     static func containsLocationContext(_ context: String, in text: String) -> Bool {
         // PDFKit may insert line breaks inside a phrase, including between adjacent CJK characters.
         let query = context.filter { !$0.isWhitespace }

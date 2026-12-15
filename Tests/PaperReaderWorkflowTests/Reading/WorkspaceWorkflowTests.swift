@@ -734,3 +734,26 @@ private func workspacePaper() -> Paper {
     paper.translatedBlockCount = 2
     return paper
 }
+
+@Test @MainActor func originalPDFSearchBeforeReflowFindsAndNavigatesToRealPages() async throws {
+    let root = workspaceDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let model = try ReaderModel(root: root)
+    await model.load()
+    let id = try #require(await model.openBundledSample())
+    let paper = try #require(model.paper)
+    #expect(paper.blocks.isEmpty)
+    let search = OriginalPDFSearch()
+    let hits = try await search.search("  DENOMINATOR ", in: paper, root: root)
+    let hit = try #require(hits.first)
+    #expect(hits.count == 1 && hit.paperID == id && hit.sourcePage == 1 && hit.blockID == nil)
+    #expect(hit.text.contains("look for the denominator"))
+    model.navigate(to: hit)
+    #expect(model.visiblePage == 1 && model.mode == "original")
+    let first = try await search.search("Abstract", in: paper, root: root)
+    #expect(first.first?.sourcePage == 0)
+    #expect(try await search.search("system", in: paper, root: root).count == 2)
+    #expect(try await search.search("unknown_needle", in: paper, root: root).isEmpty)
+    #expect(model.paper?.blocks.isEmpty == true)
+    await model.flushReadingPosition()
+}

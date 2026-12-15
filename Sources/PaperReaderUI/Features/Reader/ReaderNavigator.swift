@@ -7,6 +7,36 @@ struct ReaderNavigator: View {
     let didNavigate: () -> Void
     @State private var searching = false
     @State private var query = ""
+    @State private var originalSearch = OriginalPDFSearch()
+    @State private var pageMatches: (request: PageQuery, results: [PaperSearchResult]?, error: String?)?
+
+    private struct PageQuery: Equatable {
+        let id: UUID
+        let digest: String
+        let term: String
+    }
+
+    private var pageQuery: PageQuery? {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty, let paper = model.paper, paper.blocks.isEmpty else { return nil }
+        return PageQuery(id: paper.id, digest: paper.digest, term: term)
+    }
+
+    private func findOriginal(_ request: PageQuery?) async {
+        guard let request, let paper = model.paper, request.id == paper.id else {
+            pageMatches = nil
+            return
+        }
+        do {
+            try await Task.sleep(for: .milliseconds(120))
+            let results = try await originalSearch.search(request.term, in: paper, root: model.root)
+            guard !Task.isCancelled, pageQuery == request else { return }
+            pageMatches = (request, results, nil)
+        } catch {
+            guard !Task.isCancelled, pageQuery == request else { return }
+            pageMatches = (request, nil, error.localizedDescription)
+        }
+    }
     @State private var expanded: Set<String> = []
     @State private var chosenID: String?
     @State private var initializedOutline = false
@@ -275,7 +305,9 @@ struct ReaderNavigator: View {
     }
 
     private var search: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let request = pageQuery
+        let loaded = pageMatches?.request == request ? pageMatches : nil
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(ReaderTheme.muted)
                 TextField("查找正文或译文", text: $query).textFieldStyle(.plain).focused($searchFocused)
@@ -290,17 +322,18 @@ struct ReaderNavigator: View {
                 }
             }.font(.system(size: 12)).padding(10)
                 .readerGlassSurface(in: RoundedRectangle(cornerRadius: 8), bordered: true).padding(14)
-            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if model.paper?.blocks.isEmpty == true {
-                    Label("没有可检索文字", systemImage: "doc.questionmark").font(.caption)
-                        .foregroundStyle(ReaderTheme.muted).padding(22)
-                }
-            } else {
-                let results = model.searchInPaper(query)
+            if request != nil && loaded == nil {
+                ProgressView("正在查找原文…").controlSize(.small).padding()
+            } else if let error = loaded?.error {
+                Label(error, systemImage: "doc.questionmark").font(.caption)
+                    .foregroundStyle(ReaderTheme.muted).padding(22)
+            } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let results = loaded?.results ?? model.searchInPaper(query)
+                let unit = request == nil ? "个匹配段落" : "个匹配页面"
                 Text(
                     results.isEmpty
                         ? "没有找到匹配"
-                        : "\(results.count == PaperTextSearch.maximumResults ? "前 " : "")\(results.count) 个匹配段落"
+                        : "\(results.count == PaperTextSearch.maximumResults ? "前 " : "")\(results.count) \(unit)"
                 )
                 .font(.system(size: 11)).foregroundStyle(ReaderTheme.muted).padding(.horizontal, 22).padding(
                     .bottom, 12)
@@ -331,6 +364,7 @@ struct ReaderNavigator: View {
             }
             Spacer(minLength: 0)
         }
+        .task(id: request) { await findOriginal(request) }
     }
 
     private func emphasized(_ text: String) -> AttributedString {
