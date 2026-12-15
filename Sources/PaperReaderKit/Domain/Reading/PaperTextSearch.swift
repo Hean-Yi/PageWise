@@ -90,9 +90,13 @@ public enum PaperTextSearch {
         return String(text[start..<end])
     }
 
-    private static func excerpt(_ text: String, around match: Range<String.Index>) -> String {
-        let start = text.index(match.lowerBound, offsetBy: -60, limitedBy: text.startIndex) ?? text.startIndex
-        let end = text.index(start, offsetBy: 220, limitedBy: text.endIndex) ?? text.endIndex
+    package static func excerpt(
+        _ text: String, around match: Range<String.Index>, leading: Int = 60, length: Int = 220
+    ) -> String {
+        let start =
+            text.index(match.lowerBound, offsetBy: -max(0, leading), limitedBy: text.startIndex) ?? text.startIndex
+        let end = max(
+            match.upperBound, text.index(start, offsetBy: max(0, length), limitedBy: text.endIndex) ?? text.endIndex)
         let body = text[start..<end].split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return (start > text.startIndex ? "…" : "") + body + (end < text.endIndex ? "…" : "")
     }

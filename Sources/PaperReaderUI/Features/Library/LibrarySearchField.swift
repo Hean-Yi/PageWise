@@ -102,6 +102,30 @@ enum LibrarySearchTarget: Hashable {
     }
 }
 
+/// Preserve the complete evidence for navigation and feedback. Only the row uses the short preview.
+struct LibraryEvidenceRow: Identifiable {
+    let evidence: Evidence
+    let preview: String
+    private let rank: Int
+    var id: String { evidence.id }
+
+    @MainActor static func ranked(_ hits: [Evidence], query: String) -> [Self] {
+        let term = query.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var seen: Set<String> = []
+        let rows = hits.map { hit in
+            let text = hit.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let exact = text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive])
+            let match = exact ?? SearchTermMatches.ranges(in: text, query: term).first
+            let preview =
+                match.map { PaperTextSearch.excerpt(text, around: $0, leading: 22, length: 90) }
+                ?? (hit.readingNoteID == nil ? ReadingNoteSummary.excerpt(text) : ReadingNoteSummary.text(hit.text))
+            let rank = exact != nil ? 0 : (match != nil || hit.matchedLexical == true ? 1 : 2)
+            return Self(evidence: hit, preview: preview, rank: rank)
+        }
+        return Array(rows.sorted { $0.rank < $1.rank }.filter { seen.insert($0.id).inserted }.prefix(6))
+    }
+}
+
 private struct LibrarySearchSuggestions: ViewModifier {
     struct Request: Equatable {
         let query: String
@@ -126,7 +150,7 @@ private struct LibrarySearchSuggestions: ViewModifier {
     @State private var index = LibraryTitleIndex()
     @State private var resultRequest: Request?
     @State private var results: [LibraryTitleIndex.Match] = []
-    @State private var deepHits: [Evidence] = []
+    @State private var deepHits: [LibraryEvidenceRow] = []
     @State private var submitWhenReady = false
 
     func body(content: Content) -> some View {
@@ -219,8 +243,7 @@ private struct LibrarySearchSuggestions: ViewModifier {
                     let filteredPassages = passages.filter { hit in
                         hit.sourcePage != nil || !titleIDs.contains(hit.paperID ?? UUID())
                     }
-                    var seen: Set<String> = []
-                    deepHits = Array((notes + filteredPassages).filter { seen.insert($0.id).inserted }.prefix(6))
+                    deepHits = LibraryEvidenceRow.ranked(notes + filteredPassages, query: request.query)
                     if submitWhenReady, let hit = deepHits.first { activate(.evidence(hit.id)) }
                 }
                 submitWhenReady = false
@@ -330,7 +353,8 @@ private struct LibrarySearchSuggestions: ViewModifier {
         .accessibilityIdentifier("library-search-result-\(paper.id)")
     }
 
-    private func evidenceRow(_ hit: Evidence, selected: Bool) -> some View {
+    private func evidenceRow(_ row: LibraryEvidenceRow, selected: Bool) -> some View {
+        let hit = row.evidence
         let isNote = hit.readingNoteID != nil
         let badge = isNote ? "阅读笔记" : (hit.sourcePage.map { "原文第 \($0 + 1) 页" } ?? "正文段落")
         return Button {
@@ -342,7 +366,7 @@ private struct LibrarySearchSuggestions: ViewModifier {
                     Text(badge).font(.caption2.weight(.semibold)).foregroundStyle(ReaderTheme.accent)
                     Text(hit.displayTitle).font(.caption).foregroundStyle(ReaderTheme.muted).lineLimit(1)
                 }
-                Text(ReadingNoteSummary.text(hit.text))
+                Text(row.preview)
                     .font(.callout).foregroundStyle(ReaderTheme.ink).lineLimit(2).multilineTextAlignment(.leading)
             }
             .padding(.horizontal, 10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -381,7 +405,7 @@ private struct LibrarySearchSuggestions: ViewModifier {
         switch target {
         case .title(let id): choose(id)
         case .evidence(let id):
-            guard let hit = deepHits.first(where: { $0.id == id }) else { return }
+            guard let hit = deepHits.first(where: { $0.id == id })?.evidence else { return }
             dismiss()
             onOpenEvidence?(hit)
         }

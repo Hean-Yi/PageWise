@@ -50,3 +50,32 @@ func paperSearchPrewarmsCommittedPDFPagesAcrossRestartAndForgetsDeletedPapers(do
     #expect(Target.move(options[2], delta: -1, in: options) == options[1])
     #expect(Target.move(.evidence("old"), delta: 0, in: Array(options.dropFirst())) == options[1])
 }
+
+@Test @MainActor func librarySearchRanksOriginalBeforeSemanticNoteAndShowsMatchingContext() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let reader = try ReaderModel(root: root)
+    await reader.load()
+    _ = await reader.openBundledSample()
+    let papers = reader.searchablePapers
+    let hits = try await reader.paperSearchIndex.search("denominator", papers: papers)
+    let hit = try #require(hits.first)
+    #expect(hit.sourcePage == 2)
+    let passage = Evidence(id: "pdf", title: hit.title, text: hit.excerpt, paperID: hit.paperID, sourcePage: 1)
+    let note = Evidence(id: "note", title: "", text: "分组复核", readingNoteID: UUID(), matchedSemantic: true)
+    let rows = LibraryEvidenceRow.ranked([note, passage, passage], query: " DENOMINATOR ")
+    #expect(rows.map(\.id) == ["pdf", "note"])
+    #expect(rows.first?.evidence == passage)
+    #expect(rows.first?.preview.contains("look for the denominator") == true)
+    await reader.flushReadingPosition()
+}
+
+@Test @MainActor func librarySearchRanksExactNoteBeforeLimitAndFindsLateMultilineMatch() throws {
+    let hits = (0..<7).map { Evidence(id: String($0), title: "", text: "semantic", matchedSemantic: true) }
+    let note = Evidence(
+        id: "exact", title: "", text: "# 摘要\n" + String(repeating: "背景", count: 400) + "关键实验\n结果在此",
+        readingNoteID: UUID())
+    let rows = LibraryEvidenceRow.ranked(hits + [note], query: "关键实验 结果")
+    #expect(rows.map(\.id) == ["exact", "0", "1", "2", "3", "4"])
+    #expect(rows.first?.preview.contains("关键实验 结果") == true)
+}
